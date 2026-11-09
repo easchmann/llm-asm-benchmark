@@ -5,6 +5,7 @@
 #   e.g. scripts/run_claude.sh desc_claude 5 claude-opus-5-5:on claude-opus-5:on claude-opus-5:off
 #        scripts/run_claude.sh desc_claude_pilot 1 claude-haiku-5-5:on -- --kernels axpy gemm --levels L0 L3
 # without --kernels/--levels the grid of run_model.sh; MAX_REPAIRS (default 5), SESSION (default <run-id>-claude), DRY_RUN=1
+# KERNEL_LIST="k1 k2 ..." (or KERNEL_LIST=hydro) replaces the default kernel list
 # usage limits do not stop the run: the backend sleeps until the reset and retries (see scripts/claude_cli.py)
 # CLAUDE_CLI_* variables set when starting (e.g. CLAUDE_CLI_PAUSE_AT=0.8 CLAUDE_CLI_RESUME_AFTER=...) are passed on
 # running it again resumes: finished cells are skipped, a session that still runs is left alone
@@ -22,6 +23,9 @@ EXTRA=("$@")
 SESSION=${SESSION:-$RUN_ID-claude}
 KERNELS="axpy atax gemm jacobi1d prefix_sum spmv dot gesummv scal bicg 2mm jacobi2d histogram lower_bound nrm2 trmv \
 mvt gemver 3mm heat3d popcount sort8 syrk trmm"
+HYDRO="spark_flattening ni_flattening spark_shockdetect spark_cfldt spark_weno spark_riemann spark_rkupdate \
+spark_faceflux ni_faceflux"
+[ -n "${KERNEL_LIST:-}" ] && KERNELS=$([ "$KERNEL_LIST" = hydro ] && echo "$HYDRO" || echo "$KERNEL_LIST")
 
 if [ "${INSIDE:-0}" = 1 ]; then
     export LLM_BACKEND=claude-cli
@@ -50,7 +54,7 @@ if [ "${INSIDE:-0}" = 1 ]; then
     exit 0
 fi
 
-cmd="$(env | grep '^CLAUDE_CLI_' | sed 's/=\(.*\)/="\1"/' | tr '\n' ' ')INSIDE=1 MAX_REPAIRS=${MAX_REPAIRS:-5} scripts/run_claude.sh $(printf '%q ' "$RUN_ID" "$REPEATS" "${VARIANTS[@]}" -- "${EXTRA[@]}")\
+cmd="$(env | grep '^CLAUDE_CLI_' | sed 's/=\(.*\)/="\1"/' | tr '\n' ' ')INSIDE=1 MAX_REPAIRS=${MAX_REPAIRS:-5} KERNEL_LIST=$(printf '%q' "$KERNELS") scripts/run_claude.sh $(printf '%q ' "$RUN_ID" "$REPEATS" "${VARIANTS[@]}" -- "${EXTRA[@]}")\
 2>&1 | tee -a results/$RUN_ID/logs/$SESSION.out"
 if [ "${DRY_RUN:-0}" = 1 ]; then
     echo "[$SESSION] $cmd"

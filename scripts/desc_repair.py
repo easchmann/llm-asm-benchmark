@@ -21,6 +21,9 @@ CATEGORY = {
     "jacobi1d": "stencil", "jacobi2d": "stencil", "heat3d": "stencil",
     "prefix_sum": "integer", "histogram": "integer", "popcount": "integer",
     "spmv": "irregular", "lower_bound": "irregular", "sort8": "irregular",
+    "spark_flattening": "hydro", "ni_flattening": "hydro", "spark_shockdetect": "hydro", "spark_cfldt": "hydro",
+    "spark_weno": "hydro", "spark_riemann": "hydro", "spark_rkupdate": "hydro", "spark_faceflux": "hydro",
+    "ni_faceflux": "hydro",
 }
 
 
