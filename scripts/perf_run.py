@@ -35,6 +35,24 @@ BASELINES = {
     "clang-O3-native": ["clang", "-O3", "-march=native"],
 }
 REFERENCE = "gcc-O2-v3"
+# Fortran baselines of the hydro kernels: the original Flash-X routine, Spark or NewImpl, from the FFLAGS_OPT build of
+# hydro/build_oracle.sh, called through hydro/fortran_shim.c; "-asis" uses the oracle wrappers (allocate and copy per call)
+HYDRO = os.path.join(ROOT, "hydro")
+# hydro mutants the benchmark input cannot reveal (their drivers catch them): the path they change is not taken on a
+# realistic pencil, so --selftest reports them instead of failing
+BENCH_BLIND = {
+    ("ni_faceflux", "no_density_floor"): "the density floor (1e-12) is never reached",
+    ("ni_flattening", "wrong_constant"): "no cell falls in the steepness band where the constant matters",
+    ("spark_cfldt", "first_cell_skipped"): "the largest signal speed is not in cell 0",
+    ("spark_cfldt", "no_dbl_max_for_zero"): "needs a pencil at rest with zero sound speed",
+    ("spark_cfldt", "signed_velocity"): "the largest |u| is positive at the large size (caught at the small size)",
+    ("spark_riemann", "vacuum_faces_not_zeroed"): "no near-vacuum faces",
+    ("spark_shockdetect", "no_density_guard"): "the density guard (tiny = 1e-30) is never active",
+}
+FORTRAN_LIB = os.path.join(HYDRO, "build", "O2", "liboracle.a")
+FORTRAN = {"spark_flattening": ["spark"], "ni_flattening": ["ni"], "spark_faceflux": ["spark"], "ni_faceflux": ["ni"],
+           **{k: ["spark", "ni"] for k in ("spark_weno", "spark_riemann", "spark_shockdetect", "spark_cfldt",
+                                           "spark_rkupdate")}}
 TIMEOUT, CPU_SECONDS, MEM_MB = 120, 300, 4000
 MAX_TRIES, CANARY_EVERY, DRIFT, RECHECKS = 5, 50, 0.02, 50
 WARMUP_SECONDS = 60
@@ -120,19 +138,23 @@ class Builder:
             os.makedirs(d, exist_ok=True)
         self.tmp = tempfile.mkdtemp(prefix="perf_build_")
         self.harness = {}
+        self.gfortran = set()
 
     def compile(self, cmd, src):
         tmp = os.path.join(self.tmp, "x.o")
         r = subprocess.run([*cmd, "-c", src, "-o", tmp], capture_output=True, text=True)
         if r.returncode:
             return None, r.stderr[-2000:]
+        return self.store(tmp), ""
+
+    def store(self, tmp, salt=b""):
         stripped = os.path.join(self.tmp, "s.o")
         subprocess.run(["objcopy", *STRIP, tmp, stripped], check=True)
-        h = hashlib.sha256(open(stripped, "rb").read()).hexdigest()[:16]
+        h = hashlib.sha256(open(stripped, "rb").read() + salt).hexdigest()[:16]
         obj = os.path.join(self.obj_dir, h + ".o")
         if not os.path.exists(obj):
             shutil.move(tmp, obj)
-        return h, ""
+        return h
 
     def answer(self, path):
         return self.compile(["gcc", *C_FLAGS] if path.endswith(".c") else ["gcc"], path)
@@ -140,6 +162,20 @@ class Builder:
     def baseline(self, kernel, variant):
         name = function_name(kernel)
         return self.compile([*BASELINES[variant], f"-Dref_{kernel}={name}"], os.path.join(DESC, kernel, "ref.c"))
+
+    def fortran(self, kernel, variant):
+        if not os.path.exists(FORTRAN_LIB):
+            return None, f"{FORTRAN_LIB} missing (hydro/fetch_sources.sh, hydro/build_oracle.sh)"
+        flags = [f"-DK_{kernel}"] + ["-DNI"] * ("-ni" in variant) + ["-DASIS"] * variant.endswith("-asis")
+        shim, tmp = os.path.join(self.tmp, "shim.o"), os.path.join(self.tmp, "x.o")
+        for cmd in (["gcc", "-O2", *flags, "-c", os.path.join(HYDRO, "fortran_shim.c"), "-o", shim],
+                    ["ld", "-r", shim, FORTRAN_LIB, "-o", tmp]):
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode:
+                return None, r.stderr[-2000:]
+        h = self.store(tmp, f"{kernel} {variant}".encode())   # the stripped code does not name the entry point
+        self.gfortran.add(h)
+        return h, ""
 
     def exe(self, kernel, h):
         path = os.path.join(self.bin_dir, kernel, harness_id(kernel), h)
@@ -156,7 +192,8 @@ class Builder:
                 objs.append(obj)
             self.harness[kernel] = objs
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        r = subprocess.run(["gcc", *self.harness[kernel], os.path.join(self.obj_dir, h + ".o"), "-o", path, "-lm"],
+        libs = ["-lgfortran"] if h in self.gfortran else []
+        r = subprocess.run(["gcc", *self.harness[kernel], os.path.join(self.obj_dir, h + ".o"), "-o", path, *libs, "-lm"],
                            capture_output=True, text=True)
         return (path, "") if r.returncode == 0 else (None, r.stderr[-2000:])
 
@@ -219,6 +256,10 @@ def warm_up(builder, machine, log, seconds=WARMUP_SECONDS):
     log(f"warm-up: {n} discarded runs in {seconds} s")
 
 
+def fortran_variants(kernel):
+    return [f"fortran-{impl}{asis}" for impl in FORTRAN.get(kernel, []) for asis in ("", "-asis")]
+
+
 def answer_file(run_dir, r):
     base = os.path.join(run_dir, "code", f"{r['cell']}.r{r['round']}")
     return next((base + e for e in (".S", ".c") if os.path.exists(base + e)), None)
@@ -234,6 +275,10 @@ def collect(run_dirs, builder, log):
         h, err = builder.answer(os.path.join(DESC, kernel, "hand.S"))
         rows.append({"run": "baseline", "cell": f"{kernel}__hand", "kernel": kernel, "variant": "hand",
                      "lang": "asm", "hash": h, "build_error": err or None})
+        for variant in fortran_variants(kernel):
+            h, err = builder.fortran(kernel, variant)
+            rows.append({"run": "baseline", "cell": f"{kernel}__{variant}", "kernel": kernel, "variant": variant,
+                         "lang": "fortran", "hash": h, "build_error": err or None})
     for run_dir in run_dirs:
         run = os.path.basename(os.path.normpath(run_dir))
         cells = trajectories(load_records(run_dir))
@@ -290,14 +335,17 @@ def selftest(builder, machine):
     for kernel in kernels():
         programs = [(v, builder.baseline(kernel, v)[0]) for v in BASELINES]
         programs.append(("hand", builder.answer(os.path.join(DESC, kernel, "hand.S"))[0]))
+        programs += [(v, builder.fortran(kernel, v)[0]) for v in fortran_variants(kernel)]
         for m in sorted(glob.glob(os.path.join(DESC, kernel, "mutants", "*.S"))):
             programs.append(("mutant " + os.path.basename(m)[:-2], builder.answer(m)[0]))
         for label, h in programs:
             exe, err = builder.exe(kernel, h) if h else (None, "build failed")
             status = [machine.run(exe, s, check=True)["status"] if exe else "build_fail" for s in SIZES]
             good = status[1] != "ok" if label.startswith("mutant") else status == ["ok", "ok"]
-            ok &= good
-            print(f"| {kernel} | {label} | {status[0]} | {status[1]} |" + ("" if good else " **BAD**"))
+            blind = BENCH_BLIND.get((kernel, label[len("mutant "):])) if label.startswith("mutant") else None
+            ok &= good or blind is not None
+            print(f"| {kernel} | {label} | {status[0]} | {status[1]} |" +
+                  ("" if good else f" not caught, expected: {blind}" if blind else " **BAD**"))
     print("\nall good" if ok else "\nFAILED")
     return ok
 
