@@ -1,0 +1,187 @@
+! C-callable oracle wrappers around NewImpl (expanded with NewImpl's macro_expand.py).
+! Arrays match the C ports; weno and faceflux also take EINT (caller's RHOE = DENS*EINT).
+! fo_ni_status holds the NewImpl status of the last call (0 = HY_OK).
+module ni_oracle
+  use, intrinsic :: iso_c_binding
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use newimpl_hydro
+  use newimpl_shock, only: hy_shockDetect
+  use newimpl_dt, only: hy_computeDt, DT_CARTESIAN
+  use newimpl_update, only: hy_updateSolution
+  implicit none
+  integer, parameter :: rk = selected_real_kind(15,307)
+  integer(c_int), bind(C, name='fo_ni_status') :: status = 0
+contains
+
+  subroutine load(data, nv, lo, hi, q)
+    type(cell_field), intent(inout) :: data
+    integer, intent(in) :: nv, lo, hi
+    real(c_double), intent(in) :: q(:,lo:)
+    allocate(data%values(nv, lo:hi, 1:1, 1:1, 1))
+    data%values = 0
+    data%values(1:size(q,1), :, 1, 1, 1) = q
+  end subroutine
+
+  subroutine fo_ni_flattening(n, q, flat) bind(C)
+    !$macro_imports
+    integer(c_long), value :: n
+    real(c_double), intent(in) :: q(7, -2:n+1)
+    real(c_double), intent(out) :: flat(0:n-1)
+    type(cell_field) :: data, flatf
+    type(hydro_parameters) :: params
+    integer :: inputMap(7), lo(3), hi(3)
+    !$macro_declarations
+    inputMap = [1, 2, 3, 4, 5, 6, 7]
+    call load(data, 7, -2, int(n) + 1, q)
+    allocate(flatf%values(1, 0:n-1, 1:1, 1:1, 1))
+    lo = [0, 1, 1]; hi = [int(n) - 1, 1, 1]
+    status = HY_BAD_INPUT
+    @hy_computeFlattening(data,inputMap,1,lo,hi,1,params,flatf,status)@
+    if (status /= HY_OK) return
+    flat = flatf%values(1, :, 1, 1, 1)
+  end subroutine
+
+  subroutine fo_ni_weno(n, q, eint, flat, smalldens, smallpres, qminus, qplus) bind(C)
+    !$macro_imports
+    integer(c_long), value :: n
+    real(c_double), intent(in) :: q(7, -2:n+1), eint(-2:n+1), flat(0:n-1)
+    real(c_double), value :: smalldens, smallpres
+    real(c_double), intent(out) :: qminus(7, 0:n-1), qplus(7, 0:n-1)
+    type(cell_field) :: data, flatf, minus, plus
+    type(hydro_parameters) :: params
+    integer :: inputMap(7), lo(3), hi(3), e(3), i
+    real(rk) :: qv(7)
+    !$macro_declarations
+    inputMap = [1, 2, 3, 4, 5, 6, 7]
+    call load(data, 7, -2, int(n) + 1, q)
+    data%values(7, :, 1, 1, 1) = eint
+    allocate(flatf%values(1, 0:n-1, 1:1, 1:1, 1))
+    flatf%values(1, :, 1, 1, 1) = flat
+    allocate(minus%values(7, 0:n-1, 1:1, 1:1, 1), plus%values(7, 0:n-1, 1:1, 1:1, 1))
+    params%density_floor = smalldens; params%pressure_floor = smallpres
+    lo = [0, 1, 1]; hi = [int(n) - 1, 1, 1]; e = [1, 0, 0]
+    @hy_reconstructDirection(data,inputMap,1,lo,hi,e,flatf,params,minus,plus)@
+    do i = 0, int(n) - 1
+      qv = minus%values(:, i, 1, 1, 1)
+      @hy_repairHydroState(qv,params)@
+      qminus(:, i) = qv
+      qv = plus%values(:, i, 1, 1, 1)
+      @hy_repairHydroState(qv,params)@
+      qplus(:, i) = qv
+    end do
+    status = HY_OK
+  end subroutine
+
+  subroutine fo_ni_riemann(n, qminus, qplus, shock, hybrid, tiny, flux) bind(C)
+    !$macro_imports
+    integer(c_long), value :: n, hybrid
+    real(c_double), intent(in) :: qminus(7, -1:n), qplus(7, -1:n)
+    integer(c_long), intent(in) :: shock(-1:n)
+    real(c_double), value :: tiny
+    real(c_double), intent(out) :: flux(5, 0:n)
+    type(cell_field) :: data
+    type(hydro_workspace) :: work
+    type(hydro_parameters) :: params
+    integer :: i, j, k, d, e(3), block, shockVariable
+    real(rk) :: ql(7), qr(7), ul(5), ur(5), fl(5), fr(5), usl(5), usr(5), f(5)
+    real(rk) :: sl, sr, speed, contact, pstar, maxSpeed
+    logical :: vacuum, inShock
+    !$macro_declarations
+    allocate(data%values(1, -1:n, 1:1, 1:1, 1))
+    data%values(1, :, 1, 1, 1) = real(shock, rk)
+    call load(work%minus, 7, -1, int(n), qminus)
+    call load(work%plus, 7, -1, int(n), qplus)
+    params%hybrid = hybrid /= 0; params%shock_marker_present = .true.
+    params%tiny_state = tiny
+    shockVariable = 1; block = 1; d = 1; e = [1, 0, 0]; j = 1; k = 1; maxSpeed = 0
+    status = HY_BAD_STATE
+    do i = 0, int(n)
+!@RIEMANN_FACE@
+      flux(:, i) = f
+    end do
+    status = HY_OK
+  end subroutine
+
+  subroutine fo_ni_faceflux(n, q, eint, shock, hybrid, tiny, smalldens, smallpres, cvisc, &
+                            flux) bind(C)
+    !$macro_imports
+    integer(c_long), value :: n, hybrid
+    real(c_double), intent(in) :: q(7, -3:n+2), eint(-3:n+2)
+    integer(c_long), intent(in) :: shock(-1:n)
+    real(c_double), value :: tiny, smalldens, smallpres, cvisc
+    real(c_double), intent(out) :: flux(5, 0:n)
+    type(cell_field) :: data
+    type(flux_field) :: fx
+    type(hydro_workspace) :: work
+    type(hydro_parameters) :: params
+    integer :: wlo(3), whi(3), failedFace(4)
+    real(rk) :: maxSpeed
+    !$macro_declarations
+    call load(data, 8, -3, int(n) + 2, q)
+    data%values(7, :, 1, 1, 1) = eint
+    data%values(8, -1:n, 1, 1, 1) = real(shock, rk)
+    allocate(fx%values(5, 0:n, 1:1, 1:1, 1, 1))
+    wlo = [-1, 1, 1]; whi = [int(n), 1, 1]
+    @hy_allocateWorkspace(work,wlo,whi,1)@
+    params%flattening = .true.; params%hybrid = hybrid /= 0
+    params%shock_marker_present = .true.
+    params%density_floor = smalldens; params%pressure_floor = smallpres
+    params%tiny_state = tiny; params%viscosity = cvisc
+    call hy_getFaceFlux(data, fx, 1, [0, 1, 1], [int(n) - 1, 1, 1], [-3, 1, 1], &
+                        [int(n) + 2, 1, 1], 1, [1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5], 8, &
+                        params, work, maxSpeed, status, failedFace)
+    flux = fx%values(:, :, 1, 1, 1, 1)
+  end subroutine
+
+  subroutine fo_ni_shockdetect(n, q, tiny, shock) bind(C)
+    integer(c_long), value :: n
+    real(c_double), intent(in) :: q(7, -1:n)
+    real(c_double), value :: tiny
+    integer(c_long), intent(out) :: shock(0:n-1)
+    type(cell_field) :: state, sound
+    integer :: failedCell(3)
+    call load(state, 8, -1, int(n), q)
+    allocate(sound%values(1, -1:n, 1:1, 1:1, 1))
+    call hy_shockDetect(state, sound, 1, [-1, 1, 1], [int(n), 1, 1], [0, 1, 1], &
+                        [int(n) - 1, 1, 1], 1, [1, 2, 3, 4, 5, 6], 8, tiny, 0.5_rk, 0.1_rk, &
+                        status, failedCell)
+    shock = nint(state%values(8, 0:n-1, 1, 1, 1), c_long)
+  end subroutine
+
+  function fo_ni_cfldt(n, q, dx, cfl) result(dt) bind(C)
+    integer(c_long), value :: n
+    real(c_double), intent(in) :: q(7, 0:n-1)
+    real(c_double), value :: dx, cfl
+    real(c_double) :: dt
+    type(cell_field) :: state
+    real(rk) :: xs(0:n-1), dxs(0:n-1), ux(0:n-1), one(1), zero(1), maxSig
+    integer :: loc(5), failedCell(3)
+    call load(state, 7, 0, int(n) - 1, q)
+    xs = 0; dxs = dx; ux = 0; one = 1; zero = 0
+    dt = huge(1._rk); loc = 0; maxSig = 0
+    call hy_computeDt(state, 1, [0, 1, 1], [int(n) - 1, 1, 1], [0, 1, 1], [int(n) - 1, 1, 1], &
+                      1, [1, 2, 3, 4, 5, 6], xs, zero, dxs, one, one, ux, zero, zero, &
+                      DT_CARTESIAN, cfl, 1, 0, dt, loc, maxSig, status, failedCell)
+  end function
+
+  subroutine fo_ni_rkupdate(n, s0, s, flux, dt, dx, c1, c2, c3, smalldens, smalle) bind(C)
+    integer(c_long), value :: n
+    real(c_double), intent(in) :: s0(6, 0:n-1), flux(5, 0:n)
+    real(c_double), intent(inout) :: s(6, 0:n-1)
+    real(c_double), value :: dt, dx, c1, c2, c3, smalldens, smalle
+    type(cell_field) :: ref, cur, grav
+    type(flux_field) :: fx
+    integer :: failedCell(3)
+    call load(ref, 6, 0, int(n) - 1, s0)
+    call load(cur, 6, 0, int(n) - 1, s)
+    allocate(grav%values(3, 0:n-1, 1:1, 1:1, 1))
+    grav%values = 0
+    allocate(fx%values(5, 0:n, 1:1, 1:1, 1, 1))
+    fx%values(:, :, 1, 1, 1, 1) = flux
+    call hy_updateSolution(ref, cur, fx, grav, 1, [0, 1, 1], [int(n) - 1, 1, 1], 1, &
+                           [dx, 1._rk, 1._rk], [c1, c2, c3], dt, dt, [1, 2, 3, 4, 5, 6], &
+                           [1, 2, 3, 4, 5], [1, 2, 3], [1, 1], smalldens, smalle, &
+                           .false., .false., status, failedCell)
+    s = cur%values(:, :, 1, 1, 1)
+  end subroutine
+end module

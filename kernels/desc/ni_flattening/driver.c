@@ -1,0 +1,48 @@
+#include "hydro.h"
+
+void ni_flattening(long n, const double *q, double *flat);
+void ref_ni_flattening(long n, const double *q, double *flat);
+
+#define G 2
+
+static const struct {
+    long n;
+    int scenario;
+} CASES[] = {{1, TUBE}, {2, STRONG}, {3, SOD}, {5, SMOOTH}, {16, STRONG}, {33, CONTACT}, {64, SUPERSONIC},
+             {100, VORTEX}, {60, NEARFLOOR}, {257, TUBE}, {300, NOISE}, {1000, STRONG}};
+
+int main(void)
+{
+    for (unsigned s = 0; s < sizeof CASES / sizeof *CASES; s++) {
+        long n = CASES[s].n, m = n + 2 * G;
+        char label[48];
+        snprintf(label, sizeof label, "n%ld_%s", n, SCENARIO[CASES[s].scenario]);
+        begin(label);
+
+        double *q = vec(7 * m), *want = vec(n), *again = vec(n);
+        int regen = 0, ok = 0;
+        for (; regen < MAX_REGEN && !ok; regen += !ok) {
+            unsigned seed = 7200 + 100 * s + regen;
+            hydro_state(q, m, CASES[s].scenario, &seed);
+            ref_ni_flattening(n, q, want);
+            double *qx = perturbed(q, 7 * m, &seed);
+            ref_ni_flattening(n, qx, again);
+            ok = stable(again, want, n);
+            vec_free(qx);
+        }
+        report_regen(label, regen, ok);
+
+        double *q0 = copy(q, 7 * m), *flat = vec(n);
+        ABI_CALL(ni_flattening, n, q, flat);
+        expect_abi();
+
+        expect_close("flat", flat, want, n);
+        expect_unchanged("q", q, q0, 7 * m);
+        expect_guards("q", q, 7 * m);
+        expect_guards("flat", flat, n);
+        end();
+
+        vec_free(q); vec_free(q0); vec_free(flat); vec_free(want); vec_free(again);
+    }
+    return failed_sizes;
+}
