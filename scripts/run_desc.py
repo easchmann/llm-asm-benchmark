@@ -22,10 +22,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEN = os.path.join(ROOT, "scripts", "gen_desc.py")
 
 
-def finished(run_dir):
+def finished(run_dir, retry_interrupted=False):
+    # a cell whose first round got no answer (gateway error) is not finished; with retry_interrupted, neither is a
+    # cell whose last try ended on a gateway error in a repair round (it starts again from round 0, and
+    # trajectories() keeps the last complete try)
     done = set()
     for r in load_records(run_dir):
-        if r.get("stop_reason") == "api_error" and r.get("round", 0) == 0:
+        if r.get("stop_reason") == "api_error" and (r.get("round", 0) == 0 or retry_interrupted):
             done.discard(r["cell"])
         elif r.get("stop_reason"):
             done.add(r["cell"])
@@ -98,6 +101,8 @@ def main():
     p.add_argument("--no-nonce", action="store_true", help="no call-id in prompts and no gateway cache: identical cells send identical requests")
     p.add_argument("--start-from", help="run dir: only cells that failed round 0 there, starting from that reply")
     p.add_argument("--remaining", action="store_true", help="print the number of cells still to do and exit")
+    p.add_argument("--retry-interrupted", action="store_true",
+                   help="also redo cells whose last try ended on a gateway error in a repair round")
     planning = p.add_mutually_exclusive_group()
     planning.add_argument("--plan", action="store_true", help="ask for an implementation plan before the code")
     planning.add_argument("--plan-from", help="dir with reference plans <kernel>/<level>.txt given to the model instead")
@@ -124,7 +129,7 @@ def main():
     if args.start_from:
         todo = {cell for cell, rounds in trajectories(load_records(args.start_from)).items()
                 if rounds[0]["stage"] not in ("pass", "no_answer")}
-    done = finished(run_dir)
+    done = finished(run_dir, args.retry_interrupted)
     cells = [(repeat, kernel, level, model, cell_id(kernel, level, model_label(model, args.reasoning_effort, args.thinking), repeat))
              for repeat, kernel, level, model in itertools.product(range(args.repeats), args.kernels, args.levels, args.models)]
     cells = [c for c in cells if c[4] not in done and (todo is None or c[4] in todo)]

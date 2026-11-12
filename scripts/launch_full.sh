@@ -7,6 +7,10 @@
 # KERNEL_LIST="k1 k2 ..." (or KERNEL_LIST=hydro) replaces the default kernel groups; each model's shards
 #   split the list between them (every 2nd kernel for kimi-1/2, every 3rd for glm-1/2/3)
 # KIMI_SHARDS=4 (with KERNEL_LIST) splits the list over kimi-1..4 instead (every 4th kernel)
+# new models (shards nemo-<i>, mimo-<i>, nemo-none-<i>, mimo-none-<i> for i = 1..NM_SHARDS, default 3): each takes every
+#   NM_SHARDS-th kernel of KERNEL_LIST, or of the 24 textbook kernels without KERNEL_LIST; *-none-* add --reasoning-effort none.
+#   They are never in the default shard list, name them explicitly.
+# SESSION_PREFIX (e.g. nm_) is put in front of the tmux session names
 # MAX_REPAIRS (default 5) and RUN_ARGS (extra run_desc options, e.g. "--temperature 0.6 --seed 42" or "--plan") apply to all shards
 
 set -euo pipefail
@@ -35,28 +39,44 @@ declare -A KERNELS=(
     [qwen]="$G1 $G2 $G3"
 )
 declare -A EXTRA=([qwen]="--reasoning-effort none")
+NM=${NM_SHARDS:-3}
+NEW=""
+for i in $(seq 1 "$NM"); do
+    for v in "" -none; do
+        MODEL[nemo$v-$i]=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B
+        MODEL[mimo$v-$i]=XiaomiMiMo/MiMo-V2.6-Pro-RL
+        for m in nemo mimo; do
+            KERNELS[$m$v-$i]=""
+            [ -z "$v" ] || EXTRA[$m$v-$i]="--reasoning-effort none"
+            NEW="$NEW $m$v-$i"
+        done
+    done
+done
 # shard "i of k": the share of KERNEL_LIST a shard takes
 K=${KIMI_SHARDS:-2}
 declare -A PART=([kimi-1]="1 $K" [kimi-2]="2 $K" [kimi-3]="3 $K" [kimi-4]="4 $K" [glm-1]="1 3" [glm-2]="2 3" [glm-3]="3 3" [deepseek]="1 1" [qwen]="1 1")
+for s in $NEW; do PART[$s]="${s##*-} $NM"; done
 LIST=${KERNEL_LIST:-}
 [ "$LIST" = hydro ] && LIST=$HYDRO
 ALL="kimi-1 kimi-2 $([ "$K" = 4 ] && echo kimi-3 kimi-4 || true) glm-1 glm-2 glm-3 deepseek qwen"
 
 [ "${DRY_RUN:-0}" = 1 ] || mkdir -p "$ROOT/results/$RUN_ID/logs"
 for shard in ${@:-$ALL}; do
-    [ -n "${MODEL[$shard]:-}" ] || { echo "unknown shard: $shard (known: $ALL)"; exit 1; }
+    [ -n "${MODEL[$shard]:-}" ] || { echo "unknown shard: $shard (known: $ALL $NEW)"; exit 1; }
     kernels=${KERNELS[$shard]}
-    [ -n "$kernels" ] || [ -n "$LIST" ] || { echo "$shard needs KERNEL_LIST and KIMI_SHARDS=4"; exit 1; }
-    if [ -n "$LIST" ]; then
+    list=$LIST
+    [[ " $NEW " == *" $shard "* ]] && [ -z "$list" ] && list="$G1 $G2 $G3"
+    [ -n "$kernels" ] || [ -n "$list" ] || { echo "$shard needs KERNEL_LIST and KIMI_SHARDS=4"; exit 1; }
+    if [ -n "$list" ]; then
         read -r part of <<< "${PART[$shard]}"
-        kernels=$(i=0; for k in $LIST; do [ $((i % of + 1)) = "$part" ] && echo -n "$k "; i=$((i + 1)); done; true)
+        kernels=$(i=0; for k in $list; do [ $((i % of + 1)) = "$part" ] && echo -n "$k "; i=$((i + 1)); done; true)
         [ -n "$kernels" ] || continue
     fi
     if [ -n "${ONLY:-}" ]; then
         kernels=$(for k in $kernels; do [[ " $ONLY " == *" $k "* ]] && echo -n "$k "; done; true)
         [ -n "$kernels" ] || continue
     fi
-    session="$RUN_ID-$shard"
+    session="${SESSION_PREFIX:-}$RUN_ID-$shard"
     cmd="python3 scripts/run_desc.py --run-id $RUN_ID --repeats $REPEATS --levels L0 L1 L2 L3 \
 --kernels $kernels --models ${MODEL[$shard]} ${EXTRA[$shard]:-} \
 --max-repairs ${MAX_REPAIRS:-5} --feedback compile+tests ${RUN_ARGS:-} --shard $shard 2>&1 | tee -a results/$RUN_ID/logs/$shard.out"
@@ -81,4 +101,4 @@ done
 
 echo
 echo "watch:  python3 scripts/progress.py results/$RUN_ID --repeats $REPEATS"
-echo "attach: tmux attach -t $RUN_ID-<shard>    stop one: tmux kill-session -t $RUN_ID-<shard>"
+echo "attach: tmux attach -t ${SESSION_PREFIX:-}$RUN_ID-<shard>    stop one: tmux kill-session -t ${SESSION_PREFIX:-}$RUN_ID-<shard>"
