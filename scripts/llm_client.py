@@ -15,6 +15,10 @@ BASE_URL = os.environ.get("RIVAULT_BASE_URL", "https://api.class2.llm.ai.r-ccs.r
 API_KEY = os.environ.get("RIVAULT_API_KEY")
 BACKEND = os.environ.get("LLM_BACKEND", "http")   # claude-cli: scripts/claude_cli.py, through the Claude subscription
 REQUEST_TIMEOUT = 900
+# LLM_STREAM=1: stream the answer (server-sent events) and assemble it here. The gateway cuts non-streamed requests
+# at 600 s (504), which loses every answer that takes longer; a streamed request is not cut (2026-11-12: MiMo
+# faceflux L0, 104k tokens in 1993 s). Same request otherwise; records get "stream": true.
+STREAM = os.environ.get("LLM_STREAM") == "1"
 
 # Retry policy for transient gateway failures (504/502/503/429, timeout, conn reset).
 # These were the dominant api_error cause in the 2026-09-28 runs (Reasoning-Small /
@@ -170,7 +174,8 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
     if no_cache:
         body_dict["cache"] = {"no-cache": True, "no-store": True}
     body_dict.update(extra_body or {})
-    body = json.dumps(body_dict).encode()
+    sent = dict(body_dict, **({"stream": True, "stream_options": {"include_usage": True}} if STREAM else {}))
+    body = json.dumps(sent).encode()
     req = urllib.request.Request(
         f"{base_url}/chat/completions", data=body,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -227,7 +232,9 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
         resolved_model = http_resp.headers.get("X-Litellm-Model-Name")
         cache_headers = {k.lower(): v for k, v in http_resp.headers.items() if "cache" in k.lower()}
         try:
-            resp = json.loads(http_resp.read())
+            resp = read_stream(http_resp) if STREAM else json.loads(http_resp.read())
+            if STREAM and cost is None:
+                cost = to_float(resp.get("usage", {}).get("cost"))
         except Exception as e:
             if attempt < MAX_RETRIES:
                 raise _TransientError(LlmError(str(e),
@@ -282,7 +289,31 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
         "cache_headers": cache_headers,
         "sampling_params": {k: body_dict[k] for k in ("temperature", "top_p", "seed", "reasoning_effort", *(extra_body or {}))
                             if k in body_dict},
+        **({"record": {"stream": True}} if STREAM else {}),
     }
+
+
+def read_stream(http_resp):
+    """assemble a streamed chat/completions answer into the shape of a non-streamed response"""
+    content, reasoning, finish, usage, model = [], [], None, {}, None
+    for line in http_resp:
+        line = line.strip()
+        if not line.startswith(b"data:") or line == b"data: [DONE]":
+            continue
+        chunk = json.loads(line[5:])
+        if "error" in chunk:
+            raise LlmError(f"stream error: {_clip_error(chunk['error'])}")
+        model = chunk.get("model", model)
+        usage = chunk.get("usage") or usage
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta") or {}
+            content.append(delta.get("content") or "")
+            reasoning.append(delta.get("reasoning_content") or delta.get("reasoning") or "")
+            finish = choice.get("finish_reason") or finish
+    if finish is None:
+        raise LlmError("stream ended without finish_reason")
+    message = {"content": "".join(content) if any(content) else None, "reasoning_content": "".join(reasoning) or None}
+    return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage, "model": model}
 
 
 class _TransientError(Exception):
