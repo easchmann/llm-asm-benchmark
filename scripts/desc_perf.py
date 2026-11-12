@@ -2,6 +2,8 @@
 # speed of passing answers relative to gcc -O2 -march=x86-64-v3 on ref.c, from the timings of perf_run.py
 # geometric means weight kernels equally (geomean over kernels of the per-kernel geomean), 95% CI by bootstrap over kernels
 # usage: python3 scripts/desc_perf.py RUN_DIR... [--perf results/perf] [--metric med|min] [--plots DIR] > report.md
+# --library DIR: the library baselines (perf_run.py --libraries) come from another perf directory on the same host and
+# core; LLM asm / library is then (asm speedup over gcc-O2-v3 in --perf) / (library speedup over gcc-O2-v3 in DIR)
 
 import argparse
 import collections
@@ -13,6 +15,7 @@ import random
 import re
 import statistics
 import subprocess
+import sys
 
 from desc_repair import CATEGORY, trajectories
 from desc_thinking import auto_pairs, match
@@ -24,6 +27,7 @@ from perf_run import BASELINES, MAX_TRIES, REFERENCE, SIZES, final, load_timings
 LEVELS = ["L0", "L1", "L2", "L3"]
 VARIANTS = ["gcc-O2-scalar", "gcc-O3-native", "gcc-O3-native-fastmath", "clang-O3-native", "hand"]
 FORTRAN_VARIANTS = ["fortran-spark", "fortran-ni", "fortran-spark-asis", "fortran-ni-asis"]
+LIBRARY_VARIANTS = ["openblas", "fftw"]
 AS_FAST, WITHIN, SLOW = 0.98, 0.5, 0.1
 COLORS = ["2A78D6", "EB6834", "1BAF7A", "EDA100", "E87BA4", "008300", "7A5BD6", "8C6D3F", "C3C2B7", "0D366B"]
 ARITH_RE = re.compile(r"^(p?add|p?sub|p?mul|div|sqrt|fn?m(add|sub)|max|min|hadd|p?cmp|p?and|p?or|p?xor|ps[lr]|popcnt|"
@@ -360,6 +364,48 @@ def section_fortran(cells, data, kernels):
     table(["asm model (run)", "size", "vs Spark Fortran", "kernels", "vs NewImpl Fortran", "kernels"], rows)
 
 
+def section_library(cells, data, lib, kernels):
+    # kernels with a library baseline in lib, also those that --perf has no baselines for (e.g. cholesky, lu, fft)
+    kernels = sorted({k for k in set(kernels) | {k for k, _ in lib.base_hash}
+                      if any((k, v) in lib.base_hash for v in LIBRARY_VARIANTS)})
+    if not kernels:
+        return
+    variants = [v for v in LIBRARY_VARIANTS if any((k, v) in lib.base_hash for k in kernels)]
+    heading(f"Library baselines: speedup over {REFERENCE}")
+    print("The kernel computed by an expert library through kernels/desc/common/blas_shim.c (openblas: OpenBLAS "
+          "serial build, CBLAS row-major, its LAPACK for cholesky and lu) or kernels/desc/common/fftw_shim.c (fftw: "
+          "FFTW 3, plan made outside the timed calls); kernels that are several BLAS operations call them in the "
+          "order of ref.c.")
+    if lib is not data:
+        d = [lib.ref(k, s) / data.base[k, REFERENCE, s] - 1 for k in kernels for s in SIZES
+             if lib.ref(k, s) and data.base.get((k, REFERENCE, s))]
+        print(f"Measured in a separate session; the ratios below go through {REFERENCE} of each session, which differs "
+              f"between the sessions by median {100 * statistics.median(d):+.2f}%, max |dev| "
+              f"{100 * max(map(abs, d)):.2f}% ({len(d)} kernel sizes).")
+    print()
+    for size in SIZES:
+        rows = [[k, fmt_time(lib.ref(k, size))] +
+                [f"{lib.ref(k, size) / lib.base[k, v, size]:.2f}x" if lib.ref(k, size) and lib.base.get((k, v, size))
+                 else "-" for v in variants] for k in kernels]
+        print(f"**{size}**\n")
+        table(["kernel", REFERENCE] + variants, rows)
+    heading("LLM asm vs the libraries: geomean of per-kernel ratios [95% CI]")
+    print("Ratios > 1 mean the LLM asm is faster than the library. Kernels with a library baseline.\n")
+    asm = [c for c in cells if c["lang"] == "asm" and c["kernel"] in kernels]
+    variants = [v for v in variants if any((c["kernel"], v) in lib.base_hash for c in asm)]
+    rows = []
+    for g in sorted({c["group"] for c in asm}):
+        for size in SIZES:
+            a = by_kernel([c for c in asm if c["group"] == g], size)
+            row = [g, size]
+            for v in variants:
+                pairs = {k: [(geomean(xs), lib.ref(k, size) / lib.base[k, v, size])] for k, xs in a.items()
+                         if lib.base.get((k, v, size)) and lib.ref(k, size)}
+                row += [fmt_ci(ratio_ci(pairs)), len(pairs)]
+            rows.append(row)
+    table(["asm model (run)", "size"] + [x for v in variants for x in (f"vs {v}", "kernels")], rows)
+
+
 def section_thinking(run_dirs, cells):
     variants = load_variants(run_dirs)
     pairs = auto_pairs(variants)
@@ -579,8 +625,12 @@ def main():
     p.add_argument("--plots")
     p.add_argument("--host")
     p.add_argument("--core", type=int)
+    p.add_argument("--library")
     args = p.parse_args()
     data = Data(args.perf, args.metric, args.host, args.core)
+    lib = Data(args.library, args.metric, args.host, args.core) if args.library else data
+    if lib.env and (lib.env["host"], lib.env["core"]) != (data.env["host"], data.env["core"]):
+        sys.exit(f"{args.library} was measured on {lib.env['host']} core {lib.env['core']}, not on the host and core of --perf")
     cells = cells_of(args.run_dirs, data)
     kernels = sorted({p["kernel"] for p in data.programs if p["run"] == "baseline"})
 
@@ -590,6 +640,7 @@ def main():
     section_speed(cells)
     section_relative(cells, data)
     section_fortran(cells, data, kernels)
+    section_library(cells, data, lib, kernels)
     section_thinking(args.run_dirs, cells)
     section_repair(cells)
     section_combined(cells)

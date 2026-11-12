@@ -102,7 +102,7 @@ def strip_comments(src):
 
 def l0(ref, name):
     lines = [l for l in ref.splitlines() if not l.startswith("#include")]
-    start = next(i for i, l in enumerate(lines) if re.match(r"(void|double) ref_" + name + r"\(", l))
+    start = next(i for i, l in enumerate(lines) if re.match(r"(void|double|long) ref_" + name + r"\(", l))
     brace = next(i for i in range(start, len(lines)) if lines[i] == "{")
     assert lines[-1] == "}"
     body = [l[4:] if l.startswith("    ") else l for l in lines[brace + 1:-1]]
@@ -117,11 +117,11 @@ def compile_s(c_source, name, out):
         subprocess.run(["gcc", *HAND_FLAGS, "-S", path, "-o", out], check=True, cwd=tmp)
 
 
-def make(name):
+def make(name, ports=os.path.join(HERE, "ports"), mutants=MUTANTS):
     kdir = os.path.join(DESC, name)
-    port = open(os.path.join(HERE, "ports", name + ".c")).read()
+    port = open(os.path.join(ports, name + ".c")).read()
     ref = strip_comments(port)
-    ref, k = re.subn(r"^((?:void|double) )" + name + r"\(", r"\1ref_" + name + "(", ref, flags=re.M)
+    ref, k = re.subn(r"^((?:void|double|long) )" + name + r"\(", r"\1ref_" + name + "(", ref, flags=re.M)
     assert k == 1, name
     os.makedirs(os.path.join(kdir, "mutants"), exist_ok=True)
     open(os.path.join(kdir, "ref.c"), "w").write(ref)
@@ -132,7 +132,7 @@ def make(name):
     compile_s(hand_c, name, hand)
     for old in os.listdir(os.path.join(kdir, "mutants")):
         os.remove(os.path.join(kdir, "mutants", old))
-    for mutant, a, b in MUTANTS[name]:
+    for mutant, a, b in mutants[name]:
         assert hand_c.count(a) == 1, (name, mutant)
         compile_s(hand_c.replace(a, b), name, os.path.join(kdir, "mutants", mutant + ".S"))
     asm = open(hand).read()
@@ -141,7 +141,7 @@ def make(name):
     insn, mutant = (f"\tmovq\t$0, %{reg}", f"clobbers_{reg}") if reg else ("\tmovq\t$0, (%rsi)", "modifies_input")
     assert asm.count(f"\n{name}:\n") == 1
     open(os.path.join(kdir, "mutants", mutant + ".S"), "w").write(asm.replace(f"\n{name}:\n", f"\n{name}:\n{insn}\n", 1))
-    print(f"{name}: ref.c L0.txt hand.S, {len(MUTANTS[name]) + 1} mutants")
+    print(f"{name}: ref.c L0.txt hand.S, {len(mutants[name]) + 1} mutants")
 
 
 if __name__ == "__main__":

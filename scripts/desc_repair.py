@@ -24,6 +24,7 @@ CATEGORY = {
     "spark_flattening": "hydro", "ni_flattening": "hydro", "spark_shockdetect": "hydro", "spark_cfldt": "hydro",
     "spark_weno": "hydro", "spark_riemann": "hydro", "spark_rkupdate": "hydro", "spark_faceflux": "hydro",
     "ni_faceflux": "hydro",
+    "fft": "library", "cholesky": "library", "lu": "library", "cg": "library",
 }
 
 

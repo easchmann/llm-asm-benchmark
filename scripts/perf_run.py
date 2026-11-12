@@ -38,7 +38,7 @@ REFERENCE = "gcc-O2-v3"
 # Fortran baselines of the hydro kernels: the original Flash-X routine, Spark or NewImpl, from the FFLAGS_OPT build of
 # hydro/build_oracle.sh, called through hydro/fortran_shim.c; "-asis" uses the oracle wrappers (allocate and copy per call)
 HYDRO = os.path.join(ROOT, "hydro")
-# hydro mutants the benchmark input cannot reveal (their drivers catch them): the path they change is not taken on a
+# mutants the benchmark input cannot reveal (their drivers catch them): the path they change is not taken on a
 # realistic pencil, so --selftest reports them instead of failing
 BENCH_BLIND = {
     ("ni_faceflux", "no_density_floor"): "the density floor (1e-12) is never reached",
@@ -48,11 +48,20 @@ BENCH_BLIND = {
     ("spark_cfldt", "signed_velocity"): "the largest |u| is positive at the large size (caught at the small size)",
     ("spark_riemann", "vacuum_faces_not_zeroed"): "no near-vacuum faces",
     ("spark_shockdetect", "no_density_guard"): "the density guard (tiny = 1e-30) is never active",
+    ("cholesky", "accepts_zero_pivot"): "the benchmark matrix is positive definite",
+    ("cholesky", "zero_based_failure"): "the benchmark matrix is positive definite",
+    ("lu", "stops_at_zero_pivot"): "the benchmark matrix has no zero pivot",
 }
 FORTRAN_LIB = os.path.join(HYDRO, "build", "O2", "liboracle.a")
 FORTRAN = {"spark_flattening": ["spark"], "ni_flattening": ["ni"], "spark_faceflux": ["spark"], "ni_faceflux": ["ni"],
            **{k: ["spark", "ni"] for k in ("spark_weno", "spark_riemann", "spark_shockdetect", "spark_cfldt",
                                            "spark_rkupdate")}}
+# library baselines (--libraries): the kernel computed by an expert library through a shim with the kernel's C signature
+# in kernels/desc/common; variant: (shim, compile flags, link flags, kernels)
+LIBRARIES = {"openblas": ("blas_shim.c", ["-I/usr/include/openblas"], ["-l:libopenblas.so.0"],
+                          ["2mm", "3mm", "atax", "axpy", "bicg", "dot", "gemm", "gemver", "gesummv", "mvt", "nrm2",
+                           "scal", "syrk", "trmm", "trmv", "cholesky", "lu"]),
+             "fftw": ("fftw_shim.c", [], ["-l:libfftw3.so.3"], ["fft"])}
 TIMEOUT, CPU_SECONDS, MEM_MB = 120, 300, 4000
 MAX_TRIES, CANARY_EVERY, DRIFT, RECHECKS = 5, 50, 0.02, 50
 WARMUP_SECONDS = 60
@@ -139,6 +148,7 @@ class Builder:
         self.tmp = tempfile.mkdtemp(prefix="perf_build_")
         self.harness = {}
         self.gfortran = set()
+        self.libs = {}
 
     def compile(self, cmd, src):
         tmp = os.path.join(self.tmp, "x.o")
@@ -177,6 +187,17 @@ class Builder:
         self.gfortran.add(h)
         return h, ""
 
+    def library(self, kernel, variant):
+        shim, cflags, lflags, _ = LIBRARIES[variant]
+        tmp = os.path.join(self.tmp, "x.o")
+        r = subprocess.run(["gcc", "-O2", *cflags, f"-DK_{kernel}", "-c", os.path.join(DESC, "common", shim), "-o", tmp],
+                           capture_output=True, text=True)
+        if r.returncode:
+            return None, r.stderr[-2000:]
+        h = self.store(tmp, f"{kernel} {variant}".encode())
+        self.libs[h] = lflags
+        return h, ""
+
     def exe(self, kernel, h):
         path = os.path.join(self.bin_dir, kernel, harness_id(kernel), h)
         if os.path.exists(path):
@@ -192,7 +213,7 @@ class Builder:
                 objs.append(obj)
             self.harness[kernel] = objs
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        libs = ["-lgfortran"] if h in self.gfortran else []
+        libs = ["-lgfortran"] if h in self.gfortran else self.libs.get(h, [])
         r = subprocess.run(["gcc", *self.harness[kernel], os.path.join(self.obj_dir, h + ".o"), "-o", path, *libs, "-lm"],
                            capture_output=True, text=True)
         return (path, "") if r.returncode == 0 else (None, r.stderr[-2000:])
@@ -260,12 +281,16 @@ def fortran_variants(kernel):
     return [f"fortran-{impl}{asis}" for impl in FORTRAN.get(kernel, []) for asis in ("", "-asis")]
 
 
+def library_variants(kernel, libraries):
+    return [v for v, (*_, ks) in LIBRARIES.items() if kernel in ks] if libraries else []
+
+
 def answer_file(run_dir, r):
     base = os.path.join(run_dir, "code", f"{r['cell']}.r{r['round']}")
     return next((base + e for e in (".S", ".c") if os.path.exists(base + e)), None)
 
 
-def collect(run_dirs, builder, log):
+def collect(run_dirs, builder, log, libraries=False):
     rows = []
     for kernel in kernels():
         for variant in BASELINES:
@@ -279,6 +304,10 @@ def collect(run_dirs, builder, log):
             h, err = builder.fortran(kernel, variant)
             rows.append({"run": "baseline", "cell": f"{kernel}__{variant}", "kernel": kernel, "variant": variant,
                          "lang": "fortran", "hash": h, "build_error": err or None})
+        for variant in library_variants(kernel, libraries):
+            h, err = builder.library(kernel, variant)
+            rows.append({"run": "baseline", "cell": f"{kernel}__{variant}", "kernel": kernel, "variant": variant,
+                         "lang": "library", "hash": h, "build_error": err or None})
     for run_dir in run_dirs:
         run = os.path.basename(os.path.normpath(run_dir))
         cells = trajectories(load_records(run_dir))
@@ -329,13 +358,14 @@ def estimate(jobs):
     return sum(per.values())
 
 
-def selftest(builder, machine):
+def selftest(builder, machine, libraries=False):
     ok = True
     print("| kernel | program | small | large |\n|---|---|---|---|")
     for kernel in kernels():
         programs = [(v, builder.baseline(kernel, v)[0]) for v in BASELINES]
         programs.append(("hand", builder.answer(os.path.join(DESC, kernel, "hand.S"))[0]))
         programs += [(v, builder.fortran(kernel, v)[0]) for v in fortran_variants(kernel)]
+        programs += [(v, builder.library(kernel, v)[0]) for v in library_variants(kernel, libraries)]
         for m in sorted(glob.glob(os.path.join(DESC, kernel, "mutants", "*.S"))):
             programs.append(("mutant " + os.path.basename(m)[:-2], builder.answer(m)[0]))
         for label, h in programs:
@@ -414,6 +444,7 @@ def main():
     p.add_argument("--estimate", action="store_true")
     p.add_argument("--selftest", action="store_true")
     p.add_argument("--stability", action="store_true")
+    p.add_argument("--libraries", action="store_true", help="also time the LIBRARIES baselines")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     machine = Machine(args.core)
@@ -422,7 +453,7 @@ def main():
                          or os.sched_getaffinity(0))
     builder = Builder(args.out)
     if args.selftest:
-        sys.exit(0 if selftest(builder, machine) else 1)
+        sys.exit(0 if selftest(builder, machine, args.libraries) else 1)
     if args.stability:
         return stability(builder, machine, args.out)
 
@@ -434,7 +465,7 @@ def main():
         with open(log_path, "a") as f:
             f.write(line + "\n")
 
-    programs = collect(args.runs, builder, log)
+    programs = collect(args.runs, builder, log, args.libraries)
     save_programs(args.out, programs)
     env = environment(args.core, machine.node)
     where = (env["host"], args.core)
