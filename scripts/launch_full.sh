@@ -10,6 +10,8 @@
 # new models (shards nemo-<i>, mimo-<i>, nemo-none-<i>, mimo-none-<i> for i = 1..NM_SHARDS, default 3): each takes every
 #   NM_SHARDS-th kernel of KERNEL_LIST, or of the 24 textbook kernels without KERNEL_LIST; *-none-* add --reasoning-effort none.
 #   They are never in the default shard list, name them explicitly.
+# LEVELS (default "L0 L1 L2 L3") restricts the levels; REMAINING=1 prints each shard's number of unfinished cells
+#   (run_desc --remaining, needs RIVAULT_API_KEY) and their sum on the last line instead of starting anything
 # SESSION_PREFIX (e.g. nm_) is put in front of the tmux session names
 # MAX_REPAIRS (default 5) and RUN_ARGS (extra run_desc options, e.g. "--temperature 0.6 --seed 42" or "--plan") apply to all shards
 
@@ -60,7 +62,8 @@ LIST=${KERNEL_LIST:-}
 [ "$LIST" = hydro ] && LIST=$HYDRO
 ALL="kimi-1 kimi-2 $([ "$K" = 4 ] && echo kimi-3 kimi-4 || true) glm-1 glm-2 glm-3 deepseek qwen"
 
-[ "${DRY_RUN:-0}" = 1 ] || mkdir -p "$ROOT/results/$RUN_ID/logs"
+total=0
+[ "${DRY_RUN:-0}" = 1 ] || [ "${REMAINING:-0}" = 1 ] || mkdir -p "$ROOT/results/$RUN_ID/logs"
 for shard in ${@:-$ALL}; do
     [ -n "${MODEL[$shard]:-}" ] || { echo "unknown shard: $shard (known: $ALL $NEW)"; exit 1; }
     kernels=${KERNELS[$shard]}
@@ -77,9 +80,15 @@ for shard in ${@:-$ALL}; do
         [ -n "$kernels" ] || continue
     fi
     session="${SESSION_PREFIX:-}$RUN_ID-$shard"
-    cmd="python3 scripts/run_desc.py --run-id $RUN_ID --repeats $REPEATS --levels L0 L1 L2 L3 \
+    cmd="python3 scripts/run_desc.py --run-id $RUN_ID --repeats $REPEATS --levels ${LEVELS:-L0 L1 L2 L3} \
 --kernels $kernels --models ${MODEL[$shard]} ${EXTRA[$shard]:-} \
 --max-repairs ${MAX_REPAIRS:-5} --feedback compile+tests ${RUN_ARGS:-} --shard $shard 2>&1 | tee -a results/$RUN_ID/logs/$shard.out"
+    if [ "${REMAINING:-0}" = 1 ]; then
+        n=$(eval "${cmd%% 2>&1*} --remaining")
+        echo "$shard $n"
+        total=$((total + n))
+        continue
+    fi
     if [ "${DRY_RUN:-0}" = 1 ]; then
         echo "[$session] $cmd"
         continue
@@ -99,6 +108,7 @@ for shard in ${@:-$ALL}; do
     echo "started $session"
 done
 
+[ "${REMAINING:-0}" = 1 ] && { echo "$total"; exit 0; }
 echo
 echo "watch:  python3 scripts/progress.py results/$RUN_ID --repeats $REPEATS"
 echo "attach: tmux attach -t ${SESSION_PREFIX:-}$RUN_ID-<shard>    stop one: tmux kill-session -t ${SESSION_PREFIX:-}$RUN_ID-<shard>"
