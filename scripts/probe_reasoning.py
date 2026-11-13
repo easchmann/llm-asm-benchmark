@@ -50,7 +50,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--models", nargs="+", help="default: all models in PROBES")
     p.add_argument("--settings", nargs="+", help="reasoning_effort values to send, 'default' sends none (default: per model)")
-    p.add_argument("--glm-off", action="store_true", help="GLM only, with the settings in GLM_OFF")
+    p.add_argument("--glm-off", action="store_true", help="the off-switches in GLM_OFF (GLM unless --models is given)")
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--task", nargs=2, metavar=("KERNEL", "LEVEL"))
     p.add_argument("--log", default=os.path.join(ROOT, "results", "probe_reasoning.jsonl"))
@@ -64,7 +64,7 @@ def main():
         _, spec, description = load_kernel(*args.task)
         prompt = build_prompt(spec, description)
     if args.glm_off:
-        probes = [("zai-org/GLM-5.3-Flash", [s for s in GLM_OFF if not args.settings or s[0] in args.settings])]
+        probes = [(m, [s for s in GLM_OFF if not args.settings or s[0] in args.settings]) for m in args.models or ["zai-org/GLM-5.3-Flash"]]
     else:
         probes = [(m, list(map(effort_setting, args.settings or s))) for m, s in PROBES if not args.models or m in args.models]
         probes += [(m, list(map(effort_setting, args.settings or ["default"]))) for m in args.models or [] if m not in dict(PROBES)]

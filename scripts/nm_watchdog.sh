@@ -4,7 +4,7 @@
 cd "$(dirname "$0")/.." || exit 1
 LOG=nm_lanes/watchdog.log
 while :; do
-    for l in nemo-A nemo-B mimo-A mimo-B; do
+    for l in nemo-A nemo-B mimo-A mimo-B kpro-A kpro-B; do
         grep -q "lane nm_lanes/$l.txt done" "nm_lanes/$l.log" 2>/dev/null && continue
         alive=0
         if tmux has-session -t "nm_queue-$l" 2>/dev/null; then

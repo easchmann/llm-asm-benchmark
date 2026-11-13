@@ -7,7 +7,7 @@
 # KERNEL_LIST="k1 k2 ..." (or KERNEL_LIST=hydro) replaces the default kernel groups; each model's shards
 #   split the list between them (every 2nd kernel for kimi-1/2, every 3rd for glm-1/2/3)
 # KIMI_SHARDS=4 (with KERNEL_LIST) splits the list over kimi-1..4 instead (every 4th kernel)
-# new models (shards nemo-<i>, mimo-<i>, nemo-none-<i>, mimo-none-<i> for i = 1..NM_SHARDS, default 3): each takes every
+# new models (shards nemo-<i>, mimo-<i>, kpro-<i> and their *-none-<i> for i = 1..NM_SHARDS, default 3): each takes every
 #   NM_SHARDS-th kernel of KERNEL_LIST, or of the 24 textbook kernels without KERNEL_LIST; *-none-* add --reasoning-effort none.
 #   They are never in the default shard list, name them explicitly.
 # LEVELS (default "L0 L1 L2 L3") restricts the levels; REMAINING=1 prints each shard's number of unfinished cells
@@ -47,7 +47,8 @@ for i in $(seq 1 "$NM"); do
     for v in "" -none; do
         MODEL[nemo$v-$i]=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B
         MODEL[mimo$v-$i]=XiaomiMiMo/MiMo-V2.6-Pro-RL
-        for m in nemo mimo; do
+        MODEL[kpro$v-$i]=moonshotai/Kimi-K3.1-Pro
+        for m in nemo mimo kpro; do
             KERNELS[$m$v-$i]=""
             [ -z "$v" ] || EXTRA[$m$v-$i]="--reasoning-effort none"
             NEW="$NEW $m$v-$i"
