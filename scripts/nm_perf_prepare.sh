@@ -30,3 +30,12 @@ for run in ${@:-desc_full desc_thinking desc_viac desc_spark}; do
     find "$src/code" -maxdepth 1 -type f -exec cp -n -t "results/$run/code/" {} +
     echo "$run: code files $n0 -> $(ls "results/$run/code" | wc -l) (from $src)"
 done
+
+# the perf out dirs: objects of the already-timed programs (desc_perf.py reads code/obj for the SIMD profile);
+# perf_lib is not in git, so it is copied whole from lib the first time (only with the desc_lib argument)
+copy_obj() { mkdir -p "$2"; find "$1" -maxdepth 1 -type f -exec cp -n -t "$2" {} +; echo "$2: $(ls "$2" | wc -l) objects"; }
+copy_obj "$HOME/llm-asm-perf/results/perf/code/obj" results/perf/code/obj
+copy_obj "$HOME/llm-asm-spark/results/desc_spark/perf/code/obj" results/desc_spark/perf/code/obj
+if [[ " $* " == *" desc_lib "* ]] && [ ! -e results/perf_lib ]; then
+    cp -a "$HOME/llm-asm-lib/results/perf_lib" results/perf_lib && echo "results/perf_lib copied from lib"
+fi
