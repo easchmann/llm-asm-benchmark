@@ -69,8 +69,28 @@ SIBLING_BUSY, NEIGHBOUR_BUSY, NODE_BUSY = 0.05, 0.10, 0.25
 STRIP = ["--strip-all", "-R", ".comment", "-R", ".note.GNU-stack", "-R", ".note.gnu.property"]
 
 
+# --kernels: restrict the kernels (baselines, selftest, canaries) to a group, so an out dir keeps its scope when it is
+# extended from a worktree with more kernels: results/perf = textbook (24), desc_spark/perf = textbook hydro (33),
+# perf_lib = all (37). Groups: textbook, hydro, library (CATEGORY in desc_repair.py), or kernel names.
+ONLY_KERNELS = None
+
+
 def kernels():
-    return sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(DESC, "*", "bench.c")))
+    found = sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(DESC, "*", "bench.c")))
+    return [k for k in found if ONLY_KERNELS is None or k in ONLY_KERNELS]
+
+
+def kernel_group(names):
+    from desc_repair import CATEGORY
+    out = set()
+    for n in names:
+        if n == "textbook":
+            out |= {k for k, c in CATEGORY.items() if c not in ("hydro", "library")}
+        elif n in ("hydro", "library"):
+            out |= {k for k, c in CATEGORY.items() if c == n}
+        else:
+            out.add(n)
+    return out
 
 
 def harness_id(kernel):
@@ -445,7 +465,11 @@ def main():
     p.add_argument("--selftest", action="store_true")
     p.add_argument("--stability", action="store_true")
     p.add_argument("--libraries", action="store_true", help="also time the LIBRARIES baselines")
+    p.add_argument("--kernels", nargs="+", help="only these kernels or groups (textbook, hydro, library); default all")
     args = p.parse_args()
+    global ONLY_KERNELS
+    if args.kernels:
+        ONLY_KERNELS = kernel_group(args.kernels)
     os.makedirs(args.out, exist_ok=True)
     machine = Machine(args.core)
     os.sched_setaffinity(0, [c for c in os.sched_getaffinity(0)
