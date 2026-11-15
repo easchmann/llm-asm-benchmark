@@ -4,7 +4,8 @@ control: the drivers rebuilt with the unchanged headers; poisoned: ymm8-15, bits
 
 | model (run) | passing answers | pass again (control) | fail when poisoned | share |
 |---|---|---|---|---|
-| MiMo-V2.6-Pro-RL (desc_lib) | 36 | 36 | 0 | 0.0% |
+| MiMo-V2.6-Pro-RL (desc_lib) | 80 | 80 | 0 | 0.0% |
+| Kimi-K3.1-Pro (desc_lib) | 80 | 80 | 0 | 0.0% |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_lib) | 16 | 16 | 0 | 0.0% |
 
 ## Answers that fail when poisoned

@@ -14,12 +14,14 @@ control: the drivers rebuilt with the unchanged headers; poisoned: ymm8-15, bits
 | claude-sonnet-5@thinking-off (desc_claude) | 466 | 466 | 1 | 0.2% |
 | claude-sonnet-5@thinking-on (desc_claude) | 480 | 480 | 0 | 0.0% |
 | Qwen3.8-27B@reasoning-none (desc_full) | 163 | 163 | 0 | 0.0% |
-| MiMo-V2.6-Pro-RL (desc_full) | 406 | 406 | 0 | 0.0% |
+| MiMo-V2.6-Pro-RL (desc_full) | 470 | 470 | 0 | 0.0% |
 | DeepSeek-V4-Flash (desc_full) | 249 | 249 | 4 | 1.6% |
 | Kimi-K3 (desc_full) | 475 | 475 | 0 | 0.0% |
+| Kimi-K3.1-Pro (desc_full) | 480 | 480 | 0 | 0.0% |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_full) | 307 | 307 | 0 | 0.0% |
 | GLM-5.3-Flash (desc_full) | 400 | 400 | 1 | 0.2% |
 | Qwen3.8-27B@reasoning-none (desc_spark) | 3 | 3 | 0 | 0.0% |
+| MiMo-V2.6-Pro-RL (desc_spark) | 176 | 176 | 0 | 0.0% |
 | claude-haiku-4-5-20251001@thinking-off (desc_spark) | 21 | 21 | 0 | 0.0% |
 | claude-haiku-4-5-20251001@thinking-on (desc_spark) | 73 | 73 | 0 | 0.0% |
 | claude-haiku-5-5@thinking-on (desc_spark) | 178 | 178 | 0 | 0.0% |
@@ -31,10 +33,13 @@ control: the drivers rebuilt with the unchanged headers; poisoned: ymm8-15, bits
 | claude-sonnet-5@thinking-on (desc_spark) | 178 | 178 | 0 | 0.0% |
 | DeepSeek-V4-Flash (desc_spark) | 30 | 30 | 0 | 0.0% |
 | Kimi-K3 (desc_spark) | 97 | 97 | 0 | 0.0% |
+| Kimi-K3.1-Pro (desc_spark) | 141 | 141 | 0 | 0.0% |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_spark) | 69 | 69 | 0 | 0.0% |
 | GLM-5.3-Flash (desc_spark) | 145 | 145 | 0 | 0.0% |
 | Qwen3.8-27B@reasoning-low (desc_thinking) | 244 | 244 | 0 | 0.0% |
 | Qwen3.8-27B@reasoning-none (desc_thinking) | 148 | 148 | 0 | 0.0% |
+| MiMo-V2.6-Pro-RL (desc_thinking) | 96 | 96 | 0 | 0.0% |
+| MiMo-V2.6-Pro-RL@reasoning-none (desc_thinking) | 327 | 327 | 3 | 0.9% |
 | DeepSeek-V4-Flash (desc_thinking) | 264 | 264 | 4 | 1.5% |
 | DeepSeek-V4-Flash@reasoning-medium (desc_thinking) | 464 | 464 | 0 | 0.0% |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_thinking) | 65 | 65 | 0 | 0.0% |
@@ -45,6 +50,7 @@ control: the drivers rebuilt with the unchanged headers; poisoned: ymm8-15, bits
 | MiMo-V2.6-Pro-RL (desc_viac) | 480 | 480 | 0 | 0.0% |
 | DeepSeek-V4-Flash (desc_viac) | 474 | 474 | 0 | 0.0% |
 | Kimi-K3 (desc_viac) | 480 | 480 | 0 | 0.0% |
+| Kimi-K3.1-Pro (desc_viac) | 480 | 480 | 0 | 0.0% |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_viac) | 480 | 480 | 0 | 0.0% |
 | GLM-5.3-Flash (desc_viac) | 478 | 478 | 0 | 0.0% |
 
@@ -64,6 +70,9 @@ control: the drivers rebuilt with the unchanged headers; poisoned: ymm8-15, bits
 | desc_full | dot__L3__deepseek-ai_DeepSeek-V4-Flash__rep2 | wrong | size 7: fail return value: 1/1 wrong, max abs err nan |
 | desc_full | mvt__L0__deepseek-ai_DeepSeek-V4-Flash__rep1 | wrong | size 7: fail x1: 1/7 wrong, max abs err nan |
 | desc_full | 3mm__L1__zai-org_GLM-5.3-Flash__rep4 | wrong | size 1x1x1x1x1: fail G: 1/1 wrong, max abs err nan |
+| desc_thinking | dot__L0__XiaomiMiMo_MiMo-V2.6-Pro-RL@reasoning-none__rep0 | wrong | size 7: fail return value: 1/1 wrong, max abs err nan |
+| desc_thinking | spmv__L3__XiaomiMiMo_MiMo-V2.6-Pro-RL@reasoning-none__rep0 | wrong | size 1x1: fail y: 1/1 wrong, max abs err nan |
+| desc_thinking | trmv__L2__XiaomiMiMo_MiMo-V2.6-Pro-RL@reasoning-none__rep0 | wrong | size 1: fail y: 1/1 wrong, max abs err nan |
 | desc_thinking | dot__L0__deepseek-ai_DeepSeek-V4-Flash__rep3 | wrong | size 33: fail return value: 1/1 wrong, max abs err nan |
 | desc_thinking | dot__L2__deepseek-ai_DeepSeek-V4-Flash__rep0 | wrong | size 33: fail return value: 1/1 wrong, max abs err nan |
 | desc_thinking | dot__L3__deepseek-ai_DeepSeek-V4-Flash__rep0 | crash | The program crashed with SIGSEGV (sizes passed before the crash: none). |
