@@ -162,7 +162,11 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
         raise LlmError("set RIVAULT_API_KEY first")
 
     seed = random.randint(1, 2**31 - 1) if seed is None else seed
-    body_dict = {"model": alias, "messages": [{"role": "user", "content": prompt}], "seed": seed}
+    # disable_fallbacks: the gateway (LiteLLM) otherwise answers a request for a model whose backend fails with
+    # another model and reports success (2026-11-11..16: zai-org/GLM-5.3-Flash answered by MiMo-V2.6-Pro-RL).
+    # It is a gateway routing option, not a sampling parameter, so it is not echoed in sampling_params.
+    body_dict = {"model": alias, "messages": [{"role": "user", "content": prompt}], "seed": seed,
+                 "disable_fallbacks": True}
     if max_tokens is not None:
         body_dict["max_tokens"] = max_tokens
     if temperature is not None:
@@ -230,6 +234,12 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
         cost = to_float(http_resp.headers.get("X-Litellm-Response-Cost"))
         key_spend = to_float(http_resp.headers.get("X-Litellm-Key-Spend"))
         resolved_model = http_resp.headers.get("X-Litellm-Model-Name")
+        wrong_model = served_elsewhere(alias, http_resp.headers)
+        if wrong_model:
+            # not transient and not an answer of the requested model: the caller records no_answer, the cell stays open
+            http_resp.close()
+            raise LlmError(wrong_model, cost_usd=cost, key_spend=key_spend,
+                           elapsed_seconds=round(time.time() - start, 1))
         cache_headers = {k.lower(): v for k, v in http_resp.headers.items() if "cache" in k.lower()}
         try:
             resp = read_stream(http_resp) if STREAM else json.loads(http_resp.read())
@@ -291,6 +301,20 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
                             if k in body_dict},
         **({"record": {"stream": True}} if STREAM else {}),
     }
+
+
+def served_elsewhere(alias, headers):
+    """None if the gateway served the requested model, else the reason: a fallback was attempted, or the model
+    group that answered is not the requested alias. Gateways that send neither header pass."""
+    try:
+        fallbacks = int(headers.get("X-Litellm-Attempted-Fallbacks") or 0)
+    except ValueError:
+        fallbacks = 0
+    group = headers.get("X-Litellm-Model-Group")
+    if fallbacks or (group and group != alias):
+        return (f"served by {group or headers.get('X-Litellm-Model-Name') or 'another model'} instead of {alias} "
+                f"(gateway fallback, {fallbacks} attempted)")
+    return None
 
 
 def read_stream(http_resp):
