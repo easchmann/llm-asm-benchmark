@@ -5,6 +5,10 @@
 #        python3 scripts/perf_run.py --estimate RUN_DIR...   count programs and estimate the time
 #        python3 scripts/perf_run.py --selftest              baselines and hand.S pass both sizes, mutants are caught
 #        python3 scripts/perf_run.py --stability             same binary measured repeatedly, also next to a busy neighbour
+#        python3 scripts/perf_run.py --extra-programs FILE.jsonl --kernels K... --out DIR   time extra programs as
+#            baselines (e.g. hand-transformed C): one JSON object per line, {"kernel", "variant", "file", "cmd"};
+#            "cmd" is the compiler command (default: gcc C_FLAGS for .c, gcc for .S); C files define ref_<kernel>
+#            like ref.c and are compiled with -Dref_<kernel>=<function>
 
 import argparse
 import collections
@@ -189,6 +193,14 @@ class Builder:
     def answer(self, path):
         return self.compile(["gcc", *C_FLAGS] if path.endswith(".c") else ["gcc"], path)
 
+    def extra(self, e):
+        path = e["file"]
+        if path.endswith(".c"):
+            cmd = [*e.get("cmd", ["gcc", *C_FLAGS]), f"-Dref_{e['kernel']}={function_name(e['kernel'])}"]
+        else:
+            cmd = e.get("cmd", ["gcc"])
+        return self.compile(cmd, path)
+
     def baseline(self, kernel, variant):
         name = function_name(kernel)
         return self.compile([*BASELINES[variant], f"-Dref_{kernel}={name}"], os.path.join(DESC, kernel, "ref.c"))
@@ -310,7 +322,7 @@ def answer_file(run_dir, r):
     return next((base + e for e in (".S", ".c") if os.path.exists(base + e)), None)
 
 
-def collect(run_dirs, builder, log, libraries=False):
+def collect(run_dirs, builder, log, libraries=False, extras=()):
     rows = []
     for kernel in kernels():
         for variant in BASELINES:
@@ -328,6 +340,15 @@ def collect(run_dirs, builder, log, libraries=False):
             h, err = builder.library(kernel, variant)
             rows.append({"run": "baseline", "cell": f"{kernel}__{variant}", "kernel": kernel, "variant": variant,
                          "lang": "library", "hash": h, "build_error": err or None})
+    for e in extras:
+        if e["kernel"] not in kernels():
+            continue
+        h, err = builder.extra(e)
+        rows.append({"run": "baseline", "cell": f"{e['kernel']}__{e['variant']}", "kernel": e["kernel"],
+                     "variant": e["variant"], "lang": "c" if e["file"].endswith(".c") else "asm", "file": e["file"],
+                     "cmd": e.get("cmd"), "extra": True, "hash": h, "build_error": err or None})
+        if err:
+            log(f"extra {e['kernel']} {e['variant']}: build failed: {err[:300]}")
     for run_dir in run_dirs:
         run = os.path.basename(os.path.normpath(run_dir))
         cells = trajectories(load_records(run_dir))
@@ -466,6 +487,7 @@ def main():
     p.add_argument("--stability", action="store_true")
     p.add_argument("--libraries", action="store_true", help="also time the LIBRARIES baselines")
     p.add_argument("--kernels", nargs="+", help="only these kernels or groups (textbook, hydro, library); default all")
+    p.add_argument("--extra-programs", help="JSON lines of extra programs timed like baselines (see the usage above)")
     args = p.parse_args()
     global ONLY_KERNELS
     if args.kernels:
@@ -489,7 +511,8 @@ def main():
         with open(log_path, "a") as f:
             f.write(line + "\n")
 
-    programs = collect(args.runs, builder, log, args.libraries)
+    extras = [json.loads(l) for l in open(args.extra_programs) if l.strip()] if args.extra_programs else []
+    programs = collect(args.runs, builder, log, args.libraries, extras)
     save_programs(args.out, programs)
     env = environment(args.core, machine.node)
     where = (env["host"], args.core)
