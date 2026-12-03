@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # merge rule and judge results into failures.csv; write summary.md (by run/model/level/kernel category,
-# assembler subtypes, repair transitions, desc_full vs desc_refplan) and, if labels.csv exists, agreement.md
-# judged attempts come from a sample of whole cells (judge_sample.tsv): they are weighted up to all pending
-# attempts of their run, so judged categories are estimates; rule categories are exact
+# assembler subtypes, repair transitions, desc_full vs desc_refplan); agreement.md is written by ea_label.py agree
+# once every pending attempt has a verdict, all counts are exact; until then judged attempts come from a sample of
+# whole cells (judge_sample.tsv) and are weighted up to all pending attempts of their run, so they are estimates.
+# with every attempt judged it also writes sampled_vs_full.md (sample-weighted estimate vs exact shares)
 # usage: python3 scripts/ea_tables.py
 
 import collections
@@ -12,10 +13,8 @@ import json
 import math
 import os
 
-from desc_repair import trajectories
-from ea_common import CATEGORIES, OUT, RUNS
+from ea_common import CATEGORIES, OUT, RUNS, cells as run_cells
 from ea_rules import FIELDS
-from gen_desc import load_records
 from md import heading, table
 
 
@@ -23,30 +22,35 @@ def cell_of(tag):
     return tag.rsplit(".r", 1)[0]
 
 
-def merge():
+def merge(sampled=False):
     judged = {}
     if os.path.exists(os.path.join(OUT, "judge.jsonl")):
         for line in open(os.path.join(OUT, "judge.jsonl")):
             r = json.loads(line)
             judged[r["run"], r["tag"]] = r
-    sample = {tuple(l.split("\t")) for l in open(os.path.join(OUT, "judge_sample.tsv")).read().splitlines()}
+    path = os.path.join(OUT, "judge_sample.tsv")
+    sample = {tuple(l.split("\t")) for l in open(path).read().splitlines()} if os.path.exists(path) else set()
     rows = list(csv.DictReader(open(os.path.join(OUT, "rules.csv"))))
     pending = collections.Counter(r["run"] for r in rows if r["source"] == "pending")
     done = collections.Counter(r for r, t in judged if (r, t) in sample)
+    full = not sampled and all((r["run"], r["tag"]) in judged for r in rows if r["source"] == "pending")
     for r in rows:
         r["weight"] = 1.0
         if r["source"] != "pending":
             continue
         j = judged.get((r["run"], r["tag"]))
-        r["weight"] = pending[r["run"]] / done[r["run"]] if j and (r["run"], r["tag"]) in sample else 0.0
+        if not full:
+            r["weight"] = pending[r["run"]] / done[r["run"]] if j and (r["run"], r["tag"]) in sample else 0.0
         if j:
             r.update(category=j["category"], subtype=j["subtype"], evidence=j["evidence"], source="judge",
                      secondary=",".join(sorted(set(filter(None, (r["secondary"] + "," + j["secondary"]).split(","))))))
+    if sampled:
+        return rows
     with open(os.path.join(OUT, "failures.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, FIELDS + ["weight"])
         w.writeheader()
         w.writerows(rows)
-    return rows, sample
+    return rows, sample, full
 
 
 def pct(n, total):
@@ -61,6 +65,35 @@ def by(rows, key, title):
     cats = [c for c in CATEGORIES if any(g[c] for g in groups.values())]
     table([title.split(" by ")[-1], "n"] + cats,
           [[k, f"{sum(g.values()):.0f}"] + [pct(g[c], sum(g.values())) for c in cats] for k, g in sorted(groups.items())])
+
+
+def per_cell(rows):
+    heading("Failed attempts per cell (kernel x level, all repeats and repair rounds) by run and model")
+    cells = collections.defaultdict(set)
+    for run, run_dir in RUNS.items():
+        for rounds in run_cells(run_dir).values():
+            cells[run, rounds[0]["model"]].add((rounds[0]["kernel"], rounds[0]["level"]))
+    groups = collections.defaultdict(collections.Counter)
+    for r in rows:
+        groups[r["run"], r["model"]][r["category"]] += r["weight"]
+    cats = [c for c in CATEGORIES if any(g[c] for g in groups.values())]
+    table(["run and model", "cells", "failed", "per cell"] + cats,
+          [[k, len(cells[k]), f"{sum(g.values()):.0f}", f"{sum(g.values()) / len(cells[k]):.2f}"] +
+           [f"{g[c] / len(cells[k]):.2f}" for c in cats]
+           for k, g in sorted(groups.items(), key=lambda kg: -sum(kg[1].values()) / len(cells[kg[0]]))])
+
+
+def judged_full(rows):
+    heading("Judged categories among all pending attempts (exact shares)")
+    print("Pending attempts are the test failures the rules could not classify. Blind: verdicts given without seeing "
+          "the model or run" + ("; the earlier sample verdicts were not blind" if os.path.exists(os.path.join(OUT, "judge_sample.tsv")) else "") + ".\n")
+    blind = {(j["run"], j["tag"]): j.get("blind", False) for j in map(json.loads, open(os.path.join(OUT, "judge.jsonl")))}
+    out = []
+    for run in RUNS:
+        sel = [r for r in rows if r["run"] == run and r["source"] == "judge"]
+        c = collections.Counter(r["category"] for r in sel)
+        out.append([run, len(sel), sum(blind[run, r["tag"]] for r in sel)] + [pct(c[cat], len(sel)) for cat in "CDEFGX"])
+    table(["run", "judged", "blind", "C", "D", "E", "F", "G", "X"], out)
 
 
 def judged_ci(rows, sample):
@@ -92,7 +125,7 @@ def subtypes(rows, cat, key, title):
                              for k, g in sorted(groups.items())])
 
 
-def transitions(rows, sample):
+def transitions(rows, sample, full):
     heading("Repair transitions: category at attempt k (rows) -> attempt k+1 (columns), weighted cells")
     cat = {(r["run"], r["tag"]): r["category"] for r in rows}
     src = {(r["run"], r["tag"]): r["source"] for r in rows}
@@ -101,10 +134,10 @@ def transitions(rows, sample):
     m = collections.defaultdict(collections.Counter)
     for run, run_dir in RUNS.items():
         n_sampled = sum(1 for s in sampled if s[0] == run)
-        for cell, rounds in trajectories(load_records(run_dir)).items():
+        for cell, rounds in run_cells(run_dir).items():
             tags = [f"{cell}.r{r['round']}" for r in rounds]
             has_pending = any(src.get((run, t)) in ("pending", "judge") for t in tags)
-            w = (open_cells[run] / n_sampled if (run, cell) in sampled else 0) if has_pending else 1
+            w = (open_cells[run] / n_sampled if (run, cell) in sampled else 0) if has_pending and not full else 1
             if not w:
                 continue
             for a, b in zip(rounds, rounds[1:]):
@@ -120,9 +153,9 @@ def transitions(rows, sample):
            [pct(g["pass"], sum(g.values())), pct(g[k], sum(g.values()))] for k, g in sorted(m.items())])
 
 
-def plan_effect(rows):
+def plan_effect(rows, full):
     heading("desc_full vs desc_plan vs desc_refplan on matched cells (same model, kernel, level, repeat)")
-    cells = {run: {c for c, rs in trajectories(load_records(d)).items() if rs[0]["stage"] != "no_answer"}
+    cells = {run: {c for c, rs in run_cells(d).items() if rs[0]["stage"] != "no_answer"}
              for run, d in RUNS.items()}
     common = set.intersection(*cells.values())
     stats = {}
@@ -134,14 +167,38 @@ def plan_effect(rows):
             if r["attempt"] == "0":
                 first[r["category"]] += r["weight"]
         stats[run] = (all_, first)
-    print(f"{len(common)} matched cells. Failed attempts per 100 cells (all attempts / first attempt only); "
-          "C-G are partly estimated from the judged sample.\n")
+    print(f"{len(common)} matched cells. Failed attempts per 100 cells (all attempts / first attempt only)" +
+          ("." if full else "; C-G are partly estimated from the judged sample.") + "\n")
     per = lambda n: f"{100 * n / len(common):.1f}"
     table(["category"] + list(RUNS) + ["refplan - full"],
           [[c] + [f"{per(stats[r][0][c])} / {per(stats[r][1][c])}" for r in RUNS] +
            [f"{per(stats['desc_refplan'][0][c] - stats['desc_full'][0][c])} / "
             f"{per(stats['desc_refplan'][1][c] - stats['desc_full'][1][c])}"]
            for c in CATEGORIES if any(stats[r][0][c] for r in RUNS)])
+
+
+def shares(rows, key):
+    out = collections.defaultdict(collections.Counter)
+    for r in rows:
+        out[r["run"]][key(r)] += r["weight"]
+    return {run: {k: v / sum(c.values()) for k, v in c.items()} for run, c in out.items()}
+
+
+def sampled_vs_full(rows):
+    est = merge(sampled=True)
+    with open(os.path.join(OUT, "sampled_vs_full.md"), "w") as f, contextlib.redirect_stdout(f):
+        print("# Sampled estimate vs exact counts\n\nShare of each run's failed attempts. Sampled: the judged sample "
+              "(judge_sample.tsv) weighted up to all pending attempts of its run, using the current verdicts for the "
+              "sample attempts; exact: every pending attempt judged. Differences in percentage points.\n")
+        for title, key, keep in [("Main category", lambda r: r["category"], lambda k: True),
+                                 ("Subtype (C-G, X)", lambda r: f"{r['category']} {r['subtype']}", lambda k: k[0] in "CDEFGX")]:
+            heading(title)
+            a, b = shares(est, key), shares(rows, key)
+            keys = sorted(k for k in set().union(*(set(v) for v in list(a.values()) + list(b.values()))) if keep(k))
+            table(["", *[f"{run} {x}" for run in RUNS for x in ("sampled", "exact", "diff")]],
+                  [[k] + [v for run in RUNS for v in (f"{100 * a[run].get(k, 0):.1f}", f"{100 * b[run].get(k, 0):.1f}",
+                                                       f"{100 * (b[run].get(k, 0) - a[run].get(k, 0)):+.1f}")] for k in keys])
+    print(open(os.path.join(OUT, "sampled_vs_full.md")).read()[:3000])
 
 
 def kappa(pairs):
@@ -154,52 +211,35 @@ def kappa(pairs):
     return (po - pe) / (1 - pe) if pe < 1 else 1.0
 
 
-def agreement(rows):
-    path = os.path.join(OUT, "labels.csv")
-    if not os.path.exists(path):
-        return
-    auto = {(r["run"], r["tag"]): r for r in rows}
-    pairs = [(l["category"], auto[l["run"], l["tag"]]["category"], auto[l["run"], l["tag"]]["source"])
-             for l in csv.DictReader(open(path))]
-    with open(os.path.join(OUT, "agreement.md"), "w") as f, contextlib.redirect_stdout(f):
-        heading(f"Agreement with hand labels ({len(pairs)} attempts)")
-        print(f"Overall Cohen's kappa: {kappa([(h, a) for h, a, _ in pairs]):.2f}, "
-              f"raw agreement {sum(h == a for h, a, _ in pairs) / len(pairs):.0%}\n")
-        for src in ("rule", "judge"):
-            sub = [(h, a) for h, a, s in pairs if s == src]
-            if sub:
-                print(f"- {src}: n={len(sub)}, kappa {kappa(sub):.2f}, agreement {sum(h == a for h, a in sub) / len(sub):.0%}")
-        print()
-        cats = [c for c in CATEGORIES if any(c in (h, a) for h, a, _ in pairs)]
-        table(["category", "hand n", "classifier n", "kappa (one vs rest)"],
-              [[c, sum(h == c for h, _, _ in pairs), sum(a == c for _, a, _ in pairs),
-                f"{kappa([(h == c, a == c) for h, a, _ in pairs]):.2f}"] for c in cats])
-        heading("Confusion (rows: hand label, columns: classifier)")
-        table(["hand \\ classifier"] + cats, [[h] + [sum(x == h and y == a for x, y, _ in pairs) for a in cats] for h in cats])
-    print(open(os.path.join(OUT, "agreement.md")).read())
-
-
 def main():
-    rows, sample = merge()
+    rows, sample, full = merge()
     known = [r for r in rows if r["weight"]]
     with open(os.path.join(OUT, "summary.md"), "w") as f, contextlib.redirect_stdout(f):
-        print("# Failure classification\n\nOne main category per failed attempt; see prompts/error_rubric.md. "
-              "A, B, X and the rule-based C/D/E are exact counts. Test failures the rules could not classify were "
-              "judged for a random sample of whole cells (judge_sample.tsv) and weighted up to their run, so the "
-              "remaining C-G counts are estimates. Cells: count (share of the row's failed attempts).\n")
+        print("# Failure classification\n\nOne main category per failed attempt; see prompts/error_rubric.md. " +
+              ("A, B, X and the rule-based C/D/E come from the rules; every test failure the rules could not classify "
+               "has a judge verdict (C-G, or X incomplete for a visibly unfinished draft), so all counts are exact. " +
+               ("The earlier sample verdicts (judge_sample.tsv) were not blind, the rest were judged blind; "
+                "sampled_vs_full.md compares the old sample estimate with these counts. " if sample else
+                "All verdicts were judged blind. ") if full else
+               "A, B, X and the rule-based C/D/E are exact counts. Test failures the rules could not classify were "
+               "judged for a random sample of whole cells (judge_sample.tsv) and weighted up to their run, so the "
+               "remaining C-G counts are estimates. ") + "Cells: count (share of the row's failed attempts).\n")
         by(known, lambda r: r["run"], "Main category by run")
-        judged_ci(rows, sample)
+        judged_full(rows) if full else judged_ci(rows, sample)
         by(known, lambda r: (r["run"], r["model"]), "Main category by run and model")
+        per_cell(known)
         by(known, lambda r: (r["run"], r["level"]), "Main category by run and level")
         by(known, lambda r: (r["run"], r["kernel_category"]), "Main category by run and kernel category")
         by(known, lambda r: r["source"], "Main category by source")
         subtypes(known, "A", lambda r: (r["run"], r["model"]), "Assembler errors (A) by subtype, run and model")
         for c in "CDEF":
             subtypes(known, c, lambda r: r["run"], f"{c} by subtype and run")
-        transitions(rows, sample)
-        plan_effect(known)
+        transitions(rows, sample, full)
+        if {"desc_full", "desc_plan", "desc_refplan"} <= set(RUNS):
+            plan_effect(known, full)
     print(open(os.path.join(OUT, "summary.md")).read()[:2500])
-    agreement(rows)
+    if full and sample:
+        sampled_vs_full(rows)
 
 
 if __name__ == "__main__":
