@@ -7,7 +7,8 @@ check); the others are secondary. Never pick a category without concrete evidenc
 failing size or check).
 
 Rules assign X, A and B from the build stage, C from the driver's ABI checks and crash sites, and E from the
-size sweep. The judge classifies everything else, normally into C, D, E, F or G.
+size sweep. The judge classifies everything else, normally into C, D, E, F or G, and into X incomplete for a
+visibly unfinished draft.
 
 ## Categories and subtypes
 
@@ -37,7 +38,11 @@ an undefined function label, duplicate label)
 - stack_alignment: aligned access to a stack slot that is not aligned (e.g. after an odd number of pushes)
 - arg_registers: arguments read from the wrong registers (System V: integer/pointer arguments in rdi, rsi,
   rdx, rcx, r8, r9 in order of the integer arguments only; floating-point arguments in xmm0-xmm7 counted
-  separately)
+  separately), including floating-point arguments counted as integer slots (which also shifts the arguments
+  assumed to be on the stack)
+- stack_args: register arguments mapped correctly, but arguments passed on the stack (from the seventh integer
+  argument on) read at the wrong offset (pushes or the return address miscounted, wrong offset from rbp) or
+  never loaded
 - return_register: result returned in the wrong register (integer in rax, double in xmm0)
 - vzeroupper: missing vzeroupper after AVX code (only ever secondary: it does not change results)
 
@@ -50,6 +55,8 @@ what the code assumes)
 - horizontal_reduction: wrong sum/max of the elements of a vector register
 - aligned_access: aligned instruction (or legacy SSE memory operand) on an address that is not aligned
 - element_size: wrong element width or type (vpaddd vs vpaddq, ps vs pd, cvt variants, imul vs pmuludq)
+- vector_width: wrong number of elements per vector register (ymm treated as 8 doubles, xmm as 4), e.g. 4 doubles
+  loaded but the index advanced by 8
 - addressing: wrong scale factor or byte/element confusion in an address (scale 4 for doubles, offset 1 instead of 8)
 - reg_conflict: a register still holding a live value is overwritten (including argument registers before use,
   and registers implicitly written by an instruction such as rdx by mul/div or the upper half of ymm by a VEX
@@ -78,8 +85,11 @@ that are multiples of the vector width)
 **G. crash/timeout not otherwise explained**
 - crash_unknown, timeout_unknown: the cause cannot be determined from the code and test output
 
-**X. no usable code** (rule only)
-- no_code: no function in the answer; incomplete: answer cut off, no ret
+**X. no usable code**
+- no_code: no function in the answer (rule only)
+- incomplete: answer cut off, no ret (rule); or a visibly unfinished draft that assembles and returns but where the
+  core computation is missing (comments or placeholders instead of the loop body, a required phase skipped, a jump
+  straight to the epilogue). Code that is written out but wrong keeps its normal category
 
 ## Tie-breaks
 
