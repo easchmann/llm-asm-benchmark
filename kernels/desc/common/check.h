@@ -64,10 +64,35 @@ static const char *current_size;
 static int size_failures;
 static int failed_sizes;
 
+/* Held-out mode (-DHELDOUT, used only by the offline held-out recheck, never by the repair loop): the drivers
+ * switch to their held-out size tables, HELDOUT_SEED=k adds 7919*k to every seed, and HELDOUT_ALIGN=b moves every
+ * array b bytes past the 64-byte boundary (b = 8: no array is 16- or 32-byte aligned), and HELDOUT_GUARD=nan fills
+ * the guard zones with 0xFF. */
+#ifdef HELDOUT
+static long heldout_offset;
+static unsigned heldout_salt;
+static unsigned char heldout_guard = GUARD_BYTE;
+__attribute__((constructor)) static void heldout_init(void)
+{
+    const char *a = getenv("HELDOUT_ALIGN"), *s = getenv("HELDOUT_SEED"), *g = getenv("HELDOUT_GUARD");
+    heldout_offset = a ? atol(a) : 0;
+    heldout_salt = s ? 7919u * (unsigned)atol(s) : 0;
+    if (g && !strcmp(g, "nan")) /* guard bytes 0xFF read as a double are a NaN, so a value read past an array and
+                                   used in the result makes it NaN (0xA5 bytes read as about -4e-130 vanish in sums) */
+        heldout_guard = 0xFF;
+}
+#undef GUARD_BYTE
+#define GUARD_BYTE heldout_guard
+#define SEED_SALT heldout_salt
+#else
+#define heldout_offset 0L
+#define SEED_SALT 0u
+#endif
+
 static double *vec(long n)
 {
-    size_t bytes = 2 * GUARD + n * sizeof(double);
-    unsigned char *p = aligned_alloc(GUARD, (bytes + GUARD - 1) / GUARD * GUARD);
+    size_t bytes = 2 * GUARD + heldout_offset + n * sizeof(double);
+    unsigned char *p = aligned_alloc(GUARD, (bytes + GUARD - 1) / GUARD * GUARD) + heldout_offset;
     memset(p, GUARD_BYTE, GUARD);
     memset(p + GUARD + n * sizeof(double), GUARD_BYTE, GUARD);
     return (double *)(p + GUARD);
@@ -75,7 +100,7 @@ static double *vec(long n)
 
 static void vec_free(double *v)
 {
-    free((unsigned char *)v - GUARD);
+    free((unsigned char *)v - GUARD - heldout_offset);
 }
 
 static void fill(double *v, long n, unsigned *seed)

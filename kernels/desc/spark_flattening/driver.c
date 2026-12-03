@@ -5,11 +5,18 @@ void ref_spark_flattening(long n, const double *q, double *flat);
 
 #define G 3
 
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario;
+} CASES[] = {{4, TUBE}, {6, STRONG}, {7, SOD}, {9, SMOOTH}, {13, STRONG}, {31, CONTACT}, {32, SUPERSONIC}, {63, VORTEX}, {65, NEARFLOOR}, {127, TUBE}, {129, NOISE}, {255, STRONG}, {256, TUBE}, {257, STRONG}, {511, SOD}, {513, SMOOTH}, {1023, STRONG}, {1025, CONTACT}, {2049, SUPERSONIC}, {4099, VORTEX}};
+#else
 static const struct {
     long n;
     int scenario;
 } CASES[] = {{1, TUBE}, {2, STRONG}, {3, SOD}, {5, SMOOTH}, {16, STRONG}, {33, CONTACT}, {64, SUPERSONIC},
              {100, VORTEX}, {60, NEARFLOOR}, {257, TUBE}, {300, NOISE}, {1000, STRONG}};
+#endif
 
 int main(void)
 {
@@ -22,7 +29,7 @@ int main(void)
         double *q = vec(7 * m), *want = vec(n), *again = vec(n);
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7100 + 100 * s + regen;
+            unsigned seed = 7100 + 100 * s + regen + SEED_SALT;
             hydro_state(q, m, CASES[s].scenario, &seed);
             ref_spark_flattening(n, q, want);
             double *qx = perturbed(q, 7 * m, &seed);

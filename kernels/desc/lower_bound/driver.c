@@ -3,13 +3,17 @@
 void lower_bound(long n, const long *sorted, long q, const long *keys, long *idx);
 void ref_lower_bound(long n, const long *sorted, long q, const long *keys, long *idx);
 
+#ifdef HELDOUT
+static const long SIZES[][2] = {{2, 1}, {3, 5}, {17, 13}, {129, 31}, {1021, 257}, {4097, 1023}, {65537, 4099}, {1000003, 9973}};
+#else
 static const long SIZES[][2] = {{1, 3}, {7, 10}, {50, 40}, {1000, 500}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s][0], q = SIZES[s][1];
-        unsigned seed = 10400 + s;
+        unsigned seed = 10400 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, "%ldx%ld", n, q);
         begin(label);

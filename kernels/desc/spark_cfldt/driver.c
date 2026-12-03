@@ -6,11 +6,18 @@ double spark_cfldt(long n, const double *q, double dx, double cfl);
 double ref_spark_cfldt(long n, const double *q, double dx, double cfl);
 
 /* still: every cell at rest with zero pressure, so the largest rate is 0 */
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario, still;
+} CASES[] = {{4, TUBE, 0}, {6, SMOOTH, 0}, {7, TUBE, 1}, {9, SOD, 0}, {13, SUPERSONIC, 0}, {31, CONTACT, 0}, {32, VORTEX, 0}, {63, NEARFLOOR, 0}, {65, STRONG, 0}, {127, SMOOTH, 0}, {129, TUBE, 0}, {255, SMOOTH, 0}, {256, TUBE, 1}, {257, SOD, 0}, {511, SUPERSONIC, 0}, {513, CONTACT, 0}, {1023, VORTEX, 0}, {1025, NEARFLOOR, 0}, {2049, STRONG, 0}, {4099, SMOOTH, 0}};
+#else
 static const struct {
     long n;
     int scenario, still;
 } CASES[] = {{1, TUBE, 0}, {2, SMOOTH, 0}, {3, TUBE, 1}, {3, SOD, 0}, {7, SUPERSONIC, 0}, {33, CONTACT, 0},
              {50, VORTEX, 0}, {60, NEARFLOOR, 0}, {100, STRONG, 0}, {1000, SMOOTH, 0}};
+#endif
 
 int main(void)
 {
@@ -23,7 +30,7 @@ int main(void)
         double *q = vec(7 * n), dx = 1, cfl = 1, want = 0, again;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7600 + 100 * s + regen;
+            unsigned seed = 7600 + 100 * s + regen + SEED_SALT;
             hydro_state(q, n, CASES[s].scenario, &seed);
             if (CASES[s].still)
                 for (long i = 0; i < n; i++)

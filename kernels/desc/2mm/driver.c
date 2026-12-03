@@ -5,14 +5,18 @@ void mm2(long ni, long nj, long nk, long nl, double alpha, double beta, double *
 void ref_2mm(long ni, long nj, long nk, long nl, double alpha, double beta, double *tmp,
              const double *A, const double *B, const double *C, double *D);
 
+#ifdef HELDOUT
+static const long SIZES[][4] = {{2, 3, 5, 7}, {8, 8, 8, 8}, {17, 13, 31, 5}, {31, 64, 17, 33}, {129, 65, 257, 31}, {256, 257, 128, 129}};
+#else
 static const long SIZES[][4] = {{1, 1, 1, 1}, {3, 5, 7, 4}, {7, 4, 3, 5}, {30, 40, 50, 20}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long ni = SIZES[s][0], nj = SIZES[s][1], nk = SIZES[s][2], nl = SIZES[s][3];
         double alpha = 1.5 + s, beta = -0.75 + 0.5 * s;
-        unsigned seed = 7000 + s;
+        unsigned seed = 7000 + s + SEED_SALT;
         char label[64];
         snprintf(label, sizeof label, "%ldx%ldx%ldx%ld", ni, nj, nk, nl);
         begin(label);

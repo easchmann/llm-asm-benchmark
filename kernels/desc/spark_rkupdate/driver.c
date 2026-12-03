@@ -9,12 +9,19 @@ void ref_spark_rkupdate(long n, const double *s0, double *s, const double *flux,
 static const double COEF[5][3] = {{1, 0, 1}, {0.5, 0.5, 0.5}, {0.75, 0.25, 0.25}, {1.0 / 3, 2.0 / 3, 2.0 / 3}, {0}};
 
 /* floors: large fluxes and high floors, so that both energy floors and the density floor are used */
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario, coef, floors;
+} CASES[] = {{4, TUBE, 0, 0}, {6, SMOOTH, 1, 1}, {7, SOD, 2, 0}, {9, STRONG, 2, 0}, {13, SUPERSONIC, 3, 1}, {31, CONTACT, 1, 0}, {32, VORTEX, 4, 0}, {63, NEARFLOOR, 0, 1}, {65, TUBE, 4, 0}, {127, SMOOTH, 2, 1}, {129, TUBE, 0, 0}, {255, SMOOTH, 1, 1}, {256, SOD, 2, 0}, {257, STRONG, 2, 0}, {511, SUPERSONIC, 3, 1}, {513, CONTACT, 1, 0}, {1023, VORTEX, 4, 0}, {1025, NEARFLOOR, 0, 1}, {2049, TUBE, 4, 0}, {4099, SMOOTH, 2, 1}};
+#else
 static const struct {
     long n;
     int scenario, coef, floors;
 } CASES[] = {{1, TUBE, 0, 0}, {2, SMOOTH, 1, 1}, {3, SOD, 2, 0}, {5, STRONG, 2, 0}, {33, SUPERSONIC, 3, 1},
              {40, CONTACT, 1, 0}, {100, VORTEX, 4, 0}, {60, NEARFLOOR, 0, 1}, {128, TUBE, 4, 0},
              {1000, SMOOTH, 2, 1}};
+#endif
 
 static void state6(double *out, const double *cell)
 {
@@ -41,7 +48,7 @@ int main(void)
         double c[3], dt = 0, dx = 1, smalldens = 1e-12, smalle = 1e-10;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7700 + 100 * s + regen;
+            unsigned seed = 7700 + 100 * s + regen + SEED_SALT;
             hydro_state(q, n, CASES[s].scenario, &seed);
             for (long i = 0; i < n; i++) {
                 state6(s0 + 6 * i, q + 7 * i);

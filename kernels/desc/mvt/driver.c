@@ -3,13 +3,17 @@
 void mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A);
 void ref_mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A);
 
+#ifdef HELDOUT
+static const long SIZES[] = {2, 3, 5, 8, 17, 31, 64, 129, 257, 512, 1021, 2048};
+#else
 static const long SIZES[] = {1, 7, 13, 300};
+#endif
 
 int main(void)
 {
     for (unsigned k = 0; k < sizeof SIZES / sizeof *SIZES; k++) {
         long n = SIZES[k];
-        unsigned seed = 4000 + k;
+        unsigned seed = 4000 + k + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ld", n);
         begin(label);

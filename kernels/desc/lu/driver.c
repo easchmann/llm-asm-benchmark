@@ -4,9 +4,15 @@ long lu(long n, double *A, long *ipiv);
 long ref_lu(long n, double *A, long *ipiv);
 
 /* zero_col >= 0: that column of A is all zeros, so its pivot is exactly zero */
+#ifdef HELDOUT
+static const struct {
+    long n, zero_col;
+} CASES[] = {{4, -1}, {6, -1}, {7, -1}, {8, -1}, {13, -1}, {31, -1}, {33, -1}, {65, -1}, {129, -1}, {257, -1}, {512, -1}, {2, 0}, {7, 6}, {16, 3}, {33, 32}, {33, 0}};
+#else
 static const struct {
     long n, zero_col;
 } CASES[] = {{1, -1}, {2, -1}, {3, -1}, {5, -1}, {17, -1}, {64, -1}, {200, -1}, {1, 0}, {6, 2}, {9, 8}};
+#endif
 
 int main(void)
 {
@@ -22,7 +28,7 @@ int main(void)
         long *ipiv = ivec(n), *ipiv_ref = ivec(n), *ipiv_again = ivec(n), want = 0;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 9300 + 100 * s + regen;
+            unsigned seed = 9300 + 100 * s + regen + SEED_SALT;
             fill(A, n * n, &seed);
             if (z >= 0)
                 for (long i = 0; i < n; i++)

@@ -3,14 +3,18 @@
 double cg(long nx, long ny, long nz, long iters, const double *b, double *x, double *work);
 double ref_cg(long nx, long ny, long nz, long iters, const double *b, double *x, double *work);
 
+#ifdef HELDOUT
+static const long CASES[][4] = {{2, 2, 2, 3}, {3, 5, 7, 13}, {7, 3, 5, 1}, {17, 1, 1, 9}, {1, 1, 31, 40}, {9, 8, 7, 30}, {32, 32, 32, 40}, {20, 24, 28, 50}};
+#else
 static const long CASES[][4] = {{1, 1, 1, 1}, {3, 1, 9, 0}, {2, 3, 4, 5}, {1, 20, 1, 10}, {5, 5, 5, 25},
                                 {8, 7, 6, 25}, {16, 16, 16, 25}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof CASES / sizeof *CASES; s++) {
         long nx = CASES[s][0], ny = CASES[s][1], nz = CASES[s][2], iters = CASES[s][3], n = nx * ny * nz;
-        unsigned seed = 9400 + s;
+        unsigned seed = 9400 + s + SEED_SALT;
         char label[64];
         snprintf(label, sizeof label, "%ldx%ldx%ld_iters%ld", nx, ny, nz, iters);
         begin(label);

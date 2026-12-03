@@ -6,12 +6,19 @@ void ref_spark_riemann(long n, const double *qm, const double *qp, const long *s
                        double tiny, double *flux);
 
 /* tiny: 1 above the smallest face density, 2 above the smallest face pressure, so some faces have zero flux */
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario, hybrid, tiny;
+} CASES[] = {{4, TUBE, 0, 0}, {6, STRONG, 1, 0}, {7, SOD, 0, 0}, {9, SUPERSONIC, 0, 0}, {13, STRONG, 1, 1}, {31, CONTACT, 1, 0}, {32, STRONG, 0, 2}, {63, VORTEX, 0, 0}, {65, NEARFLOOR, 1, 1}, {127, SUPERSONIC, 1, 0}, {129, TUBE, 1, 0}, {255, TUBE, 0, 0}, {256, STRONG, 1, 0}, {257, SOD, 0, 0}, {511, SUPERSONIC, 0, 0}, {513, STRONG, 1, 1}, {1023, CONTACT, 1, 0}, {1025, STRONG, 0, 2}, {2049, VORTEX, 0, 0}, {4099, NEARFLOOR, 1, 1}};
+#else
 static const struct {
     long n;
     int scenario, hybrid, tiny;
 } CASES[] = {{1, TUBE, 0, 0}, {2, STRONG, 1, 0}, {3, SOD, 0, 0}, {5, SUPERSONIC, 0, 0}, {17, STRONG, 1, 1},
              {40, CONTACT, 1, 0}, {64, STRONG, 0, 2}, {100, VORTEX, 0, 0}, {60, NEARFLOOR, 1, 1},
              {200, SUPERSONIC, 1, 0}, {1000, TUBE, 1, 0}};
+#endif
 
 int main(void)
 {
@@ -27,7 +34,7 @@ int main(void)
         double tiny = 1e-30;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7400 + 100 * s + regen;
+            unsigned seed = 7400 + 100 * s + regen + SEED_SALT;
             hydro_state(q, m, CASES[s].scenario, &seed);
             /* face states: the cell state with independent 5% deviations, as left by a reconstruction */
             for (long i = 0; i < 7 * m; i++) {

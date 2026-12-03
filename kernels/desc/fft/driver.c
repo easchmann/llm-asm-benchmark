@@ -3,13 +3,17 @@
 void fft(long n, const double *tw, const double *x, double *y);
 void ref_fft(long n, const double *tw, const double *x, double *y);
 
+#ifdef HELDOUT
+static const long SIZES[] = {32, 128, 512, 2048, 4096, 8192, 16384};
+#else
 static const long SIZES[] = {1, 2, 4, 8, 16, 64, 256, 1024};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s];
-        unsigned seed = 9100 + s;
+        unsigned seed = 9100 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, "n%ld", n);
         begin(label);

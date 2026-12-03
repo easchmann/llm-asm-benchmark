@@ -3,14 +3,18 @@
 void gemm(long ni, long nj, long nk, double alpha, double beta, double *C, const double *A, const double *B);
 void ref_gemm(long ni, long nj, long nk, double alpha, double beta, double *C, const double *A, const double *B);
 
+#ifdef HELDOUT
+static const long SIZES[][3] = {{2, 3, 5}, {5, 3, 2}, {8, 8, 8}, {17, 13, 31}, {31, 64, 17}, {64, 17, 129}, {129, 257, 65}, {257, 128, 256}, {512, 256, 64}};
+#else
 static const long SIZES[][3] = {{1, 1, 1}, {3, 5, 7}, {7, 5, 3}, {40, 50, 30}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long ni = SIZES[s][0], nj = SIZES[s][1], nk = SIZES[s][2];
         double alpha = 1.5 + s, beta = -0.75 + 0.5 * s;
-        unsigned seed = 5000 + s;
+        unsigned seed = 5000 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, "%ldx%ldx%ld", ni, nj, nk);
         begin(label);

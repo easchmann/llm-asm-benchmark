@@ -3,13 +3,17 @@
 void atax(long m, long n, const double *A, const double *x, double *y, double *tmp);
 void ref_atax(long m, long n, const double *A, const double *x, double *y, double *tmp);
 
+#ifdef HELDOUT
+static const long SIZES[][2] = {{2, 3}, {3, 2}, {5, 17}, {17, 5}, {31, 64}, {64, 31}, {129, 257}, {257, 129}, {1021, 515}, {1024, 1024}, {2048, 1031}};
+#else
 static const long SIZES[][2] = {{1, 1}, {7, 13}, {38, 42}, {300, 517}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long m = SIZES[s][0], n = SIZES[s][1];
-        unsigned seed = 1000 + s;
+        unsigned seed = 1000 + s + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ldx%ld", m, n);
         begin(label);
