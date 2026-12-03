@@ -3,14 +3,18 @@
 void syrk(long n, long m, double alpha, double beta, double *C, const double *A);
 void ref_syrk(long n, long m, double alpha, double beta, double *C, const double *A);
 
+#ifdef HELDOUT
+static const long SIZES[][2] = {{2, 3}, {3, 2}, {8, 8}, {17, 13}, {13, 17}, {31, 64}, {64, 31}, {129, 65}, {257, 256}, {512, 257}};
+#else
 static const long SIZES[][2] = {{1, 1}, {5, 7}, {7, 5}, {40, 30}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s][0], m = SIZES[s][1];
         double alpha = 1.5 + s, beta = -0.75 + 0.5 * s;
-        unsigned seed = 9500 + s;
+        unsigned seed = 9500 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, "%ldx%ld", n, m);
         begin(label);

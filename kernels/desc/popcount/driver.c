@@ -3,13 +3,17 @@
 void popcount(long n, const unsigned long *a, long *counts);
 void ref_popcount(long n, const unsigned long *a, long *counts);
 
+#ifdef HELDOUT
+static const long SIZES[] = {2, 3, 5, 8, 17, 31, 64, 129, 257, 1021, 4097, 65537, 1000003};
+#else
 static const long SIZES[] = {1, 2, 33, 1001};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s];
-        unsigned seed = 10200 + s;
+        unsigned seed = 10200 + s + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ld", n);
         begin(label);

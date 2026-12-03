@@ -3,13 +3,17 @@
 double dot(long n, const double *x, const double *y);
 double ref_dot(long n, const double *x, const double *y);
 
+#ifdef HELDOUT
+static const long SIZES[] = {2, 3, 5, 8, 17, 31, 64, 129, 257, 1021, 4097, 65537, 1000003};
+#else
 static const long SIZES[] = {1, 7, 33, 1001};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s];
-        unsigned seed = 9000 + s;
+        unsigned seed = 9000 + s + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ld", n);
         begin(label);

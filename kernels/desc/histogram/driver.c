@@ -3,13 +3,17 @@
 void histogram(long n, const long *data, long nbins, long *hist);
 void ref_histogram(long n, const long *data, long nbins, long *hist);
 
+#ifdef HELDOUT
+static const long SIZES[][2] = {{2, 1}, {3, 2}, {17, 5}, {129, 7}, {1021, 33}, {4097, 256}, {65537, 1000}, {1000003, 61}};
+#else
 static const long SIZES[][2] = {{1, 1}, {7, 3}, {100, 10}, {5000, 64}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s][0], nbins = SIZES[s][1];
-        unsigned seed = 10100 + s;
+        unsigned seed = 10100 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, "%ldx%ld", n, nbins);
         begin(label);

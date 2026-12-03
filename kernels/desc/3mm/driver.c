@@ -5,13 +5,17 @@ void mm3(long ni, long nj, long nk, long nl, long nm, double *E, const double *A
 void ref_3mm(long ni, long nj, long nk, long nl, long nm, double *E, const double *A, const double *B,
              double *F, const double *C, const double *D, double *G);
 
+#ifdef HELDOUT
+static const long SIZES[][5] = {{2, 3, 5, 7, 11}, {8, 8, 8, 8, 8}, {17, 13, 31, 5, 9}, {31, 64, 17, 33, 65}, {129, 65, 257, 31, 63}, {256, 257, 128, 129, 64}};
+#else
 static const long SIZES[][5] = {{1, 1, 1, 1, 1}, {3, 5, 7, 4, 6}, {6, 4, 3, 7, 5}, {30, 40, 50, 20, 35}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long ni = SIZES[s][0], nj = SIZES[s][1], nk = SIZES[s][2], nl = SIZES[s][3], nm = SIZES[s][4];
-        unsigned seed = 8000 + s;
+        unsigned seed = 8000 + s + SEED_SALT;
         char label[80];
         snprintf(label, sizeof label, "%ldx%ldx%ldx%ldx%ld", ni, nj, nk, nl, nm);
         begin(label);

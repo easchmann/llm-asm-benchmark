@@ -3,13 +3,17 @@
 void bicg(long m, long n, const double *A, double *s, double *q, const double *p, const double *r);
 void ref_bicg(long m, long n, const double *A, double *s, double *q, const double *p, const double *r);
 
+#ifdef HELDOUT
+static const long SIZES[][2] = {{2, 3}, {3, 2}, {5, 17}, {17, 5}, {31, 64}, {64, 31}, {129, 257}, {257, 129}, {1021, 515}, {1024, 1024}, {2048, 1031}};
+#else
 static const long SIZES[][2] = {{1, 1}, {7, 13}, {13, 7}, {300, 517}};
+#endif
 
 int main(void)
 {
     for (unsigned k = 0; k < sizeof SIZES / sizeof *SIZES; k++) {
         long m = SIZES[k][0], n = SIZES[k][1];
-        unsigned seed = 3000 + k;
+        unsigned seed = 3000 + k + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ldx%ld", m, n);
         begin(label);

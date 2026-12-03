@@ -5,17 +5,24 @@ long ref_cholesky(long n, double *A);
 
 /* fail_at >= 0: the matrix is positive definite up to order fail_at, then A[fail_at][fail_at] is
  * replaced by diag, so the leading minor of order fail_at + 1 is not positive definite */
+#ifdef HELDOUT
+static const struct {
+    long n, fail_at;
+    double diag;
+} CASES[] = {{4, -1, 0}, {6, -1, 0}, {7, -1, 0}, {8, -1, 0}, {13, -1, 0}, {31, -1, 0}, {33, -1, 0}, {65, -1, 0}, {129, -1, 0}, {257, -1, 0}, {512, -1, 0}, {2, 1, -1.0}, {7, 0, -5.0}, {16, 15, 0.0}, {33, 20, -100.0}, {5, 0, 0.0}, {33, 0, 0.0}};
+#else
 static const struct {
     long n, fail_at;
     double diag;
 } CASES[] = {{1, -1, 0}, {2, -1, 0}, {3, -1, 0}, {5, -1, 0}, {17, -1, 0}, {64, -1, 0}, {200, -1, 0},
              {1, 0, 0.0}, {4, 2, -100.0}, {9, 8, -100.0}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof CASES / sizeof *CASES; s++) {
         long n = CASES[s].n, k = CASES[s].fail_at;
-        unsigned seed = 9200 + s;
+        unsigned seed = 9200 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, k < 0 ? "n%ld" : "n%ld_not_positive_definite_at_%ld", n, k);
         begin(label);

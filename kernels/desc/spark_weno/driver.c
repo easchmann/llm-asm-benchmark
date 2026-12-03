@@ -8,12 +8,19 @@ void ref_spark_weno(long n, const double *q, const double *flat, double smallden
 #define G 2
 
 /* flat: 0 all ones, 1 random with exact zeros and ones, 2 random; floors: active above the smallest values */
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario, flat, floors;
+} CASES[] = {{4, TUBE, 0, 0}, {6, STRONG, 1, 1}, {7, SOD, 1, 0}, {9, SMOOTH, 2, 0}, {13, STRONG, 1, 0}, {31, CONTACT, 2, 0}, {32, TUBE, 2, 1}, {63, VORTEX, 0, 0}, {65, NEARFLOOR, 1, 1}, {127, SUPERSONIC, 1, 0}, {129, STRONG, 2, 1}, {255, TUBE, 0, 0}, {256, STRONG, 1, 1}, {257, SOD, 1, 0}, {511, SMOOTH, 2, 0}, {513, STRONG, 1, 0}, {1023, CONTACT, 2, 0}, {1025, TUBE, 2, 1}, {2049, VORTEX, 0, 0}, {4099, NEARFLOOR, 1, 1}};
+#else
 static const struct {
     long n;
     int scenario, flat, floors;
 } CASES[] = {{1, TUBE, 0, 0}, {2, STRONG, 1, 1}, {3, SOD, 1, 0}, {5, SMOOTH, 2, 0}, {33, STRONG, 1, 0},
              {40, CONTACT, 2, 0}, {64, TUBE, 2, 1}, {100, VORTEX, 0, 0}, {60, NEARFLOOR, 1, 1},
              {200, SUPERSONIC, 1, 0}, {1000, STRONG, 2, 1}};
+#endif
 
 int main(void)
 {
@@ -27,7 +34,7 @@ int main(void)
         double smalldens = 1e-12, smallpres = 1e-12;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7300 + 100 * s + regen;
+            unsigned seed = 7300 + 100 * s + regen + SEED_SALT;
             hydro_state(q, m, CASES[s].scenario, &seed);
             for (long i = 0; i < n; i++)
                 flat[i] = CASES[s].flat == 0 ? 1.0 : CASES[s].flat == 1 && i % 4 == 0 ? (double)(i / 4 % 2)

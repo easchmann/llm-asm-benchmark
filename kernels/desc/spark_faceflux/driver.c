@@ -9,6 +9,13 @@ void ref_spark_faceflux(long n, const double *q, const long *shock, long hybrid,
 
 /* tiny: 1 above the smallest density, 2 above the smallest pressure, so that some faces have zero Riemann flux;
  * floors: above the smallest density and pressure */
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario, hybrid, tiny, floors;
+    double cvisc;
+} CASES[] = {{4, TUBE, 0, 0, 0, 0.1}, {6, STRONG, 1, 0, 1, 0.1}, {7, SOD, 1, 0, 0, 0.1}, {9, SMOOTH, 0, 0, 0, 0}, {13, STRONG, 1, 1, 0, 0.1}, {31, CONTACT, 0, 0, 0, 0.1}, {32, SUPERSONIC, 0, 0, 1, 0.1}, {63, VORTEX, 1, 0, 0, 0.05}, {65, NEARFLOOR, 1, 1, 1, 0.1}, {127, SUPERSONIC, 1, 0, 0, 0.1}, {129, STRONG, 0, 2, 0, 0.05}, {255, STRONG, 1, 0, 1, 0.1}, {256, TUBE, 0, 0, 0, 0.1}, {257, STRONG, 1, 0, 1, 0.1}, {511, SOD, 1, 0, 0, 0.1}, {513, SMOOTH, 0, 0, 0, 0}, {1023, STRONG, 1, 1, 0, 0.1}, {1025, CONTACT, 0, 0, 0, 0.1}, {2049, SUPERSONIC, 0, 0, 1, 0.1}, {4099, VORTEX, 1, 0, 0, 0.05}};
+#else
 static const struct {
     long n;
     int scenario, hybrid, tiny, floors;
@@ -17,6 +24,7 @@ static const struct {
              {17, STRONG, 1, 1, 0, 0.1}, {40, CONTACT, 0, 0, 0, 0.1}, {64, SUPERSONIC, 0, 0, 1, 0.1},
              {100, VORTEX, 1, 0, 0, 0.05}, {60, NEARFLOOR, 1, 1, 1, 0.1}, {128, SUPERSONIC, 1, 0, 0, 0.1},
              {257, STRONG, 0, 2, 0, 0.05}, {1000, STRONG, 1, 0, 1, 0.1}};
+#endif
 
 int main(void)
 {
@@ -32,7 +40,7 @@ int main(void)
         double tiny = 1e-30, smalldens = 1e-12, smallpres = 1e-12, cvisc = CASES[s].cvisc;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7800 + 100 * s + regen;
+            unsigned seed = 7800 + 100 * s + regen + SEED_SALT;
             hydro_state(q, m, CASES[s].scenario, &seed);
             for (long i = 0; i < n + 2; i++)
                 shock[i] = rand_r(&seed) % 10 < 3;

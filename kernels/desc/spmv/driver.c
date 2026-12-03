@@ -5,13 +5,17 @@ void spmv(long nrows, long ncols, const long *rowptr, const long *col, const dou
 void ref_spmv(long nrows, long ncols, const long *rowptr, const long *col, const double *val,
               const double *x, double *y);
 
+#ifdef HELDOUT
+static const long SIZES[][2] = {{2, 3}, {3, 2}, {17, 13}, {129, 257}, {1021, 515}, {4099, 3001}, {20011, 65537}};
+#else
 static const long SIZES[][2] = {{1, 1}, {5, 7}, {7, 5}, {200, 150}};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long nrows = SIZES[s][0], ncols = SIZES[s][1];
-        unsigned seed = 10300 + s;
+        unsigned seed = 10300 + s + SEED_SALT;
         char label[48];
         snprintf(label, sizeof label, "%ldx%ld", nrows, ncols);
         begin(label);

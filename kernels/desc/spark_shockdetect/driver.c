@@ -6,12 +6,19 @@ void ref_spark_shockdetect(long n, const double *q, double tiny, long *shock);
 #define G 1
 
 /* tiny: 1 twice the smallest density, 2 above every density, so the density guard of the sound speed is used */
+#ifdef HELDOUT
+static const struct {
+    long n;
+    int scenario, tiny;
+} CASES[] = {{4, STRONG, 0}, {6, STRONG, 1}, {7, SOD, 0}, {9, TUBE, 0}, {13, STRONG, 0}, {31, CONTACT, 0}, {32, VORTEX, 0}, {63, NEARFLOOR, 1}, {65, NOISE, 0}, {127, NOISE, 2}, {129, SMOOTH, 1}, {255, STRONG, 1}, {256, STRONG, 0}, {257, STRONG, 1}, {511, SOD, 0}, {513, TUBE, 0}, {1023, STRONG, 0}, {1025, CONTACT, 0}, {2049, VORTEX, 0}, {4099, NEARFLOOR, 1}};
+#else
 static const struct {
     long n;
     int scenario, tiny;
 } CASES[] = {{1, STRONG, 0}, {3, STRONG, 1}, {3, SOD, 0}, {8, TUBE, 0}, {40, STRONG, 0}, {50, CONTACT, 0},
              {100, VORTEX, 0}, {60, NEARFLOOR, 1}, {300, NOISE, 0}, {500, NOISE, 2}, {128, SMOOTH, 1},
              {1000, STRONG, 1}};
+#endif
 
 int main(void)
 {
@@ -26,7 +33,7 @@ int main(void)
         double tiny = 1e-30;
         int regen = 0, ok = 0;
         for (; regen < MAX_REGEN && !ok; regen += !ok) {
-            unsigned seed = 7500 + 100 * s + regen;
+            unsigned seed = 7500 + 100 * s + regen + SEED_SALT;
             hydro_state(q, m, CASES[s].scenario, &seed);
             if (CASES[s].tiny)
                 tiny = CASES[s].tiny == 1 ? 2 * hydro_min(q, m, DENS) : 100;

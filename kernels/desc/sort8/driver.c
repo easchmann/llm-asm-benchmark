@@ -3,13 +3,17 @@
 void sort8(long n, long *a);
 void ref_sort8(long n, long *a);
 
+#ifdef HELDOUT
+static const long SIZES[] = {24, 40, 128, 1000, 4096, 65544, 1000000};
+#else
 static const long SIZES[] = {8, 16, 64, 800};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s];
-        unsigned seed = 10500 + s;
+        unsigned seed = 10500 + s + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ld", n);
         begin(label);

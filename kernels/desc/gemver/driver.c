@@ -5,14 +5,18 @@ void gemver(long n, double alpha, double beta, double *A, const double *u1, cons
 void ref_gemver(long n, double alpha, double beta, double *A, const double *u1, const double *v1,
                 const double *u2, const double *v2, double *w, double *x, const double *y, const double *z);
 
+#ifdef HELDOUT
+static const long SIZES[] = {2, 3, 5, 8, 17, 31, 64, 129, 257, 512, 1021, 2048};
+#else
 static const long SIZES[] = {1, 7, 13, 120};
+#endif
 
 int main(void)
 {
     for (unsigned s = 0; s < sizeof SIZES / sizeof *SIZES; s++) {
         long n = SIZES[s];
         double alpha = 1.5 + s, beta = -0.75 + 0.5 * s;
-        unsigned seed = 6000 + s;
+        unsigned seed = 6000 + s + SEED_SALT;
         char label[32];
         snprintf(label, sizeof label, "%ld", n);
         begin(label);
