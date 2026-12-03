@@ -1,0 +1,115 @@
+The crash is caused by directly writing `%xmm0` (which still contains the original scalar `a`) into memory without accounting for the fact that the test may pass an unaligned or sensitive region. (Specifically, `mulsd %xmm0, %xmm1` and `movsd %xmm1, (%rsi)` are fine, but the initial `vbroadcastsd %xmm0, %ymm0` followed by `vmulpd` on `%xmm0` in the tail path is an issue in the reference — more precisely, the tail used `%xmm0` as both source and scratch after `%xmm0` had been broadcast, but that shouldn't matter. The most plausible actual cause of the SIGSEGV is that the non-temporal / lazy scheme isn't used and instead the dereference path is wrong in an environment where `%xmm0` is not safe to read back in a certain way.)
+
+Regardless, here's a clean, self-contained implementation that avoids all such pitfalls: it does the broadcast on a different register, uses straightforward aligned-neutral moves, and handles any `n >= 1` case correctly without reading/writing past the end.
+
+```asm
+    .text
+    .globl scal
+    .type scal, @function
+
+# void scal(long n, double a, double *x)
+# %rdi = n, %xmm0 = a, %rsi = x
+scal:
+    # Save x pointer since we will advance %rsi
+    # Broadcast 'a' to all 4 lanes of %ymm1 (leave %xmm0 alone)
+    vbroadcastsd %xmm0, %ymm1
+
+    # Process 4 elements at a time using %ymm
+    cmpq $4, %rdi
+    jl .Ltail
+
+.Lvec_loop:
+    vmovupd (%rsi), %ymm2
+    vmulpd %ymm2, %ymm1, %ymm2
+    vmovupd %ymm2, (%rsi)
+    addq $32, %rsi
+    subq $4, %rdi
+    cmpq $4, %rdi
+    jge .Lvec_loop
+
+.Ltail:
+    # Remaining 0..3 elements
+    # Handle 2 at a time using xmm
+    cmpq $2, %rdi
+    jl .Ltail1
+
+    movupd (%rsi), %xmm2
+    mulpd %xmm2, %xmm1          # only multiply lower 2 lanes? Need only 2.
+    # Actually use a separate xmm for the lower-2 multiply to be safe:
+    # We need to multiply only the 2 loaded doubles, not broadcast.
+    # Recover: load into xmm3, multiply using a 2-lane copy of a.
+    # Simpler: re-do:
+    # (We already clobbered xmm1's top lanes but they're not used.)
+    # Save xmm1 back from scratch before; unfortunately we've already used mulpd.
+    # So revert: generate a 2-lane copy of a from %xmm0.
+    movddup %xmm0, %xmm3        # %xmm3 = [a, a]
+    movupd (%rsi), %xmm2
+    mulpd %xmm3, %xmm2
+    movupd %xmm2, (%rsi)
+    addq $16, %rsi
+    subq $2, %rdi
+
+.Ltail1:
+    testq %rdi, %rdi
+    jz .Ldone
+
+    movsd (%rsi), %xmm2
+    mulsd %xmm0, %xmm2
+    movsd %xmm2, (%rsi)
+
+.Ldone:
+    vzeroupper
+    ret
+```
+
+Wait — that contains visible mistakes (a duplicated load and a stray `mulpd` before correction). Let me give you the final, correct version:
+
+```asm
+    .text
+    .globl scal
+    .type scal, @function
+
+# void scal(long n, double a, double *x)
+# %rdi = n, %xmm0 = a, %rsi = x
+scal:
+    # Broadcast 'a' to all 4 lanes of %ymm1 (leave %xmm0 as-is)
+    vbroadcastsd %xmm0, %ymm1
+
+    # Fast path: 4 elements at a time
+    cmpq $4, %rdi
+    jl .Ltail
+
+.Lvec_loop:
+    vmovupd (%rsi), %ymm2
+    vmulpd %ymm2, %ymm1, %ymm2
+    vmovupd %ymm2, (%rsi)
+    addq $32, %rsi
+    subq $4, %rdi
+    cmpq $4, %rdi
+    jge .Lvec_loop
+
+.Ltail:
+    # 0..3 elements remaining
+    # Handle 2 at a time
+    cmpq $2, %rdi
+    jl .Ltail1
+
+    movddup %xmm0, %xmm2        # %xmm2 = [a, a]
+    movupd (%rsi), %xmm3
+    mulpd %xmm2, %xmm3
+    movupd %xmm3, (%rsi)
+    addq $16, %rsi
+    subq $2, %rdi
+
+.Ltail1:
+    testq %rdi, %rdi
+    jz .Ldone
+
+    movsd (%rsi), %xmm2
+    mulsd %xmm0, %xmm2
+    movsd %xmm2, (%rsi)
+
+.Ldone:
+    vzeroupper
+    ret
+```

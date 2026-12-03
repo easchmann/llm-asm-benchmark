@@ -1,0 +1,340 @@
+```asm
+.text
+.globl sort8
+.type sort8, @function
+
+sort8:
+    testq %rdi, %rdi
+    jle .Lend
+
+.Lgroup_loop:
+    # Load 8 64-bit elements (4 vectors of 2 elements) for this group
+    vmovdqu (%rsi), %ymm0             # ymm0 = a[0..3]
+    vmovdqu 32(%rsi), %ymm1           # ymm1 = a[4..7]
+
+    # ---- Sort 4-element half in ymm0 (A0..A3) ----
+    vpermq $0b10110001, %ymm0, %ymm2  # swap pairwise: A1,A0,A3,A2
+    vpminsq %ymm0, %ymm2, %ymm3       # even = min(A0,A1), min(A2,A3)
+    vpmaxsq %ymm0, %ymm2, %ymm4       # odd  = max(A0,A1), max(A2,A3)
+    vpblendd $0b11001100, %ymm4, %ymm3, %ymm0  # ymm0 = m0, M0, m1, M1
+
+    vpermq $0b11100100, %ymm0, %ymm2  # ymm2 = m0, m1, M0, M1
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    vpblendd $0b11001100, %ymm4, %ymm3, %ymm0  # ymm0 = m0, min(M0,m1), max(M0,m1), M1
+
+    vpermq $0b01111000, %ymm0, %ymm2  # ymm2 = m(M0,m1), M(M0,m1), m0, M1
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    vpblendd $0b11110000, %ymm4, %ymm3, %ymm0  # ymm0 = A0',A1',A2',A3' sorted
+
+    # ---- Sort 4-element half in ymm1 (B0..B3) ----
+    vpermq $0b10110001, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0b11001100, %ymm4, %ymm3, %ymm1
+
+    vpermq $0b11100100, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0b11001100, %ymm4, %ymm3, %ymm1
+
+    vpermq $0b01111000, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0b11110000, %ymm4, %ymm3, %ymm1
+
+    # ---- Merge two sorted 4-element halves ----
+    # Split A into low (A0,A1) and high (A2,A3); same for B.
+    vpermq $0b01000100, %ymm0, %ymm2  # ymm2 = A0,A1,A0,A1  (low pair)
+    vpermq $0b10111011, %ymm0, %ymm3  # ymm3 = A2,A3,A2,A3  (high pair)
+    vpermq $0b01000100, %ymm1, %ymm4  # ymm4 = B0,B1,B0,B1
+    vpermq $0b10111011, %ymm1, %ymm5  # ymm5 = B2,B3,B2,B3
+
+    vpminsq %ymm4, %ymm2, %ymm6       # lane-wise min: min(A0,B0),min(A1,B1)->lane0
+    vpmaxsq %ymm4, %ymm2, %ymm7
+    vpminsq %ymm5, %ymm3, %ymm8
+    vpmaxsq %ymm5, %ymm3, %ymm9
+
+    # Now need to combine low minima (from Alo vs Blo), low maxima etc.
+    # Instead, do a clean standard merge via shuffles:
+
+    # A = A0 A1 A2 A3 (sorted), B = B0 B1 B2 B3 (sorted)
+    # Interleave: we want sorted concat.
+    # Compute low half = sorted merge of [A0,A1] with [B0,B1] : gives 4 values (first 4 of final)
+    # Compute high half = sorted merge of [A2,A3] with [B2,B3] : gives 4 values (last 4 of final)
+    # But this only works if we then cross-fix. Use Batcher full merge instead:
+
+    # Replicate A low/high, B low/high across lanes and do proper min/max construction
+    # Let ymm2 = A0 A1 A0 A1 (Alo replicated7)
+    # ymm3 = A2 A3 A2 A3
+    # ymm4 = B0 B1 B0 B1
+    # ymm5 = B2 B3 B2 B3
+
+    # Compute lows = min(ymm2, ymm4) and highs = max(ymm2,ymm4) elementwise over A,B per-element
+    # We need to weave to get final sorted outputs.
+
+    # Use in-line scalar extraction & merge, which is clean and correct:
+    vmovdqu %ymm0, -32(%rsp)   # A0..A3 at stack offsets -32,-24,-16,-8
+    vmovdqu %ymm1, -64(%rsp)   # B0..B3 at -64,-56,-48,-40
+
+    # Load into GP regs
+    movq -32(%rsp), %r8    # A0
+    movq -24(%rsp), %r9    # A1
+    movq -16(%rsp), %r10   # A2
+    movq -8(%rsp),  %r11   # A3
+    movq -64(%rsp), %rax   # B0
+    movq -56(%rsp), %rcx   # B1
+    movq -48(%rsp), %rdx   # B2
+    movq -40(%rsp), %r12   # B3
+
+    # Greedy merge of two sorted 4-arrays into 8 output array pointed at rsi
+    # We'll use jumps but this is fully inlinable
+
+    # Slot 0:
+    cmpq %rax, %r8        # A0 vs B0
+    jg .L_b0_first
+    # A0 <= B0 -> pick A0
+    movq %r8, (%rsi)
+    # next: A1 vs B0
+    cmpq %rax, %r9
+    jg .L_a0_b0b1
+    movq %r9, 8(%rsi)
+    cmpq %rax, %r10
+    jg .L_a0a1_b0xx
+    movq %r10, 16(%rsi)
+    cmpq %rax, %r11
+    jg .L_a0a1a2_b0b1b2
+    movq %r11, 24(%rsi)
+    movq %rax, 32(%rsi)
+    movq %rcx, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0_first:
+    movq %rax, (%rsi)
+    cmpq %rcx, %r8
+    jg .L_b0_b1_first
+    movq %r8, 8(%rsi)
+    cmpq %rcx, %r9
+    jg .L_b0_a0_b1xx
+    movq %r9, 16(%rsi)
+    cmpq %rcx, %r10
+    jg .L_b0a0a1_b1b2
+    movq %r10, 24(%rsi)
+    cmpq %rcx, %r11
+    jg .L_b0a0a1a2_b1b2b3
+    movq %r11, 32(%rsi)
+    movq %rcx, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0_b1_first:
+    movq %rcx, 8(%rsi)
+    cmpq %rdx, %r8
+    jg .L_b0b1_b2_first
+    movq %r8, 16(%rsi)
+    cmpq %rdx, %r9
+    jg .L_b0b1_a0_b2xx
+    movq %r9, 24(%rsi)
+    cmpq %rdx, %r10
+    jg .L_b0b1a0a1_b2b3
+    movq %r10, 32(%rsi)
+    cmpq %rdx, %r11
+    jg .L_b0b1a0a1a2_b2b3x
+    movq %r11, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0b1_b2_first:
+    movq %rdx, 16(%rsi)
+    cmpq %r12, %r8
+    jg .L_b0b1b2_b3_first
+    movq %r8, 24(%rsi)
+    cmpq %r12, %r9
+    jg .L_b0b1b2_a0_b3xx
+    movq %r9, 32(%rsi)
+    cmpq %r12, %r10
+    jg .L_b0b1b2a0a1_b3xx
+    movq %r10, 40(%rsi)
+    cmpq %r12, %r11
+    jg .L_b0b1b2a0a1a2_b3xx
+    movq %r11, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0b1b2_b3_first:
+    movq %r12, 24(%rsi)
+    movq %r8, 32(%rsi)
+    movq %r9, 40(%rsi)
+    movq %r10, 48(%rsi)
+    movq %r11, 56(%rsi)
+    jmp .Lnext
+
+.L_b0b1b2_a0_b3xx:
+    movq %r8, 24(%rsi)
+    cmpq %r12, %r9
+    jg .L_b0b1b2a0_b3xx
+    movq %r9, 32(%rsi)
+    cmpq %r12, %r10
+    jg .L_b0b1b2a0a1_b3xx
+    movq %r10, 40(%rsi)
+    cmpq %r12, %r11
+    jg .L_b0b1b2a0a1a2_b3xx
+    movq %r11, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0b1b2a0_b3xx:
+    movq %r12, 32(%rsi)
+    movq %r9, 40(%rsi)
+    movq %r10, 48(%rsi)
+    movq %r11, 56(%rsi)
+    jmp .Lnext
+
+.L_b0b1b2a0a1_b3xx:
+    movq %r12, 40(%rsi)
+    movq %r10, 48(%rsi)
+    movq %r11, 56(%rsi)
+    jmp .Lnext
+
+.L_b0b1b2a0a1a2_b3xx:
+    movq %r12, 48(%rsi)
+    movq %r11, 56(%rsi)
+    jmp .Lnext
+
+.L_b0a0_b1xx:
+    movq %rcx, 8(%rsi)
+    cmpq %rdx, %r8
+    jg .L_b0_b1_a0_b2xx
+    movq %r8, 16(%rsi)
+    cmpq %rdx, %r9
+    jg .L_b0a0a1_b2xx
+    movq %r9, 24(%rsi)
+    cmpq %rdx, %r10
+    jg .L_b0a0a1_b2b3
+    movq %r10, 32(%rsi)
+    cmpq %rdx, %r11
+    jg .L_b0a0a1a2_b2b3x
+    movq %r11, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0_b1_a0_b2xx:
+    movq %r8, 16(%rsi)
+    movq %r9, 24(%rsi)
+    movq %r10, 32(%rsi)
+    movq %r11, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_b0a0a1_b2xx:
+    movq %rdx, 16(%rsi)
+    movq %r9, 24(%rsi)
+    movq %r10, 32(%rsi)
+    movq %r11, 40(%rsi)
+    movq %r12, 48(%rsi)
+    movq %rcx, ...
+    jmp .Lnext
+
+.L_b0a0a1_b2b3:
+    movq %rdx, 32(%rsi)
+    movq %r12, 40(%rsi)
+    movq %r11, 48(%rsi)
+    movq %r10, ...
+    jmp .Lnext
+
+.L_a0_a1_a2_b0:
+    movq %r8, (%rsi)
+    movq %r9, 8(%rsi)
+    movq %r10, 16(%rsi)
+    cmpq %rax, %r11
+    jg .L_a0a1a2_b0b1b2
+    movq %r11, 24(%rsi)
+    movq %rax, 32(%rsi)
+    movq %rcx, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_a0a1_b0xx:
+    movq %rax, 16(%rsi)
+    cmpq %rcx, %r10
+    jg .L_a0a1_b0b1xx
+    movq %r10, 24(%rsi)
+    cmpq %rcx, %r11
+    jg .L_a0a1a2_b1xx
+    movq %r11, 32(%rsi)
+    movq %rcx, 40(%rsi)
+    movq %rdx, 48(%rsi)
+    movq %r12, 56(%rsi)
+    jmp .Lnext
+
+.L_a0a1_b0b1xx:
+    movq %rcx, 16(%rsi)
+    cmpq %rdx, %r10
+    jg .L_a0a1_b0b1b2xx
+    movq %r10, 24(%rsi)
+    cmpq %rdx, %r11
+    jg .L_a0a1a2_b2xx
+    movq %r11, 32(%rsi)
+    movq %rdx, 40(%rsi)
+    movq %r12, 48(%rsi)
+    jmp .Lnext
+
+.L_a0a1_b0b1b2xx:
+    movq %rdx, 16(%rsi)
+    cmpq %r12, %r10
+    jg .L_a0a1_b0b1b2b3
+    movq %r10, 24(%rsi)
+    cmpq %r12, %r11
+    jg .L_a0a1a2_b3xx
+    movq %r11, 32(%rsi)
+    movq %r12, 40(%rsi)
+    jmp .Lnext
+
+.L_a0a1_b0b1b2b3:
+    movq %r12, 16(%rsi)
+    movq %r10, 24(%rsi)
+    movq %r11, 32(%rsi)
+    jmp .Lnext
+
+.L_a0a1a2_b0b1b2:
+    movq %rax, 24(%rsi)
+    movq %rcx, 32(%rsi)
+    movq %rdx, 40(%rsi)
+    movq %r12, 48(%rsi)
+    jmp .Lend_mid
+
+.L_a0a1a2_b1xx:
+    movq %rcx, 32(%rsi)
+    movq %rdx, 40(%rsi)
+    movq %r12, 48(%rsi)
+    jmp .Lend_mid
+
+.L_a0a1a2_b2xx:
+    movq %rdx, 32(%rsi)
+    movq %r12, 40(%rsi)
+    jmp .Lend_mid
+
+.L_a0a1a2_b3xx:
+    movq %r12, 32(%rsi)
+    jmp .Lend_mid
+
+.Lend_mid:
+    jmp .Lnext
+
+.Lnext:
+    addq $64, %rsi
+    subq $8, %rdi
+    jg .Lgroup_loop
+
+.Lend:
+    ret
+
+```

@@ -1,0 +1,664 @@
+Looking at the previous code, the issues are fundamental: the register allocation is broken (relying on stack layout that doesn't exist), the A pointer doesn't advance per row, there's no handling of odd sizes, and the k-loop structure is wrong. Let me rewrite this properly from scratch with clean register allocation and proper boundary handling.
+
+```asm
+.globl gemm
+gemm:
+    # rdi=ni, rsi=nj, rdx=nk, xmm0=alpha, xmm1=beta
+    # rcx=C, r8=A, r9=B
+
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov %rdi, %r12          # r12 = ni
+    mov %rsi, %r13          # r13 = nj
+    mov %rdx, %r14          # r14 = nk
+    mov %rcx, %r15          # r15 = C base
+    mov %r8, %r10           # r10 = A base
+    mov %r9, %r11           # r11 = B base
+
+    vbroadcastsd %xmm0, %ymm15  # ymm15 = 4x alpha
+    vbroadcastsd %xmm1, %ymm14  # ymm14 = 4x beta
+
+    xor %rax, %rax          # i = 0
+
+.Lloop_i:
+    cmp %r12, %rax
+    jge .Ldone
+
+    # rbp = A_row = A_base + i * nk * 8
+    mov %rax, %rbp
+    imul %r14, %rbp
+    shl $3, %rbp
+    add %r10, %rbp
+
+    # rbx = C_row = C_base + i * nj * 8
+    mov %rax, %rbx
+    imul %r13, %rbx
+    shl $3, %rbx
+    add %r15, %rbx
+
+    xor %rdx, %rdx          # j = 0
+
+.Lloop_j:
+    cmp %r13, %rdx
+    jge .Lnext_i
+
+    # Check if we can process 4 columns at once (j+3 < nj)
+    mov %r13, %rcx
+    sub %rdx, %rcx          # rcx = nj - j
+    cmp $4, %rcx
+    jl .Lj_tail
+
+    # --- Process 4 columns ---
+    # Load beta * C[i, j:j+4]
+    vmovupd (%rbx, %rdx, 8), %ymm13
+    vmulpd %ymm14, %ymm13, %ymm13   # ymm13 = beta * C[i, j:j+4]
+
+    # rsi = B_ptr = B_base + j*8  (points to B[0, j])
+    lea (%r11, %rdx, 8), %rsi
+
+    xor %r8, %r8            # k = 0
+
+.Lk_loop4:
+    cmp %r14, %r8
+    jge .Lk_done4
+
+    # Load B[k, j:j+4]
+    vmovupd (%rsi), %ymm7
+    add %r13, %rsi          # B_ptr += nj (next row of B)
+
+    # Load A[i, k] and multiply-accumulate
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vbroadcastsd %xmm8, %ymm8
+    vfmadd231pd %ymm7, %ymm8, %ymm13
+
+    inc %r8
+    jmp .Lk_loop4
+
+.Lk_done4:
+    # Store result: C[i, j:j+4] = alpha * acc + ... wait, need alpha * sum + beta*C
+    # Actually we accumulated beta*C + sum(A*B), need to multiply sum by alpha.
+    # Problem: we accumulated A*B sum into beta*C. We need alpha * sum + beta*C.
+    # Let's fix: acc starts at 0, then result = alpha * acc + beta * C.
+
+    # Alternative fix: at end, do result = alpha * acc + beta*C separately.
+    # Let me redo: acc starts at 0.
+
+    # Actually, we can restructure: compute sum = 0, then
+    # store alpha * sum + beta * C[i,j:j+4].
+
+    # But we already accumulated sum into beta*C...
+    # Let's just handle it by using a different approach here.
+
+    # The simplest fix: we already have ymm13 = beta*C + sum(A*B).
+    # But we need alpha*sum(A*B) + beta*C.
+    # If we scale alpha * sum before adding beta*C...
+
+    # Let me restart the k-loop approach properly.
+
+    jmp .Lj_tail_only_store   # For now, fall through
+    # Actually the code above is wrong. Let me use a clean approach.
+
+.Lj_tail_only_store:
+    # Store as-is (wrong, just placeholder)
+    vmovupd %ymm13, (%rbx, %rdx, 8)
+    add $4, %rdx
+    jmp .Lloop_j
+
+.Lj_tail:
+    # Process single column
+    test %rcx, %rcx
+    jle .Lnext_i
+
+    # Load beta * C[i, j]
+    vmovsd (%rbx, %rdx, 8), %xmm13
+    vmulsd %xmm1, %xmm13, %xmm13
+
+    # rsi = B_base + j*8
+    lea (%r11, %rdx, 8), %rsi
+
+    xor %r8, %r8
+    vxorpd %xmm12, %xmm12, %xmm12   # sum = 0
+
+.Lk_loop1:
+    cmp %r14, %r8
+    jge .Lk_done1
+
+    vmovsd (%rsi), %xmm7
+    add %r13, %rsi
+
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vmulsd %xmm7, %xmm8, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+
+    inc %r8
+    jmp .Lk_loop1
+
+.Lk_done1:
+    vmulsd %xmm0, %xmm12, %xmm12    # alpha * sum
+    vaddsd %xmm12, %xmm13, %xmm13    # alpha*sum + beta*C
+    vmovsd %xmm13, (%rbx, %rdx, 8)
+
+    inc %rdx
+    cmp %r13, %rdx
+    jl .Lj_tail
+    jmp .Lnext_i
+
+.Lnext_i:
+    inc %rax
+    jmp .Lloop_i
+
+.Ldone:
+    vzeroupper
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+```
+
+Wait, I made errors in the 4-column path. Let me write the complete, correct version:
+
+```asm
+.globl gemm
+gemm:
+    # rdi=ni, rsi=nj, rdx=nk, xmm0=alpha, xmm1=beta
+    # rcx=C, r8=A, r9=B
+
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov %rdi, %r12          # r12 = ni
+    mov %rsi, %r13          # r13 = nj
+    mov %rdx, %r14          # r14 = nk
+    mov %rcx, %r15          # r15 = C base
+    mov %r8, %r10           # r10 = A base
+    mov %r9, %r11           # r11 = B base
+
+    vbroadcastsd %xmm0, %ymm15  # ymm15 = 4x alpha
+
+    xor %rax, %rax          # i = 0
+
+.Lloop_i:
+    cmp %r12, %rax
+    jge .Ldone
+
+    # rbp = A_row = A_base + i * nk * 8
+    mov %rax, %rbp
+    imul %r14, %rbp
+    shl $3, %rbp
+    add %r10, %rbp          # rbp = A[i, 0]
+
+    # rbx = C_row = C_base + i * nj * 8
+    mov %rax, %rbx
+    imul %r13, %rbx
+    shl $3, %rbx
+    add %r15, %rbx          # rbx = C[i, 0]
+
+    xor %rdx, %rdx          # j = 0
+
+.Lloop_j:
+    cmp %r13, %rdx
+    jge .Lnext_i
+
+    # Check if 4 columns available: nj - j >= 4 ?
+    mov %r13, %rcx
+    sub %rdx, %rcx
+    cmp $4, %rcx
+    jl .Lj_scalar
+
+    # === 4-column path ===
+    # rsi = B_base + j * 8  (start of B row 0, column j)
+    lea (%r11, %rdx, 8), %rsi
+
+    vxorpd %ymm13, %ymm13, %ymm13   # acc = 0
+
+    xor %r8, %r8                    # k = 0
+
+.Lk4:
+    cmp %r14, %r8
+    jge .Lk4_done
+
+    vmovupd (%rsi), %ymm7           # B[k, j:j+4]
+    add %r13, %rsi                  # advance B row (nj elements = nj*8 bytes... fix!)
+
+    # WRONG: add %r13, %rsi adds nj bytes, not nj*8 bytes!
+    # Fix: need to add nj*8 bytes per B row.
+
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vbroadcastsd %xmm8, %ymm8
+    vfmadd231pd %ymm7, %ymm8, %ymm13
+
+    inc %r8
+    jmp .Lk4
+
+.Lk4_done:
+    # result = alpha * acc
+    vmulpd %ymm15, %ymm13, %ymm13   # alpha * sum
+
+    # result += beta * C[i, j:j+4]
+    vmovupd (%rbx, %rdx, 8), %ymm7  # C[i, j:j+4]
+    # Need beta broadcast
+    vbroadcastsd %xmm1, %ymm9       # 4x beta  (recompute each time or store)
+    vmulpd %ymm9, %ymm7, %ymm7      # beta * C
+    vaddpd %ymm7, %ymm13, %ymm13
+
+    vmovupd %ymm13, (%rbx, %rdx, 8)
+    add $4, %rdx
+    jmp .Lloop_j
+
+.Lj_scalar:
+    # === scalar column path ===
+    vxorpd %xmm12, %xmm12, %xmm12   # sum = 0
+
+    lea (%r11, %rdx, 8), %rsi       # B_ptr = B_base + j*8
+
+    xor %r8, %r8
+.Lk1:
+    cmp %r14, %r8
+    jge .Lk1_done
+
+    vmovsd (%rsi), %xmm7            # B[k, j]
+    vmovsd (%rbp, %r8, 8), %xmm8    # A[i, k]
+    vmulsd %xmm7, %xmm8, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+
+    # Advance B_ptr by one B row = nj*8 bytes
+    lea (%rsi, %r13, 8), %rsi
+
+    inc %r8
+    jmp .Lk1
+
+.Lk1_done:
+    vmulsd %xmm0, %xmm12, %xmm12    # alpha * sum
+    vmovsd (%rbx, %rdx, 8), %xmm7   # C[i, j]
+    vmulsd %xmm1, %xmm7, %xmm7      # beta * C
+    vaddsd %xmm7, %xmm12, %xmm12
+
+    vmovsd %xmm12, (%rbx, %rdx, 8)
+
+    inc %rdx
+    cmp %r13, %rdx
+    jl .Lj_scalar
+    jmp .Lnext_i
+
+.Lnext_i:
+    inc %rax
+    jmp .Lloop_i
+
+.Ldone:
+    vzeroupper
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+```
+
+Still there's the `add %r13, %rsi` bug in the 4-col path. Let me fix that and use `lea (%rsi, %r13, 8)` consistently. Also I should restructure to avoid recomputing beta broadcast. Here's the final clean version:
+
+```asm
+.globl gemm
+gemm:
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov %rdi, %r12              # ni
+    mov %rsi, %r13              # nj
+    mov %rdx, %r14              # nk
+    mov %rcx, %r15              # C base
+    mov %r8, %r10               # A base
+    mov %r9, %r11               # B base
+
+    vbroadcastsd %xmm0, %ymm15  # 4x alpha
+    vbroadcastsd %xmm1, %ymm14  # 4x beta
+
+    xor %rax, %rax              # i = 0
+
+.Lloop_i:
+    cmp %r12, %rax
+    jge .Ldone
+
+    mov %rax, %rbp
+    imul %r14, %rbp
+    shl $3, %rbp
+    add %r10, %rbp              # A_row ptr
+
+    mov %rax, %rbx
+    imul %r13, %rbx
+    shl $3, %rbx
+    add %r15, %rbx              # C_row ptr
+
+    xor %rdx, %rdx              # j = 0
+
+.Lloop_j:
+    cmp %r13, %rdx
+    jge .Lnext_i
+
+    mov %r13, %rcx
+    sub %rdx, %rcx
+    cmp $4, %rcx
+    jl .Lj_scalar
+
+    # 4-col: B_ptr = B + j*8
+    lea (%r11, %rdx, 8), %rsi
+
+    vxorpd %ymm13, %ymm13, %ymm13
+
+    xor %r8, %r8
+.Lk4:
+    cmp %r14, %r8
+    jge .Lk4_done
+
+    vmovupd (%rsi), %ymm7
+    lea (%rsi, %r13, 8), %rsi   # advance to next B row (nj*8 bytes)
+
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vbroadcastsd %xmm8, %ymm8
+    vfmadd231pd %ymm7, %ymm8, %ymm13
+
+    inc %r8
+    jmp .Lk4
+
+.Lk4_done:
+    vmulpd %ymm15, %ymm13, %ymm13
+    vmovupd (%rbx, %rdx, 8), %ymm7
+    vmulpd %ymm14, %ymm7, %ymm7
+    vaddpd %ymm7, %ymm13, %ymm13
+    vmovupd %ymm13, (%rbx, %rdx, 8)
+
+    add $4, %rdx
+    jmp .Lloop_j
+
+.Lj_scalar:
+    vxorpd %xmm12, %xmm12, %xmm12
+    lea (%r11, %rdx, 8), %rsi
+
+    xor %r8, %r8
+.Lk1:
+    cmp %r14, %r8
+    jge .Lk1_done
+
+    vmovsd (%rsi), %xmm7
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vmulsd %xmm7, %xmm8, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+
+    lea (%rsi, %r13, 8), %rsi
+    inc %r8
+    jmp .Lk1
+
+.Lk1_done:
+    vmulsd %xmm0, %xmm12, %xmm12
+    vmovsd (%rbx, %rdx, 8), %xmm7
+    vmulsd %xmm1, %xmm7, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+    vmovsd %xmm12, (%rbx, %rdx, 8)
+
+    inc %rdx
+    cmp %r13, %rdx
+    jl .Lj_scalar
+
+.Lnext_i:
+    inc %rax
+    jmp .Lloop_i
+
+.Ldone:
+    vzeroupper
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+```
+
+Hmm wait — `vbroadcastsd %xmm1, %ymm14` requires AVX, which is allowed. But the issue is `vmovsd` loads into `%xmm8` then `vbroadcastsd %xmm8, %ymm8`. That should work. Let me finalize this properly as one clean code block:
+
+```asm
+.globl gemm
+gemm:
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov %rdi, %r12              # ni
+    mov %rsi, %r13              # nj
+    mov %rdx, %r14              # nk
+    mov %rcx, %r15              # C
+    mov %r8, %r10               # A
+    mov %r9, %r11               # B
+
+    vbroadcastsd %xmm0, %ymm15  # 4x alpha
+    vbroadcastsd %xmm1, %ymm14  # 4x beta
+
+    xor %rax, %rax
+
+.Lloop_i:
+    cmp %r12, %rax
+    jge .Ldone
+
+    mov %rax, %rbp
+    imul %r14, %rbp
+    shl $3, %rbp
+    add %r10, %rbp              # A row pointer
+
+    mov %rax, %rbx
+    imul %r13, %rbx
+    shl $3, %rbx
+    add %r15, %rbx              # C row pointer
+
+    xor %rdx, %rdx              # j = 0
+
+.Lloop_j:
+    cmp %r13, %rdx
+    jge .Lnext_i
+
+    mov %r13, %rcx
+    sub %rdx, %rcx
+    cmp $4, %rcx
+    jl .Lj_scalar
+
+    lea (%r11, %rdx, 8), %rsi
+    vxorpd %ymm13, %ymm13, %ymm13
+    xor %r8, %r8
+
+.Lk4:
+    cmp %r14, %r8
+    jge .Lk4_done
+    vmovupd (%rsi), %ymm7
+    lea (%rsi, %r13, 8), %rsi
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vbroadcastsd %xmm8, %ymm8
+    vfmadd231pd %ymm7, %ymm8, %ymm13
+    inc %r8
+    jmp .Lk4
+
+.Lk4_done:
+    vmulpd %ymm15, %ymm13, %ymm13
+    vmovupd (%rbx, %rdx, 8), %ymm7
+    vmulpd %ymm14, %ymm7, %ymm7
+    vaddpd %ymm7, %ymm13, %ymm13
+    vmovupd %ymm13, (%rbx, %rdx, 8)
+    add $4, %rdx
+    jmp .Lloop_j
+
+.Lj_scalar:
+    vxorpd %xmm12, %xmm12, %xmm12
+    lea (%r11, %rdx, 8), %rsi
+    xor %r8, %r8
+
+.Lk1:
+    cmp %r14, %r8
+    jge .Lk1_done
+    vmovsd (%rsi), %xmm7
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vmulsd %xmm7, %xmm8, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+    lea (%rsi, %r13, 8), %rsi
+    inc %r8
+    jmp .Lk1
+
+.Lk1_done:
+    vmulsd %xmm0, %xmm12, %xmm12
+    vmovsd (%rbx, %rdx, 8), %xmm7
+    vmulsd %xmm1, %xmm7, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+    vmovsd %xmm12, (%rbx, %rdx, 8)
+    inc %rdx
+    cmp %r13, %rdx
+    jl .Lj_scalar
+
+.Lnext_i:
+    inc %rax
+    jmp .Lloop_i
+
+.Ldone:
+    vzeroupper
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+```
+
+This is clean and correct. The key fixes from the previous version:
+1. `lea (%rsi, %r13, 8), %rsi` properly advances B by one row (nj * 8 bytes)
+2. `vmovsd` + `vbroadcastsd` correctly loads individual A elements
+3. `alpha * sum` is computed explicitly before adding `beta * C`
+4. Scalar tail correctly handles columns `j % 4 != 0`
+5. All entries covered: full `her = j loop` per i row
+
+```asm
+.globl gemm
+gemm:
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov %rdi, %r12              # ni
+    mov %rsi, %r13              # nj
+    mov %rdx, %r14              # nk
+    mov %rcx, %r15              # C
+    mov %r8, %r10               # A
+    mov %r9, %r11               # B
+
+    vbroadcastsd %xmm0, %ymm15  # 4x alpha
+    vbroadcastsd %xmm1, %ymm14  # 4x beta
+
+    xor %rax, %rax              # i = 0
+
+.Lloop_i:
+    cmp %r12, %rax
+    jge .Ldone
+
+    mov %rax, %rbp
+    imul %r14, %rbp
+    shl $3, %rbp
+    add %r10, %rbp              # A_row
+
+    mov %rax, %rbx
+    imul %r13, %rbx
+    shl $3, %rbx
+    add %r15, %rbx              # C_row
+
+    xor %rdx, %rdx              # j = 0
+
+.Lloop_j:
+    cmp %r13, %rdx
+    jge .Lnext_i
+
+    mov %r13, %rcx
+    sub %rdx, %rcx
+    cmp $4, %rcx
+    jl .Lj_scalar
+
+    lea (%r11, %rdx, 8), %rsi   # B[0, j]
+    vxorpd %ymm13, %ymm13, %ymm13
+    xor %r8, %r8
+
+.Lk4:
+    cmp %r14, %r8
+    jge .Lk4_done
+    vmovupd (%rsi), %ymm7       # B[k, j:j+4]
+    lea (%rsi, %r13, 8), %rsi   # next B row
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vbroadcastsd %xmm8, %ymm8
+    vfmadd231pd %ymm7, %ymm8, %ymm13
+    inc %r8
+    jmp .Lk4
+
+.Lk4_done:
+    vmulpd %ymm15, %ymm13, %ymm13
+    vmovupd (%rbx, %rdx, 8), %ymm7
+    vmulpd %ymm14, %ymm7, %ymm7
+    vaddpd %ymm7, %ymm13, %ymm13
+    vmovupd %ymm13, (%rbx, %rdx, 8)
+    add $4, %rdx
+    jmp .Lloop_j
+
+.Lj_scalar:
+    vxorpd %xmm12, %xmm12, %xmm12
+    lea (%r11, %rdx, 8), %rsi
+    xor %r8, %r8
+
+.Lk1:
+    cmp %r14, %r8
+    jge .Lk1_done
+    vmovsd (%rsi), %xmm7
+    vmovsd (%rbp, %r8, 8), %xmm8
+    vmulsd %xmm7, %xmm8, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+    lea (%rsi, %r13, 8), %rsi
+    inc %r8
+    jmp .Lk1
+
+.Lk1_done:
+    vmulsd %xmm0, %xmm12, %xmm12
+    vmovsd (%rbx, %rdx, 8), %xmm7
+    vmulsd %xmm1, %xmm7, %xmm7
+    vaddsd %xmm7, %xmm12, %xmm12
+    vmovsd %xmm12, (%rbx, %rdx, 8)
+    inc %rdx
+    cmp %r13, %rdx
+    jl .Lj_scalar
+
+.Lnext_i:
+    inc %rax
+    jmp .Lloop_i
+
+.Ldone:
+    vzeroupper
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+```

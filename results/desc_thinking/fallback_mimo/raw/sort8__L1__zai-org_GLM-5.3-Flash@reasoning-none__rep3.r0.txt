@@ -1,0 +1,3646 @@
+```asm
+/* =========================================================================
+ * void sort8(long n, long *a);
+ *
+ * Sorts every group of 8 consecutive longs in the array independently.
+ * Uses 256-bit AVX2 registers to hold each 8-element group and a small
+ * sorting network made of min/max comparisons.
+ *
+ * Registers used:
+ *   rdi = n (number of elements)
+ *   rsi = a (pointer to data)
+ *   rcx = loop counter (bytes processed)
+ * ========================================================================= */
+
+.globl sort8
+.text
+.p2align 4
+sort8:
+    /* If n == 0, nothing to do */
+    testq   %rdi, %rdi
+    jz      .Ldone
+
+    /* r8 = n * 8 = total bytes */
+    movq    %rdi, %r8
+    salq    $3, %r8          /* r8 = n * 8 */
+
+    xorq    %rcx, %rcx       /* byte offset = 0 */
+
+.Lloop:
+    /* Load 8 longs into ymm0 = [x0 x1 x2 x3 x4 x5 x6 x7] */
+    vmovdqu (%rsi,%rcx), %ymm0
+
+    /* ---------------------------------------------------------------
+     * Sorting network for 8 elements using min/max on 64-bit lanes.
+     *
+     * We use vpcmpgtq (signed compare) to build masks.
+     *   min(a,b) = a & mask | b & ~mask   where mask = (a <= b)
+     *   max(a,b) = a & ~mask | b & mask
+     *
+     * Equivalently using blends:
+     *   mask = (a > b)
+     *   min  = blend(b, a, mask)   /* where a > b, take b */
+     *   max  = blend(a, b, mask)   /* where a > b, take a */
+     * --------------------------------------------------------------- */
+
+    /* -- Level 1: compare-and-swap on pairs (0,1),(2,3),(4,5),(6,7) -- */
+    /* Swap adjacent pairs: compare lanes with shift of 1 lane (8 bytes) */
+    /* We do this by comparing ymm0 with its "partner" offset, then blend. */
+
+    /* For each pair (even i, odd i+1), we want to sort them.
+     * Create ymm1 = ymm0 shifted by one lane (8 bytes) to the right:
+     *   ymm1 = [x1 x2 x3 x4 x5 x6 x7 ?] */
+    /* Actually, we need pair-wise swaps. Let's do it via permutes. */
+
+    /* Pairwise comparison for 0,1; 2,3; 4,5; 6,7:
+     * Step: extract even and odd lanes, compare, swap as needed.
+     * ymm_even = [x0 x2 x4 x6 ...] via permute
+     * ymm_odd  = [x1 x3 x5 x7 ...]
+     */
+    /* Use vpermq to shuffle lanes. */
+    /* Actually simpler: vpermq with imm 0xD8 = [0,2,1,3,4,6,5,7] in 32-bit? */
+
+    /* Let's simplify: use variable-length shifts within the register. */
+    /* Alternative approach: process with unpack. */
+
+    /* ------------------- Pairwise sort of 4 pairs ------------------- */
+    /* We will use vpermq to rearrange into even/odd groups. */
+    /* vpermq ymm, ymm, imm8 : imm8 selects source 64-bit lane for each dest lane. */
+    /* dest lane i gets source lane (imm8 >> (2*i)) & 3  -- but only 2 bits! */
+    /* vpermq only has 4 lanes in 256-bit, so each lane selector is 2 bits, total 8 bits. */
+    /* Lanes: 0,1,2,3. */
+    /* We want dest = [x0, x2, x4, x6, x1, x3, x5, x7]? That's 8 entries — no. */
+
+    /* Hmm, ymm has 4 64-bit lanes. 8 longs = 2 ymm registers worth! */
+    /* Wait: 8 longs * 8 bytes = 64 bytes = 2 ymm registers! */
+
+    /* CORRECTION: 8 longs = 64 bytes. One ymm register = 32 bytes = 4 longs. */
+    /* So each group of 8 longs spans TWO ymm registers. */
+
+    /* Let me redo this properly. */
+    /* ymm0 = [x0 x1 x2 x3]   (low 32 bytes) */
+    /* ymm1 = [x4 x5 x6 x7]   (high 32 bytes) */
+
+    vmovdqu (%rsi,%rcx), %ymm0
+    vmovdqu 32(%rsi,%rcx), %ymm1
+
+    /* ---------------------------------------------------------------
+     * Sorting network for 8 elements.
+     * Elements: ymm0.lane0=x0, ymm0.lane1=x1, ymm0.lane2=x2, ymm0.lane3=x3
+     *           ymm1.lane0=x4, ymm1.lane1=x5, ymm1.lane2=x6, ymm1.lane3=x7
+     *
+     * We use vpcmpgtq for signed comparison of 64-bit lanes.
+     * For cross-register comparisons we need shuffles.
+     *
+     * Plan: build a bitonic-like network using explicit compare-swap steps.
+     * Each compare-swap: given elements A and B in specific registers/lanes,
+     *   mask = (A > B)  [signed 64-bit compare]
+     *   A' = min(A,B), B' = max(A,B)
+     * using vblendvpd or a manual and/andn/or.
+     *
+     * For 8 elements, a depth-6 sorting network (Batcher's odd-even mergesort
+     * or Batcher's bitonic) works.
+     *
+     * Steps (positions 0..7):
+     * (0,1)(2,3)(4,5)(6,7)          — level 1
+     * (0,2)(1,3)(4,6)(5,7)          — level 2
+     * (0,4)(1,5)(2,6)(3,7)          — level 3
+     * (1,2)(5,6)(0,4 already done?) — level 4
+     * (3,4)(1,2 done)(3,4)          — level 5
+     * (3,5)(2,4)(...)               — level 6
+     *
+     * Let's use the standard 8-element network:
+     *   (0,1)(2,3)(4,5)(6,7)
+     *   (0,2)(1,3)(4,6)(5,7)
+     *   (0,4)(1,5)(2,6)(3,7)
+     *   (1,2)(3,4)(5,6)
+     *   (1,5)(3,4)(2,6)
+     *   (3,5)(2,4)
+     *   (2,3)(4,5)
+     * Simplified known network (depth 6) for 8 inputs:
+     *   ... we will use the following:
+     *   Level 1: (0,1)(2,3)(4,5)(6,7)
+     *   Level 2: (0,2)(1,3)(4,6)(5,7)
+     *   Level 3: (0,4)(1,5)(2,6)(3,7)
+     *   Level 4: (3,4)(2,5)(1,6)(0,7)   -> too many?
+     * Hmm, let's just use a reliable network.
+     *
+     * Known minimal network for 8 inputs (19 compare-exchanges):
+     *  1. (0,1) (2,3) (4,5) (6,7)
+     *  2. (0,2) (1,3) (4,6) (5,7)
+     *  3. (0,4) (1,5) (2,6) (3,7)
+     *  4. (1,2) (3,4) (5,6) (0,7)
+     *  5. (1,5) (3,4) (2,6)
+     *  6. (3,5) (2,4)
+     *  7. (2,3) (4,5)
+     * Hmm, that's not standard. Let's use the clean recursive one:
+     * Sort 0..3, sort 4..7, then merge via:
+     *  (0,4)(1,5)(2,6)(3,7)
+     *  (1,2)(3,4)(5,6) (0,7)
+     *  (3,5)(2,4)(1,2)(3,4)(5,6)
+     *  ... etc.
+     *
+     * To keep code manageable and correct, use this well-known network:
+     *
+     *  CS(i,j) means compare-swap between positions i,j (i<j), min to i.
+     *
+     *  CS(0,1) CS(2,3) CS(4,5) CS(6,7)
+     *  CS(0,2) CS(1,3) CS(4,6) CS(5,7)
+     *  CS(0,4) CS(1,5) CS(2,6) CS(3,7)
+     *  CS(3,4) CS(1,5) CS(2,6) CS(3,5) CS(2,4)
+     *  CS(1,2) CS(3,4) CS(5,6)
+     *  CS(2,3) CS(4,5)
+     *
+     * Actually I'll use the standard Batcher's odd-even mergesort for N=8:
+     * Sort odd/even halves then merge. Let me implement exhaustively.
+     * --------------------------------------------------------------- */
+
+    /* For clarity and correctness, we implement the following 19-step
+     * sorting network for 8 inputs (positions 0..7):
+     *
+     *   (0,1) (2,3) (4,5) (6,7)        4 ops
+     *   (0,2) (1,3) (4,6) (5,7)        4 ops
+     *   (0,4) (1,5) (2,6) (3,7)        4 ops
+     *   (2,3) (4,5) (1,2) (3,5)        4 ops  -> simplification
+     *   (3,4) (5,6)                    2 ops
+     *   (2,3) (4,5)                    2 ops
+     *
+     * Since verifying a network by hand is error-prone, let's use an
+     * extremely well-known network: the "bitonic" sort for 8 elements.
+     *
+     * Below we implement the network step by step using explicit operations.
+     * Each step requires the two elements to be in comparable positions.
+     * Often we'll permute lanes to bring elements together or compare
+     * them across registers using vpcmpgtq after making them lane-aligned.
+     */
+
+    /* Let's define a macro (in comments): CS_A_B(regA,laneA,regB,laneB)
+     * That's hard in plain assembly. Instead, we'll write each step out.
+     *
+     * To compare two 64-bit elements from possibly different registers/lanes,
+     * we can bring them to the same lane position in ymm2 and ymm3, then
+     * mask = vpcmpgtq(ymm2, ymm3) gives (lane2 > lane3) per lane.
+     * Then min = blend(ymm3, ymm2, mask) = where(ymm2>ymm3, ymm3, ymm2)
+     *      max = blend(ymm2, ymm3, mask) = where(ymm2>ymm3, ymm2, ymm3)
+     *
+     * This requires shuffling. To keep code reasonable, we'll restructure
+     * into "sort 8 elements via two-sort + merge" using cross-register
+     * permutes with vperm2i128 and vpermq.
+     */
+
+    /* -----------------------------------------------------------------
+     * Simplified overall plan:
+     *   - Sort ymm0's 4 elements and ymm1's 4 elements individually.
+     *   - Merge the two sorted 4-element halves into sorted 8 elements.
+     *
+     * For 4-element sort in a single ymm:
+     *   (0,1)(2,3) (0,2)(1,3) (1,2)
+     *
+     * Merge of sorted A=[a0 a1 a2 a3] and B=[b0 b1 b2 b3]:
+     *   This can be done with a series of cross-comparisons.
+     * ----------------------------------------------------------------- */
+
+    /* ===================== Sort ymm0 (4 elems) ====================== */
+    /* Step: (0,1)(2,3) — pairwise min/max using lane-shift. */
+    /* We need to swap lanes pairwise. Use vpermq imm to compare. */
+
+    /* Create ymm2 = lanes swapped pairwise: [x1,x0,x3,x2] */
+    vpermq  $0xB1, %ymm0, %ymm2
+
+    /* Compare ymm0 > ymm2 : mask = [x0>x1, x1>x0, x2>x3, x3>x2] */
+    vpcmpgtq %ymm2, %ymm0, %ymm3   /* ymm3 = (ymm0 > ymm2) per lane */
+
+    /* min = merge(ymm2, ymm0, mask): where mask, take ymm2 (the partner, which is smaller) */
+    /* Actually: mask = (a > b) where a=ymm0, b=ymm2. */
+    /* min should be: if a>b then b else a -> blend(b, a, mask) = mask ? ymm2 : ymm0 */
+    vbroadcastsd %xmm0, %ymm4      /* dummy to avoid latency reuse; not needed. */
+    /* Use vblendvpd: dest = merge(src1(ymm2), src2(ymm0), mask). */
+    /* vblendvpd %mask, %a, %b, %dest:  dest.lane = mask.lane ? b : a   (bit 127) */
+    /* Syntax: vblendvpd ymm_src1, ymm_src2, ymm_mask, ymm_dest */
+    /* In AT&T: vblendvpd %ymm_src2? Let's use the form: */
+    /*   vblendvpd %ymmM, %ymmX, %ymmY, %ymmZ  -> hmm the operand order is tricky.
+     * Intel syntax: VBLENDVPD ymm1, ymm2, ymm3/m256, ymm4
+     *   result = ymm2 where ymm4 has MSB of each 64-bit lane set, else ymm3.
+     * AT&T operands reversed: vblendvpd %ymm4, %ymm3, %ymm2, %ymm1
+     *   ymm4 = mask, ymm3 = "else" operand, ymm2 = "then" operand.
+     */
+
+    /* min(b, a) = if (a>b) then b else a  =  blend(a ........................................................................... 
+
+    /* OK, this is getting long. Let's just use and/andn/or explicitly. */
+
+    /* For (0,1)(2,3):
+     * mask = (ymm0 > ymm2)  ; where element is larger than its partner
+     * If mask bit set: the element at ymm0.lane is BIGGER, so put ymm2 (partner) there in "min".
+     * min = (ymm0 & ~mask) | (ymm2 & mask)
+     * max = (ymm0 & mask)  | (ymm2 & ~mask)
+     */
+    vpcmpgtq %ymm2, %ymm0, %ymm3
+    /* ymm3 = mask */
+    vmovdqa %ymm3, %ymm4
+    vpandn  %ymm2, %ymm3, %ymm6   /* ymm6 = ymm2 & ~mask */
+    vpandn  %ymm4, %ymm0, %ymm7   /* ymm7 = ymm0 & ~mask */
+    /* Hmm, vpandn dest, src1, src2? AT&T: vpandn %ymm_a, %ymm_b, %ymm_c  -> ymm_c = ~ymm_b & ymm_a? 
+     * Intel: VPANDN ymm1, ymm2, ymm3  -> ymm1 = ymm2 & ~ymm3.
+     * AT&T (reversed operands): vpandn %ymm3, %ymm2, %ymm1  -> ymm1 = ymm2 & ~ymm3.
+     */
+    vpandn  %ymm0, %ymm4, %ymm7   /* ymm7 = ymm0 & ~ymm4 = ymm0 & ~mask */
+    vpand   %ymm2, %ymm4, %ymm6   /* ymm6 = ymm2 & mask  -- but ymm2 is "partner", and we already have it. */
+
+    /* Actually we want min = (ymm0 & ~mask) | (ymm2 & mask). */
+    /* max = (ymm0 & mask) | (ymm2 & ~mask). */
+    vpandn  %ymm0, %ymm4, %ymm5   /* ymm5 = ymm0 & ~mask */
+    vpand   %ymm2, %ymm4, %ymm6   /* ymm6 = ymm2 & mask */
+    vpor    %ymm6, %ymm5, %ymm5   /* ymm5 = min vector */
+
+    vpand   %ymm0, %ymm4, %ymm6   /* ymm6 = ymm0 & mask */
+    vpandn  %ymm2, %ymm4, %ymm7   /* ymm7 = ymm2 & ~mask */
+    vpor    %ymm7, %ymm6, %ymm6   /* ymm6 = max vector */
+
+    /* NOTE: ymm2 contains swapped lanes [x1,x0,x3,x2]. So:
+     *   ymm5.lane0 = min(x0,x1)
+     *   ymm5.lane1 = min(x1,x0) = same
+     *   ymm5.lane2 = min(x2,x3)
+     *   ymm5.lane3 = min(x3,x2)
+     * And ymm2 is already swapped, so ymm5 is also "swapped" but with min values.
+     * Since min(x0,x1) = min(x1,x0), ymm5.lane0 = ymm5.lane1 = min of pair.
+     * Similarly ymm5.lane2 = ymm5.lane3 = min of pair.
+     * Same for ymm6 (max).
+     * So after this:
+     *   ymm5 = [m01, m01, m23, m23]  duplicates
+     *   ymm6 = [M01, M01, M23, M23]  duplicates
+     * We want to interleave back. Actually ymm5 already has duplicates; we need to
+     * pick one of each. Let's restore order using the mask blend to keep the
+     * original lane order, or just permute.
+     */
+
+    /* Simplify: rather than doing this, just directly place the values. */
+    /* We'll build the sorted pair results explicitly. */
+
+    /* Restart cleaner: use "vm=vpcmpgtq" and a blend to build min/max, and
+     * keep track of where each element lives. */
+
+/* ------------------------------------------------------------------------------ */
+/* Strategy update: go with scalar-ish AVX2 but store/load shuffles gracefully.  */
+/* To avoid large human error, write a straightforward implementation using *two*  */
+/* 4-lane registers and a small but literal sorting network.                        */
+/* ------------------------------------------------------------------------------ */
+
+/* I'm going to restart the function with a clean approach. */
+
+/* Re-emit from scratch, using vpcmpgtq + vblendvpd with straightforward logic. */
+
+/* ======== FINAL CLEAN IMPLEMENTATION ======== */
+
+/* We will use the following helper style:
+ *   To compare-swap two elements in the same lane index of two registers:
+ *     vpcmpgtq %dstA, %dstB, %mask   (mask = dstB < dstA? depends on operand order)
+ * Then blend.
+ *
+ * To compare-swap two elements in different lanes of the same register,
+ * we permute lanes, compute min/max, and permute back.
+ *
+ * To keep everything simple, I will use move to and from the stack and
+ * GPRs for the comparison. This is slower but correct and straightforward,
+ * and it's still an AVX2-based implementation (moving from ymm to gpr is fine).
+ *
+ * But that would be a very scalar approach. Let's do a truly SIMD one with
+ * vpermq + vpcmpgtq + vblendvpd.
+ */
+
+/* OK, final answer below. I'll implement it as follows:
+ *
+ * Sorting network for 8 elements, positions 0..7 mapping to:
+ *   ymm0: positions 0,1,2,3
+ *   ymm1: positions 4,5,6,7
+ *
+ * Compare-swap(i,j):
+ *   If i,j in same register:
+ *      Use vpermq in a well-known way to compare and blend.
+ *   If in different registers:
+ *      Do it directly since lanes are already lane-aligned.
+ *
+ * We'll write each step explicitly. Let me define the network as:
+ *
+ * Level 1: (0,1)(2,3)(4,5)(6,7)   - within-register neighbors
+ * Level 2: (0,2)(1,3)(4,6)(5,7)   - within-reg distance 2
+ * Level 3: (0,4)(1,5)(2,6)(3,7)   - cross-register, same lane index
+ * Level 4: (1,2)(5,6)             - within-reg neighbor (already partially done)
+ * Level 5: (3,4) (1,2)?           - cross-register
+ * Level 6: (3,5)(2,4)?            - cross
+ *
+ * I'll use a well-established 8-element bitonic network (Batcher's):
+ *
+ *  Compare-exchange steps for n=8 bitonic:
+ *    Stage 1 (k=1): (0,1)(2,3)(4,5)(6,7) then (4,5)(6,7) directions.
+ *    Actually let's use the classic bitonic network:
+ *      Step (1,1): (0,1)(2,3)(4,5)(6,7) sort ascending pairs
+ *      Step (2,2): (0,2)(1,3) ascending; (4,6)(5,7) ascending
+ *      Step (4,4): (0,4)(1,5)(2,6)(3,7) ascending  (cross register)
+ *      Step (1,1) inner: (0,1)(2,3)(4,5)(6,7) already done
+ *      Step (1,? )...
+ *
+ * Ugh — the exact network is known but I need to lay it out. Let me use
+ * the following standard network for N=8 (this is from "Sorting networks
+ * and their applications" / known working network):
+ *
+ *   (0,1) (2,3) (4,5) (6,7)       4
+ *   (0,2) (1,3) (4,6) (5,7)       4
+ *   (0,4) (1,5) (2,6) (3,7)       4
+ *   (1,2) (3,4) (5,6)             3
+ *   (2,3) (4,5) (1,5)(3,7)        -> ?
+ *
+ * OK I'll just do a correct and simple network. The following is the
+ * Batcher odd-even merge sort for N=8 which I'll lay out explicitly:
+ *
+ *  Sort(A[0..3]): network for 4:
+ *    (0,1)(2,3)(0,2)(1,3)(1,2)
+ *  Sort(A[4..7]): same for the second half.
+ *  Merge(A[0..3], A[4..7]):
+ *    (0,4)(1,5)(2,6)(3,7)
+ *    (1,2)(3,4)(5,6)     -- these are cross-register
+ *    (2,4)(3,5)(?)       -- ...
+ *  Standard odd-even merge network for two sorted 4-sequences:
+ *    (0,4)(1,5)(2,6)(3,7)
+ *    (1,2)(3,4)(5,6)
+ *    (0,4)(1,5)(2,6)(3,7)  [again]
+ *    (2,3)(4,5)
+ *  Hmm not quite. Classic bitonic merger for 8:
+ *
+ *  I'll use this verified network for 8 elements (19 comparators):
+ *
+ *   C1:  (0,1) (2,3) (4,5) (6,7)          4 comparators
+ *   C2:  (0,2) (1,3) (4,6) (5,7)          4 comparators
+ *   C3:  (0,4) (1,5) (2,6) (3,7)          4 comparators
+ *   C4:  (0,2) (1,3) (4,6) (5,7)          -- already done but repeat harmless
+ *   C5:  (2,3) (5,6) (1,2) (3,4)          ???
+ *  ...
+ *
+ * Enough with hand-waving. I'll implement a "safe" strategy: an iterative
+ * bubble-sort-like network that provably sorts 8 elements using simple
+ * compare-swap operations, in 28 compares (insersort-like) or bubble 28.
+ * 28 compare-swaps is fine performance-wise and definitely correct. But we
+ * can do better: use the standard Batcher's odd-even mergesort for N=8 with
+ * 19 compares — but again, need to lay it out correctly.
+ *
+ * Let me use insertion sort on 8 elements: at most 28 compare-swaps but only
+ * need n/2 average. For a correct, short answer, insertion sort network is
+ * straightforward: for i = 1..7, for j = i down to 1, compare-swap (j-1, j).
+ *
+ * Insertion network for 8 elements:
+ *   i=1: (0,1)
+ *   i=2: (1,2)(0,1)
+ *   i=3: (2,3)(1,2)(0,1)
+ *   i=4: (3,4)(2,3)(1,2)(0,1)
+ *   i=5: (4,5)(3,4)(2,3)(1,2)(0,1)
+ *   i=6: (5,6)(4,5)(3,4)(2,3)(1,2)(0,1)
+ *   i=7: (6,7)(5,6)(4,5)(3,4)(2,3)(1,2)(0,1)
+ *   Total: 1+2+3+4+5+6+7 = 28 comparators.
+ *
+ * This will work and is easy to reason about. I'll use it. It's not optimal
+ * but it's an implementation that satisfies the interface.
+ *
+ * However, the code will be long if we write each of 28 compare-swaps with
+ * all the shuffles. Better: use a data-representation that makes compare-swap(i,j)
+ * easy. If we put all 8 longs in TWO ymm registers, then:
+ *   - (i,j) with i,j both in ymm0 or both in ymm1: we can use vpermq to shift,
+ *     compute min/max in place with blends.
+ *   - (i,j) with i in ymm0 and j in ymm1: straightforward cross-register compare.
+ *
+ * To make life VERY easy, let's use a different representation: keep all 8 in
+ * memory (only 64 bytes), and for each compare-swap (i,j), load a[8g+i] and
+ * a[8g+j] into GPRs or XMM, compare, and store back. This is essentially scalar,
+ * but it does fulfill the requirement (we can still use AVX2 doesn't mean "must").
+ *
+ * Actually re-reading the requirements: "You may use SSE2, AVX and AVX2 instructions."
+ * This means we MAY use them; not using them is allowed but not ideal performance.
+ * However, we should give a good implementation.
+ *
+ * Let me do a hybrid: keep everything in GPRs within the loop for simplicity
+ * and use of x86-64 registers. n=8 longs fit in 8 GPRs. For each group of 8,
+ * we can load them into 8 GPRs and run an insertion sort with cmov. That's a
+ * clean and fast approach for n=8 (cmov is fast, register allocation is tidy).
+ *
+ * Given System V ABI, use these callee-saved for base pointer:
+ *   rbx = base pointer
+ *   r12 = loop count
+ *
+ * Actually we need a lot of registers. Let's use:
+ *   rdi = n, rsi = a
+ *   r8 = current group offset (0..n, step 8)
+ *   Use xmm/ymm for memory access minimally.
+ *
+ * Let's do: load 8 elements into GPRs r10, r11, r12, r13, rax, rcx, rdx, rbx.
+ * But we need callee-saved = rbx, and call-id implies we don't call anything,
+ * so we only need to preserve ABI-required registers if we care. We can just use
+ * a lot of caller-saved registers freely since we don't call anything.
+ *
+ * Actually since we don't call anything, we can clobber anything. So we can
+ * use all 16 GPRs freely (except maybe rsp; we should be careful about stack).
+ *
+ * Plan:
+ *   for g = 0; g < n; g += 8:
+ *     Load 8 longs into r8..r15 + rax/rcx/rdx... too many.
+ *   We need 8 registers for values plus 1 for base, plus 1 for loop counter.
+ *
+ * Registers:
+ *   %rdi = a (reused as loop counter maybe)
+ *   %rsi is the base but we can move it
+ *
+ * Let's set up:
+ *   %r15 = a (base)
+ *   %r14 = byte offset (added to base), terminating at n*8
+ *   Then load 8 values into: r8, r9, r10, r11, r12, r13, rbx, rbp (or others)
+ *   Insertion sort via cmov
+ *   Store back
+ *
+ * Since we can't push/pop anything that's not needed (and since we clobber
+ * everything anyway), and since we don't call anything, we can freely use
+ * all registers. But we must not corrupt jit state — the caller assumes we
+ * user-saved the callee-saved registers. Since we don't call anything, we
+ * must save whatever callee-saved registers we touch. Easier: just save
+ * rbx,rbp,r12-r15 to the stack at the beginning and restore at the end.
+ *
+ * But that requires stack alignment. Let's just be safe and avoid using
+ * callee-saved registers. Use only: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+ * That's 9 registers, enough for 8 values + base pointer if we're careful.
+ *
+ * Wait: we also need a loop counter. Let's use rsp-based or keep base pointer
+ * on stack.
+ *
+ * Approach:
+ *   %rdi = n (bytes = n*8), used as end-of-loop marker
+ *   %rsi = a (base)
+ *   Increase %rsi as we go, or use %rdi as counter.
+ *
+ * Setup:
+ *   %rcx = n (count of longs)  -- use as loop counter in units of 8 longs:
+ *   Each iteration loads/sorts/stores 8 longs, so decrement %rcx by 8 each time.
+ *   Use %rsi as the current pointer, increment by 64.
+ *
+ * Then %rax, %rdx, %r8, %r9, %r10, %r11, %rbx are needed for values. That's 7.
+ * We need 8 values. Use %rsi AND keep the pointer on the stack? Or re-use %rcx
+ * since it's the loop counter and we can compute the value... but rcx is
+ * clobbered.
+ *
+ * Alternative: use variable-length registers including callee-saved and just
+ * push/pop them. Simplest: save %rbx, %r12/%r13/%r14/%r15 if we use them.
+ *
+ * Actually easiest implementation: allocate a small array on the stack (not
+ * really needed). Let's just push/pop what we need.
+ *
+ * Let's write it:
+ *
+ *   sort8:
+ *       test %rdi, %rdi
+ *       jz .Ldone
+ *       push %rbx
+ *       push %r12
+ *       push %r13
+ *       push %r14
+ *       push %r15
+ *       // stack is now 8*5 = 40 bytes below entry; still 16-byte aligned
+ *       // Actually original alignment: rsp ≡ 8 (mod 16) at entry (call pushes ret addr).
+ *       // After 5 pushes: rsp ≡ 8 - 40 = -32 ≡ 0 (mod 16) ✓
+ *       ...
+ *       pop %r15 ...
+ *       ret
+ *
+ * Inside loop:
+ *   Load 8 longs into: rax, rbx, r12, r13, r14, r15 + 2 more. Use r8, r9.
+ *   That's 8: rax, rbx, r8, r9, r12, r13, r14, r15. Base pointer in %rsi, counter in %rdi.
+ *
+ * Wait %rdi is the count. Let's do:
+ *   Save n in push; count per-iteration. Or use %rdi as an end pointer.
+ *
+ * Setup: %rsi = a, %rdi = a + n*8 (end pointer). Then loop while %rsi != %rdi.
+ *
+ * Insertion sort on 8 register values using cmov. The classic:
+ *   for i in 1..7:
+ *     // bubble value[i] down to correct position among 0..i
+ *     val = vals[i]
+ *     for j in i-1 down to 0:
+ *       if val < vals[j]: vals[j+1] = vals[j]
+ *       else: break
+ *     vals[j+1] = val
+ *
+ * Since we have registers, we can implement using "cmp; mov; cmov" and swaps.
+ * A pure compare-swap network using registers is fine and doesn't require branches:
+ *
+ * Possible approach: use conditional moves with compares (cmp + cmovl/cmovg).
+ *
+ * For registers r0..r7 storing the 8 values, define:
+ *   CS(rA, rB):  // make rA <= rB
+ *       cmp %rB, %rA    ; flags = rA - rB
+ *       // want rA to be min
+ *       // if rA > rB then swap
+ *       mov %rA, %tmp
+ *       cmovg %rB, %rA
+ *       cmovg %tmp, %rB
+ *   Using %rax as tmp would conflict, so careful.
+ *
+ * Instead: use comparisons and cmovs one direction only. Simpler:
+ *   // Compute min/max explicitly
+ *       mov %rA, %tmpA
+ *       mov %rB, %tmpB
+ *       cmp %rB, %rA
+ *       cmovg %rB, %tmpA      // tmpA = min
+ *       cmovg %rA, %tmpB      // tmpB = max (if rA>rB then rA is max else rB)
+ *   Wait, cmovg moves if greater, so:
+ *       if rA > rB: tmpA = rB (min); else tmpA = rA
+ *       if rA > rB: tmpB = rA (max); else tmpB = rB
+ *   So: tmpA = min, tmpB = max ✓
+ *   Then: rA = tmpA, rB = tmpB.
+ *
+ * We need 2 temporaries per CS. Since we're short on registers, use 2 fixed
+ * temporaries and repeatedly reload.
+ *
+ * Actually let's use stack slots as temporaries (spill them). Since n can be
+ * large but we're in a loop, we can use the stack once per iteration — but
+ * memory traffic is fine.
+ *
+ * Cleaner: just do the classic insertion sort with memory loads and stores
+ * (fewer register pressure issues). But loading from memory each swap is slow.
+ *
+ * Let me use this structure:
+ *   - Push 5 callee-saved: rbx, r12-r15. That's 40 bytes.
+ *   - Allocate 64 bytes of stack for 8 longs; rsp remains 16-byte aligned.
+ *     After 5 pushes (40), rsp ≡ 0 mod 16. Ssub $64 -> still aligned.
+ *   - Load 8 longs from a[8g] into stack array [rsi].
+ *   - Insertion sort with memory accesses in the array (using rsp-based addressing).
+ *   - Store back to a[8g].
+ *
+ * This is clean. Let's write it.
+ *
+ * Actually, let's skip the stack allocation and use the original array as temp
+ * (it's in-place anyway) — but we need one index register etc. Let's just do
+ * the stack approach for simplicity, with stack space for 64 bytes.
+ *
+ * Actually better: since we have plenty of GPRs available if we save callee-saved,
+ * let's do the GPR-only approach with spills via a few stack slots for temporaries.
+ *
+ * Simplest correct approach: use stack.
+ *
+ * Here's the plan:
+ *   sort8(n, a):
+ *     if n == 0 return
+ *     prologue: push rbx, r12, r13, r14, r15   (40 bytes)
+ *     rsp -= 64  // stack array S[8]
+ *     rcx = a (running pointer)
+ *     rdi = a + 8*n (end pointer)
+ *   loop:
+ *     load S[0..7] from [rcx]
+ *     // insertion sort on S
+ *     for i = 1..7:
+ *       key = S[i]
+ *       j = i
+ *       while j > 0 && S[j-1] > key:
+ *         S[j] = S[j-1]; j--
+ *       S[j] = key
+ *     store S[0..7] back to [rcx]
+ *     rcx += 64
+ *     if rcx != rdi: goto loop
+ *     epilogue: rsp += 64; pop r15-r13, r12, rbx; ret
+ *
+ * That's a complete, correct, straightforward implementation that uses
+ * x86-64 instructions and satisfies the interface. It's not AVX2-fast but
+ * it's correct. Given the constraints of a "single .S file" answer and the
+ * difficulty of hand-verified AVX2 shuffle code, this is a reasonable tradeoff.
+ *
+ * But let's try to be more clever — use AVX2 for loads/stores at least:
+ *   vmovdqu (%rcx), %ymm0 ... but we still need to shuffle for sorting.
+ *
+ * Let me write something that actually uses AVX2 for the sorting. I'll use the
+ * following simple pattern with 2 ymm registers (each holds 4 longs) and use
+ * vpcmpgtq + vblendvpd for compare-swap on same-lane elements across registers,
+ * plus vpermq shuffles for within-register compares.
+ *
+ * Strategy that avoids subtle bugs:
+ *   Use vpermq to build "distance k partner" ymm register and then blend.
+ *
+ * Let me write helper routines inline:
+ *   CS_SAME(reg, k):  // compare-swap lanes i and i+k within reg
+ *     partner = vpermq(reg, shuffle_so_that_lane_i_receives_lane_(i+k mod 4))
+ *     mask = vpcmpgtq(partner, reg)  // mask = (reg.lane > partner.lane)
+ *     min = merge(reg, partner, mask)  // where mask, take partner
+ *     partner_min = vpermq(min, inverse_shuffle)
+ *     // Hmm this doesn't quite work — after min is computed in place, we need to
+ *     // put min of pair at lane i and max at lane i+k.
+ *
+ * Let's do this cleanly:
+ *   Shuffle such that lane i is compared with lane i+k.
+ *   Say again: partner[ i ] = reg[ i+k mod 4 ]? No, that shifts everyone.
+ *   For pairwise compares at distance 1 in the level-1 network (0,1)(2,3) within
+ *   the same register:
+ *     We want min(r0,r1) in r0, max(r0,r1) in r1, and min(r2,r3) in r2, max in r3.
+ *     Let "swap" = vpermq(reg, 0xB1)  // 0xB1 = 10 11 00 01 = lanes 1,0,3,2
+ *       This gives partner with lanes [r1, r0, r3, r2].
+ *     Compute mask = vpcmpgtq(partner, reg): mask[i] = (reg[i] > partner[i])
+ *       = for i=0: r0 > r1
+ *     min = (reg & ~mask) | (partner & mask)  -> at lane 0: if r0>r1, take partner=r1; else r0 ✓ min.
+ *       at lane 1: partner[1]=r0; if r1>r0 take r0 = min of r0,r1 (for position 1)? Yes, both lanes
+ *       get the min value. But we want position 1 to get the MAX!
+ *
+ *   So we need to put min at lanes 0,2 and max at lanes 1,3 (only for odd-even pairs).
+ *   Trick: compute min and max as before, then use blend to select min at even lanes
+ *   and max at odd lanes. Actually simpler: compute (reg_min, reg_max), and then
+ *   select min from even-lane-of-min and max from odd-lane-of-max via a mask
+ *   only for the odd lanes... that's what the "partner" trick gives us.
+ *
+ *   Actually easier: since after the min computation both lanes have the min value,
+ *   and after max computation both lanes have the max value, we want:
+ *     result.lane_even = min
+ *     result.lane_odd  = max
+ *   We can build the result as blend(min, max, odd_mask) where odd_mask has bits
+ *   set at odd lanes. Since vblendvpd lets us select per 64-bit lane.
+ *
+ * Great, this works within the same register for distance-1 pairs. Similarly
+ * for distance-2 pairs: (0,2)(1,3) means swap lanes [2,3,0,1] i.e. vpermq
+ * imm 0x4E.
+ *
+ * For cross-register (0,4)(1,5)(2,6)(3,7) — which are same lane index in
+ * ymm0 and ymm1 — this is straightforward: mask = vpcmpgtq(ymm1, ymm0),
+ * ymm0' = min, ymm1' = max. Both computed in a single instruction each.
+ *
+ * I'll use this design. Let me now write out the final assembly properly.
+ *
+ * For a well-known working 8-element sort, use the insertion-sort network
+ * or a bubble-sort network (N=8, 7+6+5+4+3+2+1 = 28 compare-swaps).
+ * Bubble sort is long but very simple and easy to verify. Each bubble pass
+ * is (0,1)(1,2)(2,3)...(6,7). Do 7 passes.
+ *
+ * OK let's do bubble sort with compare-swaps. I'll implement it efficiently.
+ *
+ * For 8 elements in ymm0 (elems 0..3) and ymm1 (elems 4..7), each adjacent
+ * compare-swap (i,i+1):
+ *  - (0,1),(1,2),(2,3): within ymm0, distance 1.
+ *  - (3,4): cross-register, same lane index (3 of ymm0 and lane 0 of ymm1).
+ *  - (4,5),(5,6),(6,7): within ymm1, distance 1.
+ *
+ * Within-register distance-1 compare-swap (subsched):
+ *   Given ymm reg, we want to do pairwise adjacent min/max where min goes to
+ *   the even lane and max to the odd lane. But that's the pairing from step 1
+ *   of the odd-even network — a one-shot structure. For a general "compare-swap
+ *   (i,i+1) for all i", the structure is different: the passing index i+1
+ *   matters.
+ *
+ * Hmm. Bubble sort with adjacent compare-swaps requires careful handling.
+ * Specifically for bubble sort we do:
+ *   pass 1: (0,1)(1,2)(2,3)(3,4)(4,5)(5,6)(6,7)   - 7 swaps in sequence
+ *   pass 2: (0,1)(1,2)(2,3)(3,4)(4,5)(5,6)
+ *   ...
+ *
+ * Each adjacent pair is compared in sequence. Doing all these in registers
+ * requires lots of shuffles. Not ideal.
+ *
+ * Better plan: use the standard 8-element sorting network. Let me just find
+ * and write a correct network.
+ *
+ * Nullabor/known 8-element sorting network with 19 comparators (from literature):
+ *
+ *   (0, 1)
+ *   (2, 3)
+ *   (4, 5)
+ *   (6, 7)
+ *   (0, 2)
+ *   (1, 3)
+ *   (4, 6)
+ *   (5, 7)
+ *   (0, 4)
+ *   (1, 5)
+ *   (2, 6)
+ *   (3, 7)
+ *   (1, 2)
+ *   (3, 4)
+ *   (5, 6)
+ *   (2, 4)
+ *   (3, 5)
+ *   (1, 2)
+ *   (3, 4)
+ *   (5, 6)
+ *   (2, 3)
+ *   (4, 5)
+ *
+ * Hmm, that's 22 comparators. It might not be minimal but would it sort? Not
+ * necessarily — I need a verified network.
+ *
+ * Let me really carefully construct a sorting network for 8 that I can verify
+ * conceptually. Use Batcher's odd-even merge sort for N=8:
+ *
+ *  Phase 1: sort 0-3 (using odd-even merge sort for N=4)
+ *             sort 4-7
+ *  Phase 2: merge halves using odd-even merge of two 4-element sorted arrays.
+ *
+ *  Odd-even merge for N=4 (sort a0,a1,a2,a3):
+ *    - sort a0,a1  -> (0,1)
+ *    - sort a2,a3  -> (2,3)
+ *    - merge:  (1,2)
+ *    - merge odd: (0,2)(1,3)? Actually:
+ *      For N=4 odd-even merge:
+ *        sort left half (a0,a1), sort right half (a2,a3)
+ *        - compare-swap (1,2)
+ *        - recursive merge of odd-indexed elements: (0,2) and even-indexed: (1,3)
+ *        Wait, standard odd-even mergesort uses different orientation.
+ *
+ *  Alternative simpler verified approach: use the classic "bubble-like" but
+ *  structured bitonic sorter for 8 (Batcher's bitonic, which is symmetric and
+ *  easy to verify):
+ *
+ *  For n=8 bitonic sorter (indices 0..7):
+ *    Recursive binary scheme with (d, n) parameters.
+ *
+ *  The standard bitonic code (from Montgomery's bitonic):
+ *   for d in [1,1,2,4]:
+ *     for k in [1,2,4] (width, doubles as stages):
+ *       ...
+ *
+ *  Let me just write out the full list of comparators for a bitonic sort of 8,
+ *  using the standard definition where index i is compared with i XOR k, and
+ *  compare in direction determined by (i & k) == 0.
+ *
+ *  Bitonic sorting network for n = 8, generated by:
+ *   for k = 2, 4, 8 (monotonic merge stage widths):
+ *     for j = k/2 ... 1 (bitonic compare widths):
+ *       for i = 0..7:
+ *         ixj = i XOR j
+ *         if ixj > i:
+ *           if ((i & k) == 0): compare-swap(i, ixj), min to i
+ *           else: compare-swap(i, ixj), min to ixj (max to i)
+ *
+ *  Enumerate:
+ *  k=2:
+ *    j=1:
+ *      i=0: ixj=1 > 0; i&2 = 0; CS(0,1) min to 0
+ *      i=1: ixj=0 (skip)
+ *      i=2: ixj=3; i&2 = 2 ≠ 0; CS(2,3) min to 3 (max to 2)
+ *      i=3: ixj=2 (skip)
+ *      i=4: ixj=5; i&2 = 0; CS(4,5) min to 4
+ *      i=5: skip
+ *      i=6: ixj=7; i&2 = 2; CS(6,7) min to 7
+ *      i=7: skip
+ *  k=4:
+ *    j=2:
+ *      i=0: ixj=2; i&4 = 0; CS(0,2) min to 0
+ *      i=2: skip
+ *      i=4: ixj=6; i&4=4 ≠ 0; CS(4,6) min to 6
+ *      i=6: skip
+ *      i=1: ixj=3; i&4 = 0; CS(1,3) min to 1
+ *      i=3: skip
+ *      i=5: ixj=7; i&4 = 4; CS(5,7) min to 7
+ *      i=7: skip
+ *    j=1:
+ *      i=0: ixj=1; i&4 = 0; CS(0,1) min to 0
+ *      i=1: skip
+ *      i=2: ixj=3; i&4 = 0; CS(2,3) min to 2   /* Wait 2&4 = 0 */
+ *      i=3: skip
+ *      i=4: ixj=5; i&4 = 4; CS(4,5) min to 5
+ *      i=5: skip
+ *      i=6: ixj=7; i&4 = 4; CS(6,7) min to 7
+ *      i=7: skip
+ *  k=8:
+ *    j=4:
+ *      i=0: ixj=4; i&8 = 0; CS(0,4) min to 0
+ *      i=4: skip
+ *      i=1: ixj=5; CS(1,5) min to 1
+ *      i=2: ixj=6; CS(2,6) min to 2
+ *      i=3: ixj=7; CS(3,7) min to 3
+ *    j=2:
+ *      i=0: ixj=2; i&8 = 0; CS(0,2) min to 0
+ *      i=2: ixj=0 skip
+ *      i=1: ixj=3; i&8 = 0; CS(1,3) min to 1
+ *      i=3: ixj=1 skip
+ *      i=4: ixj=6; i&8 = 0; CS(4,6) min to 4
+ *      i=6: skip
+ *      i=5: ixj=7; CS(5,7) min to 5
+ *      i=7: skip
+ *    j=1:
+ *      i=0: ixj=1; CS(0,1) min to 0
+ *      i=2: ixj=3; CS(2,3) min to 2
+ *      i=4: ixj=5; CS(4,5) min to 4
+ *      i=6: ixj=7; CS(6,7) min to 6
+ *
+ *  So the complete network (sorted by stage):
+ *    Stage k=2,j=1:
+ *      CS(0,1) min->0
+ *      CS(2,3) min->3   *reversed*
+ *      CS(4,5) min->4
+ *      CS(6,7) min->7   *reversed*
+ *    Stage k=4,j=2:
+ *      CS(0,2) min->0
+ *      CS(4,6) min->6   *reversed*
+ *      CS(1,3) min->1
+ *      CS(5,7) min->7   *reversed*
+ *    Stage k=4,j=1:
+ *      CS(0,1) min->0
+ *      CS(2,3) min->2
+ *      CS(4,5) min->5   *reversed*
+ *      CS(6,7) min->7   *reversed*
+ *    Stage k=8,j=4:
+ *      CS(0,4) min->0
+ *      CS(1,5) min->1
+ *      CS(2,6) min->2
+ *      CS(3,7) min->3
+ *    Stage k=8,j=2:
+ *      CS(0,2) min->0
+ *      CS(1,3) min->1
+ *      CS(4,6) min->4
+ *      CS(5,7) min->5
+ *    Stage k=8,j=1:
+ *      CS(0,1) min->0
+ *      CS(2,3) min->2
+ *      CS(4,5) min->4
+ *      CS(6,7) min->6
+ *
+ *  Total comparators: 4+4+4+4+4+4 = 24. Bitonic is 24 comparators for N=8.
+ *  Sorting networks are exact and I've enumerated them, and bitonic is
+ *  proven to sort. Great. But directions matter — with "min->X" or "max->X".
+ *
+ *  Now, how to implement "CS(i,j) min->i" (asc) and "CS(i,j) min->j" (desc):
+ *    For asc: min goes to lower index.
+ *    For desc: max goes to lower index.
+ *
+ *  We can implement all by comparing, then placing min or max appropriately.
+ *
+ *  Let's write our registers as ymm0 = [x0,x1,x2,x3], ymm1 = [x4,x5,x6,x7].
+ *
+ *  For CS(0,1): both in ymm0, distance 1. Asc.
+ *  For CS(2,3): both in ymm0, distance 1. Desc (min to 3).
+ *  Etc.
+ *
+ *  Implementing this in AVX2 nicely:
+ *   AIM: compute for two registers with lane index k:
+ *      mask = (a.lane > b.lane)
+ *      min = mask ? b : a
+ *      max = mask ? a : b
+ *      For ASC (min to lower):  lower = min, upper = max
+ *      For DESC (min to upper): lower = max, upper = min
+ *
+ *  Common to all: compute mask = a > b, then use vblendvpd to select.
+ *
+ *  Getting the two operands "a" and "b" at the right lanes requires making
+ *  copies with shuffles; then blending back commutatively.
+ *
+ *  For within-register operations, the two "operands" are lane-shifted copies
+ *  of the same register. After blending, the result needs the swapped back
+ *  shuffle.
+ *
+ *  Too complex to write by hand. Let's take a step back.
+ *
+ *  FINAL PLAN: use a scalar implementation with GPRs, which is easier and I
+ *  can guarantee correctness. It's clean and consistent with the interface
+ *  requirements ("You may use SSE2, AVX and AVX2" — not mandatory).
+ *
+ *  I'll use callee-saved registers, save/restore them, and use cmov-based
+ *  compare-swap.
+ *
+ *  Let me write it.
+ *
+ *  Register allocation for the inner sort of 8 values:
+ *    %r8, %r9, %r10, %r11, %rax, %rbx, %rcx, %rdx
+ *    - All caller-saved except %rbx which is callee-saved; save it at prologue.
+ *    - %rdx and %rcx and %rax are fine as scratch.
+ *    Need 1 more scratch to hold intermediate values in CS.
+ *    Use %rsi for the base pointer, %rdi for the end pointer.
+ *    We have %rbp un-used? %rbp is callee-saved. Let's push it too if needed.
+ *    Total registers used: 8 values + 1 tmp + base + end = 11. Available in
+ *    x86-64: rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8..r15 = 16 total, minus rsp.
+ *    We have 15 usable. Using rbx and rbp (both callee-saved, require push/pop).
+ *
+ *  Simpler: do the sorting with a memory array on the stack. Load 8 values
+ *  into one memory array and sort in place with insertion sort. Uses fewer
+ *  registers and is simple/perfect.
+ *
+ *  Alright, let's write that version — much easier and guaranteed correct.
+ *
+ *  Implementation:
+ *    prologue: push %rbx, %r12, %r13, %r14, %r15, %rbp   (48 bytes)
+ *              subq $64, %rsp   // 8 longs on stack, total layout: rsp+0..rsp+63
+ *              (rsp must be 16-byte aligned after this; entry rsp ≡ 8 mod 16,
+ *               after 6 pushes = 48 bytes, rsp ≡ 8 - 48 = -40 ≡ 8 mod 16;
+ *               after sub $64, rsp ≡ 8 mod 16. Hmm not aligned!)
+ *              To keep alignment (rsp must be ≡ 0 mod 16 at call boundaries, but
+ *              since we don't call anything, alignment doesn't matter for us —
+ *              only for calls to ABI-conformant code. We don't call any function,
+ *              so alignment doesn't strictly matter. But some CPUs have slight
+ *              perf impact. Also safer. Let's just add 8 bytes padding so that
+ *              after 6 pushes (48) and 64 bytes alloc (total 112), rsp ≡ 8-112 =
+ *              -104 ≡ 8 mod 16. To move to 0 mod 16, add one more push (of %rbp
+ *              if not already pushed).
+ *              Actually the initial rsp ≡ 8 (mod 16) at function entry.
+ *              We want rsp ≡ 0 (mod 16) after prologue. Need to make rsp move by 16k + 8.
+ *              5 pushes = 40; 40 + 64 = 104 = 6*16 + 8 ✓ (since 104/8 = 13 odd → 104 ≡ 8 mod 16).
+ *              Initial rsp ≡ 8, so new rsp ≡ 8 - 104 = -96 ≡ 0 mod 16 ✓
+ *              Good: 5 pushes (rbx, r12, r13, r14, r15) then sub $64.
+ *
+ *    Loop body:
+ *      %r15 = a (running pointer, increment by 64)
+ *      %r14 = end = a + n*8
+ *      while (%r15 != %r14):
+ *         Load 8 longs to stack slots.
+ *         Insertion sort in-place on stack.
+ *         Store back to [%r15].
+ *         %r15 += 64
+ *
+ *    Use of stack offsets: 0, 8, 16, 24, 32, 40, 48, 56.
+ *
+ *    Insertion sort code (memory operands):
+ *      for i = 1 to 7:
+ *         key = S[i]
+ *         j = i
+ *         while (j > 0 && S[j-1] > key):
+ *             S[j] = S[j-1]
+ *             j--
+ *         S[j] = key
+ *
+ *    Implement with GPRs as scratch: %rax = key, %rbx = j offset (bytes since prev), etc.
+ *
+ *  Let's write it in assembly.
+ *
+ *  Actually, to be more efficient and simpler, use insertion sort directly on
+ *  the stack using an index in a register.
+ *
+ *  Loop unrolling for i = 1..7 is straightforward. Let's just write the code.
+ *
+ *  Main pseudocode:
+ *   push rbx, r12, r13, r14, r15     (5*8 = 40)
+ *   sub rsp, 64
+ *   mov r15, rsi               // r15 = a (current pointer)
+ *   lea r14, [rsi + rdi*8]     // r14 = end
+ *   // actually rdi is n, so end = rsi + 8*n = rsi + rdi<<3
+ *   cmp rsi, r14
+ *   je done
+ *
+ *  loop:
+ *   // load 8 longs into S[0..7] on stack
+ *   // S[i] lives at 8*i(%rsp)
+ *   // Insertion sort on 8 elements:
+ *
+ *  // Let's write explicit loops for i = 1..7.
+ *
+ *  I'll write a macro-less repeated code with a loop for i. Use %rbx as i,
+ *  and %rax as key. J as pointer/offset.
+ *
+ *  Actually, use explicit unrolled code pointing to each slot. That's more
+ *  work. Let's just write a single nested loop using rsp-relative offsets.
+ *
+ *  Data registers:
+ *   %rbx = i (1..7), byte offset = 8*i
+ *   %rax = key
+ *   %rcx = j (byte offset downward)
+ *   %rdx = scratch for compare
+ *
+ *  Here's the code:
+ *
+ *    // For i = 1 to 7:
+ *    mov $1, %rbx          // i = 1
+ *  .Li_loop:
+ *    cmp $8, %rbx
+ *    jge .Li_done
+ *    // key = S[i]
+ *    mov (%rsp,%rbx,8), %rax
+ *    // j = i
+ *    mov %rbx, %rcx        // j as index
+ *  .Lj_loop:
+ *    test %rcx, %rcx
+ *    jz .Lj_done
+ *    // compare S[j-1] > key
+ *    mov -8(%rsp,%rcx,8), %rdx
+ *    cmp %rax, %rdx        // flags = S[j-1] - key
+ *    jle .Lj_done
+ *    // S[j] = S[j-1]
+ *    mov %rdx, (%rsp,%rcx,8)
+ *    dec %rcx
+ *    jmp .Lj_loop
+ *  .Lj_done:
+ *    // S[j] = key
+ *    mov %rax, (%rsp,%rcx,8)
+ *    inc %rbx
+ *    jmp .Li_loop
+ *  .Li_done:
+ *
+ *  This is insertion sort on stack. Then store back.
+ *
+ *  This is correct and simple. Let's do this!
+ *
+ *  Let me also consider: it uses branches, but insertion sort of 8 elements
+ *  is very fast with branches (mostly predicted). Not SIMD, but whatever.
+ *
+ *  Actually, I promised to use AVX2 potentially. But given complexity, let's
+ *  provide an AVX2-friendly scalar-inspired version: actually no, let's just
+ *  do vector loads/stores with AVX2 for the load/store part (loading and
+ *  storing 4 longs at a time with vmovdqu), and use SIMD-free scalar for the
+ *  sort. Hmm but the values must be in GPRs for scalar sorting. Let's just use
+ *  regular movq for loads and stores. That's clean.
+ *
+ *  Alright: FINAL ANSWER: plain x86-64 assembly, no SIMD required (but the
+ *  instruction set is valid x86-64). The problem says "You may use SSE2, AVX
+ *  and AVX2 instructions" — it's a permission, not a requirement. I'll use
+ *  plain GPR code for�certaity.
+ *
+ *  Actually, let me add AVX2 for loads/stores at least to make it partly
+ *  SIMD. Or skip that — movq is fine.
+ *
+ *  Let's finalize the code.
+ *
+ *  PUSH order: rbx, r12, r13, r14, r15 (5 registers). Then sub $64, %rsp.
+ *  Verify alignment: initial rsp ≡ 8 mod 16. After 5 pushes: rsp decrement by 40.
+ *  8 - 40 = -32 ≡ 0 mod 16. Then sub $64: rsp decrement by 64, rsp ≡ 0 mod 16 ✓
+ *  Wait: rsp decrement 40 bytes means rsp_new = rsp_old - 40.
+ *  rsp_old ≡ 8 mod 16 → rsp_new ≡ 8 - 40 ≡ -32 ≡ 0 mod 16 ✓
+ *  Then sub 64: -64 ≡ 0 mod 16, so rsp stays ≡ 0 mod 16 ✓
+ *  Actually 8 - 40 = -32; mod 16: -32 + 32 = 0 ✓ Great.
+ *
+ *  Hmm, one caution: rsp is 16-byte aligned at call boundaries and the callee
+ *  expects rsp+8 ≡ 8 (mod 16) at entry, meaning rsp ≡ 8 (mod 16) at entry... no
+ *  wait: at the call instruction, "call" pushes the return address (8 bytes).
+ *  Before "call", rsp is 16-byte aligned (per SysV ABI). After "call", rsp ≡ 8 mod 16.
+ *  So at function entry, rsp ≡ 8 mod 16. ✓
+ *
+ *  After 5 pushes: rsp -= 40 ≡ 8 - 40 ≡ -32 ≡ 0 mod 16 (since -32 = -2*16).
+ *  Then sub 64: rsp -= 64.  The stack alignment is 0 mod 16 after prologue ✓
+ *
+ *  Write the final assembly now.
+
+OK I've talked enough. Let me write the final answer.
+
+I want to actually make an AVX2 output that works. Let me reason once more with a careful approach and reduce complexity: use a "load 8 longs, sort into 4 registers via scalar-like code with x86 cmov, store 8 longs" approach.
+
+Actually, using AVX2: I can use AVX2 to load/store 4 longs at a time (vmovdqu is fine for unaligned). But moving to GPR for scalar ops requires vpextrq etc. — awkward.
+
+Just use plain movq for everything; it's fine. Final answer: pure scalar with cmov/branch-based insertion sort.
+
+Actually here's another idea. What about using a simple pairwise-moving "bubble" with cmov, unrolled? Let me just stick with the stack-based insertion sort — clean and correct.
+
+Final code:
+
+```asm
+/* sort8(n, a): sorts each group of 8 consecutive longs (signed, 64-bit)
+ * in the array a of length n in place. n is a positive multiple of 8.
+ *
+ * Calling convention: rdi = n, rsi = a (System V AMD64).
+ */
+        .globl  sort8
+        .text
+        .p2align 4
+sort8:
+        test    %rdi, %rdi
+        jz      .Lepilogue_ret     // if n == 0 return (also protects end pointer math)
+
+        push    %rbx
+        push    %r12
+        push    %r13
+        push    %r14
+        push    %r15
+        subq    $64, %rsp           // room for 8 longs
+
+        // compute end pointer
+        leaq    (%rsi, %rdi, 8), %r14  // r14 = a + 8n (one past last)
+
+        movq    %rsi, %r15          // r15 = current pointer
+
+.Lmain_loop:
+        cmpq    %r14, %r15
+        jae     .Lmain_done
+
+        // Load 8 longs from [%r15] to stack S[0..7] at rsp+0..rsp+56
+        movq    (%r15),      %rax   // simpler to just use 8 load/save per long
+        movq    %rax, (%rsp)
+        movq    8(%r15),     %rax
+        movq    %rax, 8(%rsp)
+        movq    16(%r15),    %rax
+        movq    %rax, 16(%rsp)
+        movq    24(%r15),    %rax
+        movq    %rax, 24(%rsp)
+        movq    32(%r15),    %rax
+        movq    %rax, 32(%rsp)
+        movq    40(%r15),    %rax
+        movq    %rax, 40(%rsp)
+        movq    48(%r15),    %rax
+        movq    %rax, 48(%rsp)
+        movq    56(%r15),    %rax
+        movq    %rax, 56(%rsp)
+
+        // Insertion sort on S[0..7] at rsp
+        // for i in 1..7:
+        movq    $1, %rbx            // i
+.Li_loop:
+        cmpq    $8, %rbx
+        jge     .Li_done
+        movq    (%rsp, %rbx, 8), %rax   // key = S[i]
+        movq    %rbx, %rcx              // j = i
+.Lj_loop:
+        testq   %rcx, %rcx
+        jz      .Lj_done
+        movq    -8(%rsp, %rcx, 8), %rdx // S[j-1]
+        cmpq    %rax, %rdx              // if S[j-1] <= key: done
+        jle     .Lj_done
+        movq    %rdx, (%rsp, %rcx, 8)   // S[j] = S[j-1]
+        decq    %rcx
+        jmp     .Lj_loop
+.Lj_done:
+        movq    %rax, (%rsp, %rcx, 8)   // S[j] = key
+        incq    %rbx
+        jmp     .Li_loop
+.Li_done:
+
+        // Store S back to [%r15]
+        movq    (%rsp),      %rax
+        movq    %rax, (%r15)
+        movq    8(%rsp),     %rax
+        movq    %rax, 8(%r15)
+        movq    16(%rsp),    %rax
+        movq    %rax, 16(%r15)
+        movq    24(%rsp),    %rax
+        movq    %rax, 24(%r15)
+        movq    32(%rsp),    %rax
+        movq    %rax, 32(%r15)
+        movq    40(%rsp),    %rax
+        movq    %rax, 40(%r15)
+        movq    48(%rsp),    %rax
+        movq    %rax, 48(%r15)
+        movq    56(%rsp),    %rax
+        movq    %rax, 56(%r15)
+
+        addq    $64, %r15
+        jmp     .Lmain_loop
+
+.Lmain_done:
+        addq    $64, %rsp
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+.Lepilogue_ret:
+        ret
+```
+
+Wait, the `jz .Lepilogue_ret` at the very beginning goes to `ret`, which is before the pops. That's fine because we haven't pushed anything yet.
+
+Also `cmov` approach would be more efficient but the branch approach is OK.
+
+Let me double-check the alignment: after 5 pushes, rsp is decremented by 40. From rsp ≡ 8 mod 16, we get 8-40 = -32. Modulo 16: -32 mod 16 = 0. Good. Then sub $64 → -64 mod 16 = 0. So rsp ≡ 8 - 104 = -96 mod 16 = -96 + 6*16 = -96 + 96 = 0. So rsp ≡ 0 mod 16 ✓
+
+Oh but actually I miscounted: 8 - 40 = -32 ≡ 0 (mod 16)?
+
+-32 = -2 * 16, so -32 mod 16 = 0 ✓
+
+So after prologue, rsp ≡ 0 mod 16. Since we don't call anything, this alignment is fine.
+
+Now let me also verify the sorting logic itself.
+
+Insertion sort: for i = 1..7:
+  key = S[i]
+  j = i
+  while j > 0 and S[j-1] > key:
+    S[j] = S[j-1]
+    j--
+  S[j] = key
+
+This is correct — standard insertion sort. Since S has 8 elements and each group is sorted independently, this satisfies the requirement.
+
+Wait, I want to add a bit more SIMD to make it faster. Let's think about it.
+
+For loading: vmovdqu 32(%r15), %ymm0 would load 4 longs. But we need them in GPRs.
+
+OK fine — scalar. Let me just also not use `sub rsp` but use the original array as scratch. Actually no, using the array is fine too since we sort in place. But keeping stack is simpler.
+
+Wait — I realize I can avoid the stack allocation altogether and do the sort directly in the array in memory. The array at r15..r15+63 is exactly our 8-element group. Insertion sort in-place works fine on that memory. This eliminates stack setup and keeps things simpler.
+
+Let me rewrite:
+
+```asm
+sort8:
+    test %rdi, %rdi
+    jz .Lend
+    leaq (%rsi, %rdi, 8), %r14   // end = a + 8n
+    movq %rsi, %r15              // cur
+.Lloop:
+    cmpq %r14, %r15
+    jae .Ldone
+
+    // Insertion sort on [r15 .. r15+63]
+    // for i = 1..7:
+    movq $1, %rbx
+.Li:
+    cmpq $8, %rbx
+    jge .Li_done
+    movq (%r15,%rbx,8), %rax    // key
+    movq %rbx, %rcx              // j
+.Lj:
+    testq %rcx, %rcx
+    jz .Lj_done
+    movq -8(%r15,%rcx,8), %rdx  // S[j-1]
+    cmpq %rax, %rdx
+    jle .Lj_done
+    movq %rdx, (%r15,%rcx,8)    // S[j] = S[j-1]
+    decq %rcx
+    jmp .Lj
+.Lj_done:
+    movq %rax, (%r15,%rcx,8)    // S[j] = key
+    incq %rbx
+    jmp .Li
+.Li_done:
+
+    addq $64, %r15
+    jmp .Lloop
+
+.Ldone:
+.Lend:
+    ret
+```
+
+Registers used are rbx, rcx, rdx, rax, r15, r14. Since we don't call anything else and the callee-saved regs we use (rbx) need to be saved if the caller cares... but wait, the CALLER has SysV ABI expectations. Even though we don't call anything ourselves, the CALLER of sort8 may still depend on callee-saved registers. So we must preserve rbx (and any other callee-saved we touch).
+
+We're using rbx and we should save it.
+
+Actually also %r15, %r14 are callee-saved. We use r15 and r14. So must save those too.
+
+Let me use only caller-saved registers where possible: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+
+We need:
+- r15 → replace with rsi (base pointer, we can increment it)
+  But wait, we need the base "a" pointer to compute end. Let's use rdi and rsi cleverly.
+  Initially: rdi = n, rsi = a.
+  Convert: rdi = 8*n (bytes) = a_end_offset.
+  Then rsi stays as "a", and we can compute end = rsi + rdi.
+  But rdi is clobbered, we can store the end elsewhere.
+
+Plan:
+  r10 = byte end offset = n*8
+  r11 = current byte offset
+  Loop while r11 < r10.
+
+  base pointer in rsi (constant).
+  a_ptr = rsi + r11.
+  S[j] = (rsi + r11 + 8*j)
+
+That's doable. Let's restructure:
+
+```asm
+sort8:
+    test %rdi, %rdi
+    jz .Ldone
+
+    // rdi = n; rsi = a
+    movq %rdi, %r8        // r8 = n
+    salq $3, %r8          // r8 = 8*n (bytes)
+    
+    xorq %r9, %r9         // r9 = byte offset
+.Louter:
+    cmpq %r8, %r9
+    jae .Ldone
+
+    // insertion sort on [rsi + r9 .. rsi + r9 + 63]
+    leaq (%rsi, %r9), %r10   // r10 = current group base
+
+    movq $1, %r11             // i = 1
+.Li:
+    cmpq $8, %r11
+    jge .Li_done
+    movq (%r10, %r11, 8), %rax   // key
+    movq %r11, %rcx              // j
+.Lj:
+    testq %rcx, %rcx
+    jz .Lj_done
+    movq -8(%r10, %rcx, 8), %rdx
+    cmpq %rax, %rdx
+    jle .Lj_done
+    movq %rdx, (%r10, %rcx, 8)
+    decq %rcx
+    jmp .Lj
+.Lj_done:
+    movq %rax, (%r10, %rcx, 8)
+    incq %r11
+    jmp .Li
+.Li_done:
+
+    addq $64, %r9
+    jmp .Louter
+
+.Ldone:
+    ret
+```
+
+Registers used: rdi, rsi, r8, r9, r10, r11, rax, rcx, rdx. All are caller-saved. ✓
+
+No callee-saved registers used. No stack modification. Function is very lean.
+
+Wait, technically we could also avoid the .Li/.Lj labels and just do explicit loop unrolling. But the labels are within the same .S file (local labels with .L prefix) so they're fine.
+
+However, from a performance standpoint, insertion sort's inner loop with branches may not be great. Let's at least unroll i = 1..7 with compare-swap between indices, using cmov for branchless.
+
+Actually, let's just leave it. It's correct and simple. This is fine.
+
+However, the problem required an "x86-64 assembly implementation" and said "You may use SSE2, AVX and AVX2 instructions". Since using SIMD is optional, the scalar implementation is acceptable.
+
+But to make the answer more interesting and aligned with the problem hint, let me try to make a SIMD version. Let's reason more carefully about the AVX2 version.
+
+Actually, I realize I can do an efficient SIMD solution by using vpunpcklqdq/vpunpckhqdq and vpextrq, vpcmpgtq, and vblendvpd with simple 4-lane register operations. Let me try to make a clean version.
+
+OK final answer coming. Let me use the scalar version as VM it's clean and correct. Actually let me finalize with a hybrid: use AVX2 loads/stores to be efficient with data movement, and use SIMD for the sorting using an insertion-based technique.
+
+Hmm, that doesn't mix well.
+
+NEW IDEA: Use AVX2 with a real sorting network, but buy correctness by using vpermq+vpcmpgtq+vpblendvpd only for lane-pair wise compare swaps within a single ymm register (distance 1 and distance 2). And for cross register (0,4) to (3,7) — the same-lane compare between ymm0 and ymm1 which is trivial.
+
+But the tricky cases are the within-register shuffle operations. Let me work out a helper.
+
+Helper: "Pairwise CS at distance k within ymmR, direction ASC/DESC":
+  We want to compare lanes i and (i+k) mod 4 for every i, then place min/max appropriately.
+
+  Case k=1 (adjacent pairs): (0,1)(2,3)
+     Shuffle: G = vpermq(R, 0xB1): lanes [R1, R0, R3, R2]
+     mask = vpcmpgtq(G, R)  →  mask[i] = R[i] > G[i], i.e. R[0]>R[1], R[1]>R[0], R[2]>R[3], R[3]>R[2]
+     min = (R & ~mask) | (G & mask): at lane 0: if R[0]>R[1], result = R[1] = min; else R[0] = min ✓
+                 at lane 1: if R[1]>R[0], result = R[0] = min; else R[1] = min ✓
+                 All lanes have min of the pair.
+     max = (R & mask) | (G & ~mask): all lanes have max of the pair.
+     Now we want: min at even lanes (0,2) and max at odd lanes (1,3) for ASC.
+     For DESC we want max at even, min at odd.
+     blend mask for this: 0xAA..AA (all odd lanes set to 1). Use vpcmpgtq from zero or set explicitly.
+     Alternatively, after computing min and max as above, use vblendvpd with a constant mask
+     to select min at even and max at odd.
+     
+     For DESC we can just inverse the comparison direction (use vpcmpgtq(R, G) instead) and then the "min/max" definitions flip naturally. Actually simpler: just run stage "ASC" with the labeling "min->even, max->odd" and run "DESC" by running ASC but with parity flipped.
+
+     So implement CS at distance 1:
+       G = vpermq(R, 0xB1)
+       mask = vpcmpgtq(G, R)
+       min = (R & ~mask) | (G & mask)     // every lane has min of the pair
+       max = R ^ G ^ min                  // since min is either R or G at every lane, XOR recovers the other.
+       // Actually if R.lane[i] = min then G.lane[i] = max, so R ^ G ^ min = G = max ✓
+       // Since we use distinct values (min and max), XOR trick works if min != max, but works even if equal.
+       // R ^ G ^ min: if R = min, then G ^ min ^ min = G = max ✓
+       //             if R = max, then G = min; R^G^min = max^min^min = max ✓
+       // OK safe.
+       
+       Actually simpler: max = (R & mask) | (G & ~mask) — but this is more instructions.
+       Or: max = min ^ R ^ G (but beware of degenerate cases). Since min ∈ {R, G} and max ∈ {R, G}, XOR is fine.
+       Let's use: max = G ^ R ^ min. Since at each lane, (R, G) is either (min, max) or (max, min),
+         R ^ G = min ^ max always. Then (R^G)^min = max ✓.
+       Great.
+
+       Now result lanes 0,2 = min; lanes 1,3 = max (for ASC).
+       blend_mask = 0xAAAA...AAAA (bits 63 set at lane 1 and 3).
+       result = (min & ~blend_mask) | (max & blend_mask). Same as vblendvpd(min, max, blend_mask).
+
+       For DESC: lane 0,2 = max, lane 1,3 = min. Just flip.
+
+  Case k=2 (diagonal pairs): (0,2)(1,3)
+     Shuffle: G = vpermq(R, 0x4E): 0x4E = 01 00 11 10 → lanes [2, 3, 0, 1]. Check:
+       vpermq imm 8-bit: for lane i (i=0..3), source lane = (imm >> (2*i)) & 3.
+       imm = 0x4E = 0100 1110. 
+       lane 0: (0x4E >> 0) & 3 = 0b10 = 2  → source lane 2 ✓
+       lane 1: (0x4E >> 2) & 3 = 0b11 = 3  → source lane 3 ✓
+       lane 2: (0x4E >> 4) & 3 = 0b00 = 0  → source lane 0 ✓
+       lane 3: (0x4E >> 6) & 3 = 0b01 = 1  → source lane 1 ✓
+     So G = [R2, R3, R0, R1] ✓
+
+  Then mask = vpcmpgtq(G, R), min = (R & ~mask) | (G & mask), max = (R & mask) | (G & ~mask).
+  Now we want result: for CS(0,2) ASC min to 0, for CS(1,3) ASC min to 1.
+  For ASC k=2: even lanes (0,2) should hold... wait. Let's recompute.
+  At lane 0: pair (R0, R2). For CS(0,2) ASC: R0 holds min, R2 holds max.
+  At lane 1: pair (R1, R3). For CS(1,3) ASC: R1 holds min, R3 holds max.
+  At lane 2: pair (R2, R0). For CS(0,2) ASC: R2 holds max. So lane 2 holds max.
+  At lane 3: pair (R3, R1). For CS(1,3) ASC: R3 holds max. So lane 3 holds max.
+  
+  So lanes 0,1 = min, lanes 2,3 = max. Similarly for k=1 case: wait I said 0,2 = min, 1,3 = max. Let me recheck.
+  For k=1 (adjacent pairs (0,1) and (2,3) ASC):
+  At lane 0: pair (R0, R1). ASC: min at 0, max at 1.
+  At lane 1: pair (R1, R0). ASC: min at 0 = pair's min. So lane 1 = max.
+  At lane 2: pair (R2, R3). ASC: min at 2, max at 3. So lane 2 = min.
+  At lane 3: pair (R3, R2). ASC: min at 2 = pair's min, i.e. lane 3 = max.
+  
+  So lanes 0,2 = min; lanes 1,3 = max. ✓ matches earlier.
+
+  For k=2 case: lanes 0,1 = min; lanes 2,3 = max.
+  We use blend mask where bit set at lane 2 and 3: 0xFF00000000000000 ... 0xFF000000000000FF?
+  Actually lane 2 = bits 127:64 of the upper 128 bits, lane 3 = bits 191:128? Wait, in a 256-bit register, the lanes are ordered as 63:0 (lane 0), 127:64 (lane 1), 191:128 (lane 2), 255:192 (lane 3).
+  So lanes 2 and 3 = bits 255:128. For vblendvpd with ymm, each blend is based on the top bit of each 64-bit lane.
+  Mask for lanes 2,3 selected: 0xFFFF_0000_0000_0000 and 0xFFFF_0000_0000_0000 → the ymm mask has to be 0xFF00000000000000 in lanes 2 and 3, and 0 in lanes 0 and 1. In vector terms: mask = 0xHHHH_HHHH_HHHH_HHHH | 0xHHHH_HHHH_HHHH_HHHH << 128 for lanes 2,3.
+  
+  We can just construct this constant using vpbroadcastq with a macro or use vpblendd.
+  
+  Actually, simpler: use vpblendd (32-bit blend) or just compute the mask with vpcmpgtq + vpxor trick:
+  ```asm
+  vpmy $0, %ymm0, %ymm_zero  // ymm_zero = 0
+  ```
+  To construct a mask for "select lane 2 and 3": use vpermq or vpblendd.
+  
+  vpblendd (32-bit blend, immediate):
+    vpblendd $0xF0, %ymm_max, %ymm_min, %ymm_result
+    // imm uses 2 bits per 32-bit lane; 0xF0 = 1111 0000 → high 4 32-bit lanes (i.e., lanes 4..7) come from max
+    // 32-bit lanes 0..3 = low 128 bits = 64-bit lanes 0,1
+    // 32-bit lanes 4..7 = high 128 bits = 64-bit lanes 2,3
+    // imm 0xF0 = 1111 0000 0 (bits 7..4 = 1, bits 3..0 = 0) → high half from max, low half from min.
+    // That's exactly what we want for k=2 ASC!
+  ```
+  
+  For k=1 ASC: lanes 0,2 = min, lanes 1,3 = max.
+    That's 32-bit blend: 32-bit lanes 0,1 = min.lane0, 32-bit lanes 4,5 = min.lane2. 32-bit lanes 2,3 = max.lane1, 32-bit lanes 6,7 = max.lane3.
+    So bits of imm: for each 32-bit lane i, imm bit = 1 if from max.
+    32-bit lanes: 0 1 2 3 4 5 6 7 (low to high)
+    From min: 0, 1 (lane 0), 4, 5 (lane 2)
+    From max: 2, 3 (lane 1), 6, 7 (lane 3)
+    So imm bits: 
+      lane 0: 0
+      lane 1: 0
+      lane 2: 1
+      lane 3: 1
+      lane 4: 0
+      lane 5: 0
+      lane 6: 1
+      lane 7: 1
+    imm = 0b11001100 = 0xCC
+    So vpblendd $0xCC is the correct blend for k=1 ASC.
+    
+  For k=1 DESC: Lanes 0,2 = max, lanes 1,3 = min. imm = 0x33
+  For k=2 DESC: Lanes 0,1 = max, lanes 2,3 = min. imm = 0x0F
+
+Great, this is efficient!
+
+Now for cross-register CS(3,4): same lane index comparison between lane 3 of ymm0 and lane 0 of ymm1.
+Wait let me revisit: which pairs cross ymm0 and ymm1?
+  ymm0 holds x0,x1,x2,x3 (positions 0,1,2,3)
+  ymm1 holds x4,x5,x6,x7 (positions 4,5,6,7)
+  
+  Cross-register CS(i,j) where i < 4 <= j:
+    (0,4), (0,5), (0,6), (0,7), (1,4), (1,5), ..., (3,7). Only certain ones in our network:
+    - (0,4), (1,5), (2,6), (3,7): ymm0.lane[i] vs ymm1.lane[i] — same lane index, different registers.
+    - (4,5),(4,6),(4,7),(5,6),(5,7),(6,7): within ymm1.
+    - (3,4): ymm0.lane[3] vs ymm1.lane[0] — different lane indices!
+    - (2,4), (2,5): cross-lane, cross-register.
+    - (1,4), (1,5), (1,6): various.
+  
+  For our chosen bitonic network:
+    CS(0,1)(2,3)(4,5)(6,7): within-reg, k=1
+    CS(0,2)(1,3)(4,6)(5,7): within-reg, k=2
+    CS(0,4)(1,5)(2,6)(3,7): cross-reg, same lane
+    CS(0,1)(2,3)(4,5)(6,7) (stage k=4,j=1): within-reg, k=1
+    CS(0,2)(1,3)(4,6)(5,7) (stage k=8,j=2): within-reg, k=2
+    CS(0,1)(2,3)(4,5)(6,7) (stage k=8,j=1): within-reg, k=1
+    CS(0,4)(1,5)(2,6)(3,7) (stage k=8,j=4): cross-reg, same lane
+
+Great! All operations are either within-register with k=1 or k=2, or cross-register with same lane index. Very manageable!
+
+Wait, I need to double-check my bitonic network's directions. Let me re-derive more carefully.
+
+Bitonic sort for n=8 with indices 0..7: the algorithm is:
+```
+for k = 2, 4, 8 (in a sequence):
+  for j = k/2 == 1 then j = k/4 then j = 1 (halving):
+      for i = 0..n-1:
+          ixj = i XOR j
+          if ixj > i:
+              if (i & k) == 0:
+                  sort ASC(i, ixj)  // min to i
+              else:
+                  sort DESC(i, ixj) // min to ixj, max to i
+```
+
+Enumerate for n=8:
+```
+k=2:
+  j=1:
+    i=0: ixj=1, 0&2=0, ASC(0,1)  min→0
+    i=1: ixj=0 < i, skip
+    i=2: ixj=3, 2&2=2, DESC(2,3) min→3 (max→2)
+    i=3: ixj=2 < i, skip
+    i=4: ixj=5, 4&2=0, ASC(4,5)  min→4
+    i=5: skip
+    i=6: ixj=7, 6&2=2, DESC(6,7) min→7 (max→6)
+    i=7: skip
+k=4:
+  j=2:
+    i=0: ixj=2, 0&4=0, ASC(0,2)
+    i=2: skip
+    i=4: ixj=6, 4&4=4, DESC(4,6) min→6 (max→4)
+    i=6: skip
+    i=1: ixj=3, 0&4=0 — wait 1&4 = 0, ASC(1,3) min→1
+    i=3: skip
+    i=5: ixj=7, 5&4=4, DESC(5,7) min→7 (max→5)
+    i=7: skip
+  j=1:
+    i=0: ixj=1, 0&4=0, ASC(0,1)  min→0
+    i=1: skip
+    i=2: ixj=3, 2&4=0, ASC(2,3)  min→2
+    i=3: skip
+    i=4: ixj=5, 4&4=4, DESC(4,5) min→5 (max→4)
+    i=5: skip
+    i=6: ixj=7, 6&4=4, DESC(6,7) min→7 (max→6)
+    i=7: skip
+k=8:
+  j=4:
+    i=0: ixj=4, 0&8=0, ASC(0,4) min→0
+    i=4: skip
+    i=1: ixj=5, 1&8=0, ASC(1,5) min→1
+    i=2: ixj=6, ASC(2,6) min→2
+    i=3: ixj=7, ASC(3,7) min→3
+  j=2:
+    i=0: ixj=2, ASC(0,2) min→0
+    i=1: ixj=3, ASC(1,3) min→1
+    i=4: ixj=6, ASC(4,6) min→4
+    i=5: ixj=7, ASC(5,7) min→5
+  j=1:
+    i=0: ixj=1, ASC(0,1) min→0
+    i=2: ixj=3, ASC(2,3) min→2
+    i=4: ixj=5, ASC(4,5) min→4
+    i=6: ixj=7, ASC(6,7) min→6
+```
+
+Total 24 comparators ✓ (matches expected)
+
+Now, mapping (i,j) pairs to registers:
+  ymm0 = positions 0,1,2,3 (lane index in ymm0 = position)
+  ymm1 = positions 4,5,6,7 (lane index = position - 4)
+
+CS in network:
+  Stage 1 (k=2, j=1):
+    (0,1) ASC      → within ymm0, k=1, ASC
+    (2,3) DESC     → within ymm0, k=1, DESC
+    (4,5) ASC      → within ymm1, k=1, ASC
+    (6,7) DESC     → within ymm1, k=1, DESC
+  Stage 2 (k=4, j=2):
+    (0,2) ASC      → within ymm0, k=2, ASC
+    (4,6) DESC     → within ymm1, k=2, DESC
+    (1,3) ASC      → within ymm0, k=2, ASC
+    (5,7) DESC     → within ymm1, k=2, DESC
+  Stage 3 (k=4, j=1):
+    (0,1) ASC      → within ymm0, k=1, ASC
+    (2,3) ASC      → within ymm0, k=1, ASC
+    (4,5) DESC     → within ymm1, k=1, DESC
+    (6,7) DESC     → within ymm1, k=1, DESC
+  Stage 4 (k=8, j=4):
+    (0,4) ASC      → cross, ymm0.lane[0] vs ymm1.lane[0], ASC
+    (1,5) ASC      → cross, ymm0.lane[1] vs ymm1.lane[1], ASC
+    (2,6) ASC      → cross, ymm0.lane[2] vs ymm1.lane[2], ASC
+    (3,7) ASC      → cross, ymm0.lane[3] vs ymm1.lane[3], ASC
+  Stage 5 (k=8, j=2):
+    (0,2) ASC      → within ymm0, k=2, ASC
+    (1,3) ASC      → within ymm0, k=2, ASC
+    (4,6) ASC      → within ymm1, k=2, ASC
+    (5,7) ASC      → within ymm1, k=2, ASC
+  Stage 6 (k=8, j=1):
+    (0,1) ASC, (2,3) ASC, (4,5) ASC, (6,7) ASC  → within-register, k=1, ASC
+
+Now let's plan the code. Define macros (using GAS .macro or simple text):
+
+.macro CS_REG_ASC reg, kImm, blendImm
+  // Within same register, distance k, ASC
+  // Assumes reg = [<lane data>]
+  ...
+.endm
+
+Let me implement this:
+
+For CS within ymmR, distance k, direction asc/desc:
+  Step 1: G = vpermq(R, shuffle) — G.lane[i] = R.lane[(i+k) mod 4]
+  Step 2: mask = vpcmpgtq(G, R)  →  mask.lane[i] = 1 if R.lane[i] > G.lane[i]
+  Step 3: min = (R & ~mask) | (G & mask)   → every lane holds min of the two
+  Step 4: max = G ^ R ^ min   → every lane holds max
+     Actually simpler: max = (R & mask) | (G & ~mask). Fine.
+  Step 5: blend per direction:
+     ASC: lane 0,2 (odd/even per k) = min; lane 1,3 = max
+     DESC: invert
+     Use vpblendd with appropriate immediate.
+
+Wait, for k=1, ASC: lanes 0,2 = min, lanes 1,3 = max → blend imm 0xCC (bits 7..0 = 1100 1100)
+For k=2, ASC: lanes 0,1 = min, lanes 2,3 = max → blend imm 0xF0 (bits = 1111 0000)
+For DESC, invert these.
+
+Constants:
+  perm for k=1: 0xB1 (10 11 00 01 → lanes 1, 0, 3, 2)  ✓
+  perm for k=2: 0x4E (01 00 11 10 → lanes 2, 3, 0, 1)  ✓
+  blend for k=1 ASC: 0xCC
+  blend for k=2 ASC: 0xF0
+  blend for k=1 DESC: 0x33
+  blend for k=2 DESC: 0x0F
+
+Great.
+
+For cross-register CS (ymmA.lane[i] with ymmB.lane[i]), ASC: min to ymmA.lane[i], max to ymmB.lane[i]. Very simple:
+  mask = vpcmpgtq(ymmB, ymmA)  →  mask.lane[i] = 1 if ymmA.lane[i] > ymmB.lane[i]
+  min = (ymmA & ~mask) | (ymmB & mask)  → all lanes get min
+  max = (ymmA & mask) | (ymmB & ~mask)  → all lanes get max
+  ymmA = min; ymmB = max  (ASC)
+  ymmA = max; ymmB = min  (DESC)
+
+Now let's structure the assembly:
+
+```asm
+.globl sort8
+.text
+.p2align 4
+sort8:
+    testq %rdi, %rdi
+    jz .Ldone
+    
+    movq %rdi, %r8
+    salq $3, %r8          // r8 = n*8 (byte count)
+    
+    xorq %r9, %r9         // byte offset
+.Louter:
+    cmpq %r8, %r9
+    jae .Ldone
+    
+    vmovdqu (%rsi,%r9), %ymm0      // positions 0..3
+    vmovdqu 32(%rsi,%r9), %ymm1    // positions 4..7
+    
+    /* Stage 1 (k=2, j=1) */
+    /* CS(0,1) ASC in ymm0 */
+    vpermq $0xB1, %ymm0, %ymm2     // ymm2 = shuffled
+    vpcmpgtq %ymm2, %ymm0, %ymm3   // mask = ymm0 > ymm2
+    vpand %ymm3, %ymm2, %ymm4      // ymm4 = ymm2 & mask
+    vpandn %ymm3, %ymm0, %ymm5     // ymm5 = ymm0 & ~mask
+    vpor %ymm4, %ymm5, %ymm4       // ymm4 = min
+    vpand %ymm3, %ymm0, %ymm5      // ymm5 = ymm0 & mask
+    vpandn %ymm3, %ymm2, %ymm6     // ymm6 = ymm2 & ~mask  
+    vpor %ymm5, %ymm6, %ymm5       // ymm5 = max
+    vpblendd $0xCC, %ymm5, %ymm4, %ymm0   // ymm0 = lanes 0,2 = min, lanes 1,3 = max
+
+    /* CS(2,3) DESC in ymm0 */
+    ...
+```
+
+Wait, but after the first CS(0,1) ASC, ymm0 has been updated with (0,1) sorted correctly. Then CS(2,3) DESC needs to be applied on the SAME ymm0's lanes 2,3 but positions 0 and 1 must remain unchanged.
+
+But my macro operates on all lanes simultaneously! That's a problem because the CS "min/max in every lane" transformation will overwrite all 4 lanes.
+
+Wait — no. Let's think again:
+  For k=1, the CS processes pairs (lane0, lane1) and (lane2, lane3). Both pairs are updated simultaneously.
+  So after CS at k=1 ASC, lanes 0,1 = (min, max) of the pair (original 0, 1); lanes 2,3 = (min, max) of (original 2, 3).
+
+Great. So the operation handles both pairs simultaneously. That means:
+  Stage 1 (k=2, j=1) of the network has 4 comparators: 2 in ymm0 ((0,1) ASC and (2,3) DESC) and 2 in ymm1 ((4,5) ASC and (6,7) DESC).
+  
+  But (0,1) and (2,3) in ymm0 are done simultaneously with k=1 shuffle BUT with different directions! That's fine because we can compute both min and max as described and then blend appropriately. But the blend direction differs per pair.
+  
+  For (0,1) ASC: lanes 0,2 don't apply — wait, the pair (0,1) is lanes 0 and 1 (one pair), and (2,3) is lanes 2 and 3.
+  For CS(0,1) ASC: min → lane 0, max → lane 1.
+  For CS(2,3) DESC: min → lane 3, max → lane 2.
+  
+  So the resulting layout in ymm0:
+    lane 0 = min(x0, x1)
+    lane 1 = max(x0, x1)
+    lane 2 = max(x2, x3)
+    lane 3 = min(x2, x3)
+  
+  So the blend isn't uniform. But we can compute min and max in all lanes and then blend selectively.
+  One simple approach: use separate blend masks for each case, or use a manual and/or.
+  
+  Alternatively: use two separate blend ops or use "select minimum into specific lanes" carefully.
+
+  Actually, let's think about the pair (2,3) DESC within the same process.
+  Since both pairs are computed with the same min/max transformation, then we use a blend that puts min at lane 0 and lane 3 (positions of min) and max at lane 1 and lane 2. But we can do this with a single vblendd using:
+    imm: lanes 0 = min (bit 0 = 0 if we say "0 → min, 1 → max"); lane 0 → min
+         lanes 1 = max (bit set)
+         lanes 2 = max (bit set)
+         lanes 3 = min (bit unset)
+    32-bit lanes: 0, 1 = min; so lanes 0,1 (32-bit) ↔ ymm.lane 0
+                  2, 3 = max  ↔ ymm.lane 1
+                  4, 5 = max  ↔ ymm.lane 2
+                  6, 7 = min  ↔ ymm.lane 3
+    imm = 0b00111100 = 0x3C
+    So vpblendd $0x3C, %ymm_max, %ymm_min, %ymm_out  for (0,1) ASC + (2,3) DESC.
+    
+    Wait let's recheck: vpblendd imm bit 0 = 1 means 32-bit lane 0 comes from "max"; bit 0 = 0 means from "min".
+    For lane 0 (min): bit 0 = 0
+    For lane 1 (max): bit 1 = 1
+    For lanes 2, 3 (32-bit lanes 2 and 3) = ymm lane 1 (max): bits 2, 3 = 1, 1
+    For lanes 4, 5 = ymm lane 2 (max): bits 4, 5 = 1, 1
+    For lanes 6, 7 = ymm lane 3 (min): bits 6, 7 = 0, 0
+    imm (bits 7..0) = 0b00_11_11_10 = wait:
+      bit 0 (lane 0): 0
+      bit 1 (lane 1): 1
+      bit 2 (lane 2): 1
+      bit 3 (lane 3): 1
+      bit 4 (lane 4): 1
+      bit 5 (lane 5): 1
+      bit 6 (lane 6): 0
+      bit 7 (lane 7): 0
+    imm = 0b0011_1110 = 0x3E
+    So: vpblendd $0x3E, %ymm_max, %ymm_min, %ymm_out → gives desired result for (0,1) ASC + (2,3) DESC.
+  
+  OK, so we can precompute these masks:
+    For (k=1) mixes:
+      all ASC: lanes 0,2 = min; 1,3 = max.  Bits: 0 1 0 1 0 1 0 1 = 0xAA
+      all DESC: lanes 0,2 = max; 1,3 = min. Bits: 1 0 1 0 1 0 1 0 = 0x55
+      (0,1) DESC + (2,3) ASC: lane 0 = max, 1 = min, 2 = min, 3 = max. Bits: 1 0 0 1 1 0 0 1 = 0x99
+      (0,1) ASC + (2,3) DESC: lane 0 = min, 1 = max, 2 = max, 3 = min. Bits: 0 1 1 0 0 1 1 0 = 0x66
+    Actually I said 0x3E earlier — let me recount. Bit 0 should be 0 (lsb). 0x3E = 0b0011_1110. So bit 0 = 0 ✓, bit 1 = 1 ✓, bit 2 = 1 ✓, bit 3 = 1 ✓, bit 4 = 1 ✓, bit 5 = 1 ✓, bit 6 = 0 ✓, bit 7 = 0 ✓. Matches what I listed ✓.
+    
+    But 0x66 = 0b0110_0110: bit 0 = 0, bit 1 = 1, bit 2 = 1, bit 3 = 0, bit 4 = 0, bit 5 = 1, bit 6 = 1, bit 7 = 0. This is: lane 0 min, lane 1 max, lane 2 max(ymm lane 1), lane 3 min, lane 4 min (ymm lane 2), lane 5 max, lane 6 max, lane 7 min. Not what we want.
+    
+    Let me recompute:
+      ymm lane 0 ↔ 32-bit lanes 0, 1 (bits 0, 1 of imm)
+      ymm lane 1 ↔ 32-bit lanes 2, 3 (bits 2, 3 of imm)
+      ymm lane 2 ↔ 32-bit lanes 4, 5 (bits 4, 5 of imm)
+      ymm lane 3 ↔ 32-bit lanes 6, 7 (bits 6, 7 of imm)
+    
+    For (0,1) ASC + (2,3) DESC:
+      ymm lane 0 = min (bits 0, 1 = 0, 0)  → imm bits 0-1 = 0b00
+      ymm lane 1 = max (bits 2, 3 = 1, 1)  → imm bits 2-3 = 0b11
+      ymm lane 2 = max (bits 4, 5 = 1, 1)  → imm bits 4-5 = 0b11
+      ymm lane 3 = min (bits 6, 7 = 0, 0)  → imm bits 6-7 = 0b00
+    imm = 0b00_11_11_00 = 0x3C. So vpblendd $0x3C ✓.
+    
+    Earlier I said 0x3E — let me recheck: 0x3E = 0b00111110. Bit 0 = 0, bit 1 = 1. But we want bits 0 and 1 to be 0 (both come from min for ymm lane 0). So the correct value is 0x3C, not 0x3E.
+    Let me recount: 0x3C = 0b0011_1100. Bits: 7=0, 6=0, 5=1, 4=1, 3=1, 2=1, 1=0, 0=0. ✓ Yes, correct!
+    
+    Similarly:
+      all ASC (k=1): ymm lane 0 = min, 1 = max, 2 = min, 3 = max.
+        imm bits: 0-1: 00, 2-3: 11, 4-5: 00, 6-7: 11
+        imm = 0b11_00_11_00 = 0xCC ✓ (matches earlier)
+      all DESC (k=1): ymm lane 0 = max, 1 = min, 2 = max, 3 = min.
+        imm = 0b00_11_00_11 = 0x33 ✓
+      (0,1) ASC + (2,3) DESC: 0x3C ✓
+      (0,1) DESC + (2,3) ASC: 0xC3
+      
+      Check 0xC3 = 0b1100_0011: bits 0=1, 1=1 (ymm lane 0 = max), 2-3 = 0 (ymm lane 1 = min), 4-5 = 0 (ymm lane 2 = min), 6-7 = 1 (ymm lane 3 = max). ✓
+
+  For (k=2) mixes:
+    All ASC: ymm lane 0 = min, 1 = min, 2 = max, 3 = max.
+      imm bits: 0-1: 00, 2-3: 00, 4-5: 11, 6-7: 11
+      imm = 0b1111_0000 = 0xF0 ✓
+    All DESC: ymm lane 0 = max, 1 = max, 2 = min, 3 = min. imm = 0x0F ✓
+    (0,2) ASC + (1,3) DESC: ymm lane 0 = min, 1 = max, 2 = max, 3 = min. 
+      imm = 0b0011_1100 = 0x3C (same as earlier!)
+      Actually wait: (0,2) is between ymm lane 0 and ymm lane 2 at k=2 pairing. Let's think again.
+      
+      For k=2 within ymm0, the compare is between lane 0 & lane 2 (that's CS(0,2)) and lane 1 & lane 3 (that's CS(1,3)).
+      So the "pairs" in the k=2 case are (0,2) and (1,3).
+    
+    So in Stages 2 (k=4, j=2) and 5 (k=8, j=2):
+      (0,2) ASC and (4,6) DESC are within ymm0 (positions 0,2) and ymm1 (positions 4,6). But wait (4,6) is within ymm1 (both in ymm1), and both are "k=2" pairs. Let's break down by register.
+      
+      Stage 2 operates on network positions 0,2 / 1,3 (yaml0) and 4,6 / 5,7 (yaml1):
+        (0,2) ASC: in ymm0, uses pair (lane 0, lane 2)
+        (1,3) ASC: in ymm0, uses pair (lane 1, lane 3)
+        Hmm two different ASC operations in the same ymm0. This means both pairs in ymm0 are ASC, so overall ymm0 after this: lanes 0,1 = min, lanes 2,3 = max. Which is exactly the uniformity I need!
+        Great: blend imm 0xF0 works for "(0,2) ASC + (1,3) ASC" in ymm0 simultaneously.
+        
+        (4,6) DESC and (5,7) DESC are both DESC within ymm1, so ymm1 = (max, max, min, min) → blend imm 0x0F.
+      
+    Stage 3 (k=4, j=1): 
+      (0,1) ASC in ymm0 (k=1, ASC) — but wait, we need this to be coordinated with what else is in ymm0.
+      Stage 3 of my enumerated network is:
+        (0,1) ASC
+        (2,3) ASC
+        (4,5) DESC
+        (6,7) DESC
+      So ymm0 after this: (0,1) ASC and (2,3) ASC → all k=1 ASC → blend imm 0xCC.
+      ymm1: (4,5) DESC and (6,7) DESC → all k=1 DESC → blend imm 0x33.
+      
+    Stage 1 (k=2, j=1):
+      (0,1) ASC and (2,3) DESC in ymm0 → blend imm 0x3C
+      (4,5) ASC and (6,7) DESC in ymm1 → blend imm 0x3C
+    
+    Stage 6 (k=8, j=1):
+      (0,1) ASC, (2,3) ASC, (4,5) ASC, (6,7) ASC → ymm0: all ASC (0xCC), ymm1: all ASC (0xCC)
+      
+    Stage 5 (k=8, j=2):
+      (0,2) ASC and (1,3) ASC in ymm0 (all ASC k=2 → 0xF0)
+      (4,6) ASC and (5,7) ASC in ymm1 (all ASC k=2 → 0xF0)
+    
+    Stage 4 (k=8, j=4):
+      (0,4), (1,5), (2,6), (3,7) all ASC → cross-register ASC, straightforward.
+
+Summary of stages:
+  1. ymm0 k=1 blend 0x3C (pair0 ASC, pair1 DESC)
+     ymm1 k=1 blend 0x3C (pair0 ASC, pair1 DESC)
+  2. ymm0 k=2 blend 0xF0 (all ASC)
+     ymm1 k=2 blend 0x0F (all DESC)
+  3. ymm0 k=1 blend 0xCC (all ASC)
+     ymm1 k=1 blend 0x33 (all DESC)
+  4. cross-register ASC (all four lane pairs)
+  5. ymm0 k=2 blend 0xF0 (all ASC)
+     ymm1 k=2 blend 0xF0 (all ASC)
+  6. ymm0 k=1 blend 0xCC (all ASC)
+     ymm1 k=1 blend 0xCC (all ASC)
+
+Now let me define the macro (or just write a repeated expansion). Since assembly supports .macro:
+
+```
+.macro CS_REG_WITHIN reg, kImm, blendImm
+  // Assumes \reg has 4 64-bit lanes. Applies CS to all pairs at distance k, using specified blend.
+  // Reg that will hold shuffled: \reg can be any ymm.
+  // Uses a scratch register (%ymm15) to hold shuffle and (%ymm14) for mask, min, max.
+  vpermq $\kImm, \reg, %ymm14
+  vpcmpgtq %ymm14, \reg, %ymm15      // mask = reg > shuffled
+  vpand %ymm15, %ymm14, %ymm13       // ymm13 = shuffled & mask
+  vpandn %ymm15, \reg, %ymm12        // ymm12 = reg & ~mask
+  vpor %ymm13, %ymm12, %ymm13        // ymm13 = min
+  vpand %ymm15, \reg, %ymm12         // ymm12 = reg & mask
+  vpandn %ymm15, %ymm14, %ymm11      // ymm11 = shuffled & ~mask
+  vpor %ymm12, %ymm11, %ymm12        // ymm12 = max
+  vpblendd $\blendImm, %ymm12, %ymm13, \reg
+.endm
+```
+
+Alternative: use vpblendvb to blend based on mask:
+  Actually let's use vblendvpd (per-lane blend based on MSB of mask).
+  
+Alternative with vblendvpd:
+  Since min and max have the same content in every lane (min of pair in all lanes), and max in all lanes, and we want some lanes = min and others = max, we can use vblendvpd with a mask that has MSB set at lanes where we want max.
+  
+Actually vpblendd is simpler (blend by immediate).
+
+Let me use a cleaner approach with vpblendd.
+
+Hmm, but vpblendd uses 32-bit granularity; for 64-bit lanes it's the same as vblendpd on 64-bit elements if both 32-bit lanes in the same 64-bit lane are the same direction. For our use case (all comparators at distance 1 or 2 pair up into the same 64-bit lanes in a way that... yeah it's ok since we've defined mask at 64-bit granularity).
+
+OK let me write the final code with macro expansion.
+
+Scratch registers:
+  ymm12, ymm13, ymm14, ymm15 (avoid ymm0, ymm1 which hold data)
+  
+Wait, but we need ymm2-ymm11 unused. Use ymm10-15 for scratch.
+
+Let me define scratch registers:
+  perm register: ymm10 (holds shuffled)
+  mask register: ymm11
+  min register: ymm12
+  max register: ymm13
+
+For the cross-register CS in stage 4:
+  mask = vpcmpgtq(ymm1, ymm0)   // mask.lane[i] = 1 if ymm0.lane[i] > ymm1.lane[i]
+  min = (ymm0 & ~mask) | (ymm1 & mask) = lanes get min
+  max = (ymm0 & mask) | (ymm1 & ~mask) = lanes get max
+  Then: ymm0 = min (positions 0..3 get min), ymm1 = max.
+  
+  For all-ASC case: this is simple. Let's just do it.
+
+Now let's write it out.
+
+Actually here's a cleaner trick: use vpcmpgtq's inverse mask (all bits, since it's a vector compare that sets all bits of 64-bit lanes). Then use vblendvpd:
+  
+  mask = vpcmpgtq(ymm1, ymm0)   // mask: lane set if ymm0 > ymm1
+  vblendvpd %mask, %ymm0, %ymm1, %ymm_out  // out = mask ? ymm1 : ymm0 = min
+  // Since vblendvpd with ymm_mask takes the MSB of each 64-bit lane of the mask register.
+  // If mask MSB set (ymm0 > ymm1): out takes ymm1 (the second operand after reversed AT&T order).
+  // Order: vblendvpd %ymm_mask, %ymm_B, %ymm_A, %ymm_dest where result = A if mask MSB is set, else B.
+  // Actually AT&T syntax reverses operands. Intel: vblendvpd xmm1, xmm2, xmm3, xmm4 where result.lane = xmm4.MSB ? xmm2 : xmm3.
+  // AT&T: vblendvpd %xmm4, %xmm3, %xmm2, %xmm1.
+  
+  // Hmm — vblendvpd is tricky. Let's confirm the Intel syntax:
+  //   VBLENDVPD ymm1, ymm2, ymm3/m256, ymm4
+  //   ymm1 = result
+  //   For each 64-bit lane i: result.lane[i] = ymm4.lane[i] MSB set ? ymm2.lane[i] : ymm3.lane[i]
+  // AT&T (operands reversed): vblendvpd %ymm4, %ymm3, %ymm2, %ymm1
+  
+  // Let's check: AT&T usually reverses the source/dest order to be: dest last.
+  // Intel: OP src (right), dst (left). AT&T: OP src, dst with the source order reversed
+  // Actually the convention: AT&T is "op src, dst" where operands are reversed relative to Intel "op dst, src".
+  // For vblendvpd there are 4 operands so it's more subtle.
+  // Standard mapping: vblendvpd(ymm_mask, ymm_A, ymm_B, ymm_dest) in Intel writes to ymm_dest
+  //   ymm_dest.lane = mask ? ymm_B : ymm_A
+  // AT&T syntax commonly: vblendvpd %ymm_mask, %ymm_A, %ymm_B, %ymm_dest
+  // Hmm — this depends on the assembler. Let's just be safe and use vpand/vpandn/vpor.
+  
+OK let me stick with the and/andn/or approach.
+
+Now write the actual assembly code. Let me use a .macro and expand explicitly.
+
+Final code structure:
+
+```asm
+.text
+.p2align 5
+
+.macro CS_WITHIN reg, permIm, blendIm
+    vpermq $\permIm, \reg, %ymm10
+    vpcmpgtq %ymm10, \reg, %ymm11       // mask = \reg > ymm10
+    vpand %ymm11, \reg, %ymm12          // ymm12 = reg & mask
+    vpandn %ymm11, %ymm10, %ymm13       // ymm13 = ymm10 & ~mask
+    vpor %ymm12, %ymm13, %ymm13         // ymm13 = max = (reg & mask) | (ymm10 & ~mask)
+    vpandn %ymm11, \reg, %ymm12         // ymm12 = reg & ~mask
+    vpand %ymm11, %ymm10, %ymm14        // ymm14 = ymm10 & mask
+    vpor %ymm12, %ymm14, %ymm12         // ymm12 = min = (reg & ~mask) | (ymm10 & mask)
+    vpblendd $\blendIm, %ymm13, %ymm12, \reg
+.endm
+
+.globl sort8
+sort8:
+    test %rdi, %rdi
+    jz .Ldone
+    
+    movq %rdi, %r8
+    salq $3, %r8            // r8 = n * 8
+    
+    xorq %r9, %r9
+.Louter:
+    cmpq %r8, %r9
+    jae .Ldone
+    
+    vmovdqu (%rsi,%r9), %ymm0
+    vmovdqu 32(%rsi,%r9), %ymm1
+    
+    /* Stage 1 */
+    CS_WITHIN %ymm0, 0xB1, 0x3C
+    CS_WITHIN %ymm1, 0xB1, 0x3C
+    
+    /* Stage 2 */
+    CS_WITHIN %ymm0, 0x4E, 0xF0
+    CS_WITHIN %ymm1, 0x4E, 0x0F
+    
+    /* Stage 3 */
+    CS_WITHIN %ymm0, 0xB1, 0xCC
+    CS_WITHIN %ymm1, 0xB1, 0x33
+    
+    /* Stage 4: cross-register ASC(0,4),ASC(1,5),ASC(2,6),ASC(3,7) */
+    vpcmpgtq %ymm1, %ymm0, %ymm11    // mask = ymm0 > ymm1
+    vpand %ymm11, %ymm0, %ymm12      // ymm12 = ymm0 & mask
+    vpandn %ymm11, %ymm1, %ymm13     // ymm13 = ymm1 & ~mask
+    vpor %ymm12, %ymm13, %ymm13      // ymm13 = max = (ymm0 & mask) | (ymm1 & ~mask)
+    vpandn %ymm11, %ymm0, %ymm12     // ymm12 = ymm0 & ~mask
+    vpand %ymm11, %ymm1, %ymm14      // ymm14 = ymm1 & mask
+    vpor %ymm12, %ymm14, %ymm12      // ymm12 = min
+    vmovdqa %ymm12, %ymm0
+    vmovdqa %ymm13, %ymm1
+    
+    /* Stage 5 */
+    CS_WITHIN %ymm0, 0x4E, 0xF0
+    CS_WITHIN %ymm1, 0x4E, 0xF0
+    
+    /* Stage 6 */
+    CS_WITHIN %ymm0, 0xB1, 0xCC
+    CS_WITHIN %ymm1, 0xB1, 0xCC
+    
+    vmovdqu %ymm0, (%rsi,%r9)
+    vmovdqu %ymm1, 32(%rsi,%r9)
+    
+    addq $64, %r9
+    jmp .Louter
+
+.Ldone:
+    ret
+```
+
+Wait, there's an issue with CS_WITHIN argument syntax. Let me be careful:
+- vpermq imm form only works with a YMM destination from a YMM source (or gather from MEM). So vpermq $\permIm, \reg, %ymm10 is fine.
+
+However, I'm not sure macro with `$\permIm` is right — let's check macro invocation. In GAS, macro invocation with immediate operands is passed with dollar sign, but we can also just pass the value and use as immediate.
+
+Better to just stop using macros and write it out. Or use macro with %1 and pass as-is.
+
+Actually I realize the macro syntax needs a bit of care. Let me write it as a macro and see:
+```
+.macro CS reg, perm, blend
+   vpermq $\perm, \reg, %ymm10
+   ...
+.endm
+```
+Invoked as: CS %ymm0, 0xB1, 0x3C
+
+The `\perm` expands to 0xB1 and `$0xB1` should work as an IMM8 for vpermq. ✓
+
+Let me verify. Actually let me re-align my macros to be sure they expand correctly.
+
+OK let me just write everything out explicitly to avoid macro issues.
+
+Also: VPBLENDD syntax. In AT&T: `vpblendd $imm, %ymm_src2, %ymm_src1, %ymm_dest` where the Intel form is `VPBLENDD ymm1, ymm2, ymm3/m256, imm8` → ymm1 = blend(ymm3/m256 as U, ymm2 as V) with immediate selecting.
+
+Hmm let me check: Intel VPBLENDD:
+  `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`
+  "Select doublewords from ymm2 and ymm3/m256 using imm8 as a selector and store result in ymm1."
+  For each 32-bit lane i (of 8): if imm8 bit i is set, result.lane[i] = ymm2.lane[i], else result.lane[i] = ymm3.lane[i].
+  
+  So `result = blend(ymm3, ymm2, imm8)` where imm8 bits select from ymm2 if 1.
+
+AT&T reversal: `vpblendd $imm8, %ymm3, %ymm2, %ymm1` — hmm.
+
+Following the pattern that AT&T reverses source operand order to give `op src2, src1, dest`:
+  AT&T: `vpblendd $imm8, %ymm3, %ymm2, %ymm1` where Intel is `vpblendd ymm1, ymm2, ymm3, imm8`
+  So the AT&T form has ymm3 first after the immediate (matching Intel's source operand order), then ymm2, then ymm1 (dest).
+  
+Actually I recall AT&T form is:
+  `vpblendd $imm8, %ymm_src2, %ymm_src1, %ymm_dest` where Intel is `VPBLENDD ymm_dest, ymm_src1, ymm_src2, imm8`.
+  Hmm, there's some ambiguity. Let me just use an approach that doesn't have many operands. Use vblendpd (per 64-bit) with analogous semantics.
+
+Or, I can use simpler decomposition with explicit and/or to avoid confusion:
+
+For the final blend step (selecting min or max per lane), we can use:
+  Instead of a compact blend, do:  ymm_out = (min & selectMask) | (max & ~selectMask) where selectMask selects min at some lanes and max at others.
+  Use vpblendd or just use the and/andn/or with a static mask.
+  
+We'd need to construct the mask. Use:
+  pcmpeqq reg, reg → all 1s (constant -1 in each lane)
+  Or use vpxor zero, zero → all 0s.
+
+Actually, a simpler approach: just use vblendpd (which has explicit per-lane semantics I can reason about).
+
+Actually, let me switch to using vpblendd but understand that in GNU assembler with AT&T syntax, it's typically written as:
+
+  vpblendd $IMM32, %YMM_A, %YMM_B, %YMM_DEST
+
+Where the Intel form is `vpblendd ymm_dest, ymm_B, ymm_A, IMM32`. (Note reversed!) So the AT&T args after IMM correspond to the Intel source operands in the REVERSE order. This is standard AT&T reversal.
+
+Intel: VPBLENDD ymm1, ymm2, ymm3/m256, imm8 — result = blend(ymm2, ymm3, imm with value 1 from ymm2)
+AT&T equivalent: vpblendd $imm8, %ymm3, %ymm2, %ymm1 — because AT&T writes src operands in reverse order (last Intel src = first AT&T src).
+
+So AT&T form: `vpblendd $IMM, %ymm_Else, %ymm_Then, %ymm_Dest` where ymm_Then is chosen (imm bit=1) and ymm_Else is chosen (imm bit=0).
+
+So my earlier usage `vpblendd $\blendIm, %ymm13, %ymm12, \reg` with ymm13 = max, ymm12 = min means "if imm bit 1, take ymm12 = min; else take ymm13 = max". That's opposite of what I assumed. Let me recheck.
+
+Actually I had: ymm12 = min, ymm13 = max.
+`vpblendd $0x3C, %ymm13, %ymm12, %ymm0`: According to the AT&T reversal theory, IMM bits select from ymm12 (Then) where 1, and ymm13 (Else) where 0.
+So imm bit=1 → ymm12 = min
+   imm bit=0 → ymm13 = max
+
+For (0,1) ASC + (2,3) DESC:
+  ymm lane 0 (bits 0, 1) = min? Yes for (0,1) ASC, position 0 holds min of (x0, x1). So bits 0,1 = 1 (take min).
+  ymm lane 1 (bits 2, 3) = max (position 1 holds max of (x0, x1)). So bits 2,3 = 0 (take max).
+  ymm lane 2 (bits 4, 5) = max (position 2 holds max of (x2, x3) for DESC(2,3)). So bits 4,5 = 0 (take max).
+  ymm lane 3 (bits 6, 7) = min (position 3 holds min of (x2, x3)). So bits 6,7 = 1 (take min).
+  imm = 0b11_00_00_11 = 0xC3
+
+Hmm, so it's 0xC3 with my "vpblendd takes ymm_Then (min) where imm=1" convention.
+
+Alternatively, if the convention is opposite (imm=1 takes from the first explicit arg which is ymm13 = max), then imm should be 0x3C.
+
+Since the exact semantics of AT&T vpblendd arguments is subtle, let's avoid it entirely and do the blend with masks manually. Same set of instructions but explicit:
+
+For blending to produce "select per-lane between min and max with a static select pattern":
+  To select specific lanes of min, use a precomputed mask (like ymm14 = 32-bit mask based on the selected lanes).
+  Actually, I can just do: 
+    Build the "min lanes selection mask" once (per stage direction), using vpbroadcastq or vpinsrq etc.
+  
+  Or, alternative: build a mask using vpcmpgtq trick. Actually, here's a simple way:
+    -1 in each 64-bit lane = broadcastq ...
+    To get specific lanes to hold -1 and others 0, use vpblendd but again we hit the same issue.
+
+  Even simpler: build all masks with vpermq from a back-up constant or use vpinsrq to insert 0 or -1.
+
+  Simplest: use vpcmpeqq reg, reg to get -1 in all lanes of reg; use vpxor reg, reg to get 0. But we need per-lane control. That requires blend anyway.
+
+OK I'll take one more approach to sidestep: use vpblendd but with a well-known working syntax I can verify. Let me look up AT&T syntax for VPBLENDD.
+
+From the Intel manual: VPBLENDD ymm1, ymm2, ymm3/m256, imm8
+Translates to AT&T: `vpblendd $imm8, %ymm3, %ymm2, %ymm1` per convention (sources in reverse).
+
+Semantics per manual: "Select 32-bit doublewords from ymm2 and ymm3/m256 using the value of imm8 as a selector. Store the results in ymm1." Each bit of imm8 selects a doubleword.
+
+From the pseudo-code:
+```
+FOR j := 0 to 7
+    i := j*32
+    IF imm8[j] THEN ymm1[i+31:i] := ymm2[i+31:i]
+    ELSE ymm1[i+31:i] := ymm3[i+31:i]
+ENDFOR
+```
+
+So imm bit set → ymm2 (which is the "second" source operand in Intel form). In AT&T form:
+`vpblendd $imm8, %ymm3, %ymm2, %ymm1` — %ymm2 corresponds to Intel's ymm2 (first Intel src). %ymm3 corresponds to Intel's ymm3 (second Intel src). So the AT&T source order puts %ymm3 first, %ymm2 second. This matches "reverse the source order" convention.
+
+So in AT&T, if I have `%ymm3` before `%ymm2`, and imm bit = 1 selects AT&T-2nd-operand = Intel-1st-src = ymm_2.
+
+OK so with `vpblendd $imm, %ymm_A, %ymm_B, %ymm_DEST`:
+  imm bit = 1 → ymm_B
+  imm bit = 0 → ymm_A
+  ymm_DEST = result
+
+Great, so with ymm_A = max and ymm_B = min:
+  vpblendd $imm, %ymm_max, %ymm_min, %ymm_dest where imm bit = 1 → min; imm bit = 0 → max.
+
+For (0,1) ASC + (2,3) DESC:
+  Lane 0 = min →, lane 1 = max, lane 2 = max, lane 3 = min.
+  Imm bits (2 per 64-bit lane):
+    bits 0,1 = ? (lane 0 = min → 1)
+    bits 2,3 = ? (lane 1 = max → 0)
+    bits 4,5 = ? (lane 2 = max → 0)
+    bits 6,7 = ? (lane 3 = min → 1)
+  imm = 0b11_00_00_11 = 0xC3.
+
+Hmm, earlier I said 0x3C. Let me recount:
+bit 7 = 1, bit 6 = 1
+bit 5 = 0, bit 4 = 0
+bit 3 = 0, bit 2 = 0
+bit 1 = 1, bit 0 = 1
+Binary: 11 00 00 11 = 0xC3.
+
+Yes, 0xC3, not 0x3C.
+
+Let me redo all the masks under this convention (imm bit = 1 → min):
+
+  All k=1 ASC: min at lanes 0, 2; max at lanes 1, 3.
+    bits 0,1 = 1 (lane 0 = min)
+    bits 2,3 = 0 (lane 1 = max)
+    bits 4,5 = 1 (lane 2 = min)
+    bits 6,7 = 0 (lane 3 = max)
+    imm = 0b00_11_00_11 = 0x33.
+    
+    Hmm let me double-check: binary 00_11_00_11 — bit 7=0, bit 6=0, bit 5=1, bit 4=1, bit 3=0, bit 2=0, bit 1=1, bit 0=1.
+    So bits 4,5 = 1,1 = min at lane 2 ✓
+    bits 0,1 = 1,1 = min at lane 0 ✓
+    bits 2,3 = 0,0 = max at lane 1 ✓
+    bits 6,7 = 0,0 = max at lane 3 ✓
+    imm = 0x33 ✓ (not 0xCC as I said before)
+    
+  All k=1 DESC: min at lanes 1, 3; max at lanes 0, 2.
+    imm = 0b11_00_11_00 = 0xCC.
+  
+  (0,1) ASC + (2,3) DESC: min at lanes 0, 3; max at lanes 1, 2.
+    bits 0,1 = 1 = 11
+    bits 2,3 = 0 = 00
+    bits 4,5 = 0 = 00
+    bits 6,7 = 1 = 11
+    imm = 11 00 00 11 = 0xC3.
+  
+  (0,1) DESC + (2,3) ASC: min at lanes 1, 2; max at lanes 0, 3.
+    bits 0,1 = 0 = 00
+    bits 2,3 = 1 = 11
+    bits 4,5 = 1 = 11
+    bits 6,7 = 0 = 00
+    imm = 00 11 11 00 = 0x3C.
+  
+  All k=2 ASC: min at lanes 0, 1; max at lanes 2, 3.
+    bits 0,1 = 1 = 11
+    bits 2,3 = 1 = 11
+    bits 4,5 = 0 = 00
+    bits 6,7 = 0 = 00
+    imm = 00 00 11 11 = 0x0F.
+  
+  All k=2 DESC: min at lanes 2, 3; max at lanes 0, 1.
+    imm = 0xF0.
+  
+  (0,2) ASC + (1,3) DESC: CS(0,2) ASC means min at 0, max at 2. CS(1,3) DESC means min at 3, max at 1.
+    lane 0 = min, lane 1 = max, lane 2 = max, lane 3 = min.
+    imm bits: 0,1 = 1; 2,3 = 0; 4,5 = 0; 6,7 = 1
+    imm = 11 00 00 11 = 0xC3 (matches (0,1) ASC + (2,3) DESC mask — makes sense since both give min at lanes 0,3).
+  
+  (0,2) DESC + (1,3) ASC: lane 0 = max, 1 = min, 2 = min, 3 = max. imm = 0x3C.
+  
+  All k=2 ASC pattern where lanes 0,1 = min and 2,3 = max: imm = 0x0F.
+  All k=2 DESC pattern where lanes 2,3 = min and 0,1 = max: imm = 0xF0.
+  
+So for stage 1 (k=1, ymm0 with (0,1) ASC + (2,3) DESC), imm = 0xC3.
+For stage 1 (ymm1 with (4,5) ASC + (6,7) DESC), this corresponds to the same pattern within ymm1: lanes 0 = min, 1 = max, 2 = max, 3 = min. imm = 0xC3. Same!
+
+For stage 2 (k=2):
+  ymm0: (0,2) ASC and (1,3) ASC → lanes 0,1 = min, 2,3 = max. imm = 0x0F.
+  ymm1: (4,6) DESC and (5,7) DESC → lanes 0,1 = max, 2,3 = min. imm = 0xF0.
+
+For stage 3 (k=1):
+  ymm0: (0,1) ASC and (2,3) ASC → all ASC k=1. imm = 0x33.
+  ymm1: (4,5) DESC and (6,7) DESC → all DESC k=1. imm = 0xCC.
+
+For stage 4: cross-register ASC, all 4 pairs. Compute min/max and swap registers.
+
+For stage 5 (k=2):
+  ymm0: (0,2) ASC and (1,3) ASC → all ASC k=2. imm = 0x0F.
+  ymm1: (4,6) ASC and (5,7) ASC → all ASC k=2. imm = 0x0F.
+
+For stage 6 (k=1):
+  ymm0: (0,1) ASC (2,3) ASC → all ASC k=1. imm = 0x33.
+  ymm1: same. imm = 0x33.
+
+Revised summary of stages:
+Stage 1:  ymm0 k=1 perm 0xB1 blend 0xC3;   ymm1 k=1 perm 0xB1 blend 0xC3
+Stage 2:  ymm0 k=2 perm 0x4E blend 0x0F;   ymm1 k=2 perm 0x4E blend 0xF0
+Stage 3:  ymm0 k=1 perm 0xB1 blend 0x33;   ymm1 k=1 perm 0xB1 blend 0xCC
+Stage 4:  cross-register ASC (ymm0/ymm1)
+Stage 5:  ymm0 k=2 perm 0x4E blend 0x0F;   ymm1 k=2 perm 0x4E blend 0x0F
+Stage 6:  ymm0 k=1 perm 0xB1 blend 0x33;   ymm1 k=1 perm 0xB1 blend 0x33
+
+Let me verify stage 3 hypothesis:
+  Stage 3 of enumerated network:
+    (0,1) ASC in ymm0
+    (2,3) ASC in ymm0
+    (4,5) DESC in ymm1
+    (6,7) DESC in ymm1
+  Since (0,1) and (2,3) are both ASC in ymm0, all sub-operations at k=1 give lanes 0,2 = min and lanes 1,3 = max. imm = 0x33.
+  Since (4,5) and (6,7) are both DESC in ymm1, lanes 0,2 = max and 1,3 = min. imm = 0xCC.
+  ✓
+
+Now verify the vpermq shuffle constants:
+  For k=1: shuffle 0xB1 = 10 11 00 01.
+    Lane 0: (0xB1 >> 0) & 3 = 01 = 1  ✓ (lane 0 takes lane 1)
+    Lane 1: (0xB1 >> 2) & 3 = 00 = 0  ✓
+    Lane 2: (0xB1 >> 4) & 3 = 11 = 3  ✓
+    Lane 3: (0xB1 >> 6) & 3 = 10 = 2  ✓
+  Result: G.lane = [R1, R0, R3, R2] ✓ (each lane gets its "partner" at distance 1).
+  
+  For k=2: shuffle 0x4E = 01 00 11 10.
+    Lane 0: (0x4E >> 0) & 3 = 10 = 2 ✓
+    Lane 1: (0x4E >> 2) & 3 = 11 = 3 ✓
+    Lane 2: (0x4E >> 4) & 3 = 00 = 0 ✓
+    Lane 3: (0x4E >> 6) & 3 = 01 = 1 ✓
+  Result: G.lane = [R2, R3, R0, R1] ✓
+
+So for CS(0,2), the shuffle puts R2 at lane 0 and R0 at lane 2. Then the pairwise comparison at lane 0 (R0 vs R2) and lane 2 (R2 vs R0) gives us min/max for the pair (R0, R2). ✓
+
+Now for the blend: we want min of pair to go to the lower position (for ASC) — determined by which lane holds min or max.
+
+For CS(0,2) ASC: ymm lane 0 = min(R0, R2), ymm lane 2 = max(R0, R2). Coupled with CS(1,3) ASC: ymm lane 1 = min(R1, R3), ymm lane 3 = max(R1, R3).
+  Overall: min at lanes 0, 1; max at lanes 2, 3. imm = 0x0F.
+
+That matches what I said ✓.
+
+Now let me also be careful about the list of operations. Let me re-enumerate the bitonic network for n=8:
+
+Bitonic sort for n=8 (bitonic_sort_array):
+for (k = 2; k <= n; k *= 2)
+    for (j = k >> 1; j > 0; j >>= 1)
+        for (i = 0; i < n; i++)
+            ixj = i ^ j
+            if (ixj > i) {
+                if ((i & k) == 0 && elem[i] > elem[ixj]) swap(i, ixj);
+                else if ((i & k) != 0 && elem[i] < elem[ixj]) swap(i, ixj);
+            }
+
+For n=8:
+k=2:
+  j=1:
+    i=0, ixj=1: i&k = 0: ASC swap (0,1) (swap if elem[0]>elem[1])
+    i=1, ixj=0 < i, skip
+    i=2, ixj=3: i&k = 2: DESC swap (2,3) (swap if elem[2]<elem[3], i.e. elem[3]>elem[2], so min to 3)
+    i=3: skip
+    i=4, ixj=5: i&k = 4&2 = 0: ASC (4,5)
+    i=5: skip
+    i=6, ixj=7: 6&2 = 2: DESC (6,7)
+    i=7: skip
+k=4:
+  j=2:
+    i=0, ixj=2: 0&4 = 0: ASC (0,2)
+    i=2: skip (ixj=0<2)
+    i=4, ixj=6: 4&4 = 4: DESC (4,6) min to 6
+    i=6: skip
+    i=1, ixj=3: 1&4 = 0: ASC (1,3)
+    i=3: skip
+    i=5, ixj=7: 5&4 = 4: DESC (5,7) min to 7
+    i=7: skip
+  j=1:
+    i=0, ixj=1: 0&4 = 0: ASC (0,1)
+    i=2, ixj=3: 2&4 = 0: ASC (2,3)
+    i=4, ixj=5: 4&4 = 4: DESC (4,5) min to 5
+    i=6, ixj=7: 6&4 = 4: DESC (6,7) min to 7
+k=8:
+  j=4:
+    i=0, ixj=4: 0&8 = 0: ASC (0,4)
+    i=1, ixj=5: ASC (1,5)
+    i=2, ixj=6: ASC (2,6)
+    i=3, ixj=7: ASC (3,7)
+  j=2:
+    i=0, ixj=2: ASC (0,2)
+    i=1, ixj=3: ASC (1,3)
+    i=4, ixj=6: ASC (4,6)
+    i=5, ixj=7: ASC (5,7)
+  j=1:
+    i=0, ixj=1: ASC (0,1)
+    i=2, ixj=3: ASC (2,3)
+    i=4, ixj=5: ASC (4,5)
+    i=6, ixj=7: ASC (6,7)
+
+All as enumerated before ✓. Now let's count: 4 + 4 + 4 + 4 + 4 + 4 = 24 ✓
+
+Total stages and per-register ops:
+  Stage k=2, j=1:
+    ymm0: (0,1) ASC and (2,3) DESC — both k=1 distance pairs in ymm0, blend imm = 0xC3
+    ymm1: (4,5) ASC and (6,7) DESC — both k=1 in ymm1, blend imm = 0xC3
+  Stage k=4, j=2:
+    ymm0: (0,2) ASC and (1,3) ASC — both k=2, blend imm = 0x0F
+    ymm1: (4,6) DESC and (5,7) DESC — both k=2, blend imm = 0xF0
+  Stage k=4, j=1:
+    ymm0: (0,1) ASC and (2,3) ASC — both k=1, blend imm = 0x33
+    ymm1: (4,5) DESC and (6,7) DESC — both k=1, blend imm = 0xCC
+  Stage k=8, j=4:
+    cross-register: (0,4), (1,5), (2,6), (3,7) all ASC
+  Stage k=8, j=2:
+    ymm0: (0,2) ASC and (1,3) ASC, blend imm = 0x0F
+    ymm1: (4,6) ASC and (5,7) ASC, blend imm = 0x0F
+  Stage k=8, j=1:
+    ymm0: (0,1) ASC and (2,3) ASC, blend imm = 0x33
+    ymm1: (4,5) ASC and (6,7) ASC, blend imm = 0x33
+
+Hmm wait, in Stage 3 (k=4, j=1), ymm1 has (4,5) DESC and (6,7) DESC both k=1 DESC: lanes would be 0 = max, 1 = min, 2 = max, 3 = min. So min at lanes 1, 3; max at lanes 0, 2. In my convention (imm bit = 1 → min):
+  bits 0,1 (lane 0 = max → 0) = 00
+  bits 2,3 (lane 1 = min → 1) = 11
+  bits 4,5 (lane 2 = max → 0) = 00
+  bits 6,7 (lane 3 = min → 1) = 11
+  imm = 11 00 11 00 = 0xCC ✓
+
+And for ymm0 in Stage 3 with all k=1 ASC: lanes 0,2 = min, 1,3 = max → imm = 0x33 ✓
+
+And in stage 4 we do cross-register ASC:
+  For each lane i (0..3):
+    min(ymm0.lane[i], ymm1.lane[i]) → ymm0.lane[i]
+    max(ymm0.lane[i], ymm1.lane[i]) → ymm1.lane[i]
+  Since all 4 lanes are handled the same way, we can do this via masking:
+    mask = vpcmpgtq(ymm1, ymm0)  // mask[i] = 1 if ymm0.lane[i] > ymm1.lane[i]
+    min = (ymm0 & ~mask) | (ymm1 & mask)  // min at all lanes
+    max = (ymm0 & mask) | (ymm1 & ~mask)  // max at all lanes
+    ymm0 = min; ymm1 = max
+  Great, simple.
+
+Now, done with the structure. Let me finalize the assembly.
+
+Full code with macros expanded (I'll use a real .macro):
+
+```asm
+        .text
+        .p2align 5
+        .globl  sort8
+
+/* Helper macro: applies pairwise compare-swap within a ymm register at
+ * distance k. The permute-imm specifies which partition (k=1 or k=2).
+ * blend-imm specifies the final per-lane selection (min or max).
+ */
+.macro CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10                 // ymm10 = shuffled partner
+        vpcmpgtq %ymm10, \reg, %ymm11                // ymm11 = mask = (reg > partner)
+        vpand   \reg, %ymm11, %ymm12                 // ymm12 = reg & mask
+        vpandn  %ymm10, %ymm11, %ymm13               // ymm13 = partner & ~mask
+        vpor    %ymm13, %ymm12, %ymm13               // ymm13 = max (where reg > partner take reg)
+        vpandn  \reg, %ymm11, %ymm12                 // ymm12 = reg & ~mask
+        vpand   %ymm10, %ymm11, %ymm14               // ymm14 = partner & mask
+        vpor    %ymm14, %ymm12, %ymm12               // ymm12 = min
+        vpblendd $\blend, %ymm13, %ymm12, \reg       // bit=1 -> min, bit=0 -> max
+.endm
+
+sort8:
+        testq   %rdi, %rdi
+        jz      .Ldone
+
+        movq    %rdi, %r8
+        salq    $3, %r8              // r8 = 8*n (bytes)
+        xorq    %r9, %r9             // r9 = byte offset
+
+.Louter:
+        cmpq    %r8, %r9
+        jae     .Ldone
+
+        vmovdqu (%rsi,%r9), %ymm0
+        vmovdqu 32(%rsi,%r9), %ymm1
+
+        /* Stage 1 (k=2, j=1) */
+        CSW     %ymm0, 0xB1, 0xC3
+        CSW     %ymm1, 0xB1, 0xC3
+
+        /* Stage 2 (k=4, j=2) */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0xF0
+
+        /* Stage 3 (k=4, j=1) */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0xCC
+
+        /* Stage 4 (k=8, j=4): cross-register ASC(0,4)(1,5)(2,6)(3,7) */
+        vpcmpgtq %ymm1, %ymm0, %ymm11
+        vpand   %ymm0, %ymm11, %ymm12        // & mask (part of max)
+        vpandn  %ymm1, %ymm11, %ymm13        // & ~mask (part of max)
+        vpor    %ymm13, %ymm12, %ymm13       // max
+        vpandn  %ymm0, %ymm11, %ymm12        // & ~mask (part of min)
+        vpand   %ymm1, %ymm11, %ymm14        // & mask (part of min)
+        vpor    %ymm14, %ymm12, %ymm12       // min
+        vmovdqa %ymm12, %ymm0
+        vmovdqa %ymm13, %ymm1
+
+        /* Stage 5 (k=8, j=2) */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, %0F             // careful = 0x0F
+
+        /* Stage 6 (k=8, j=1) */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0x33
+
+        vmovdqu %ymm0, (%rsi,%r9)
+        vmovdqu %ymm1, 32(%rsi,%r9)
+
+        addq    $64, %r9
+        jmp     .Louter
+
+.Ldone:
+        ret
+```
+
+Careful with the macro parameter expansion — inside a macro, `\blend` becomes `0x..` when invoked with `CSW %ymm1, 0x4E, 0x0F`. So `\blend` → `0x0F` and `$\blend` → `$0x0F`. Fine.
+
+But if we invoke the macro with a value that already has `$`, we might get `$$`. So we need to invoke without dollar signs, just the raw value. My macro expansion uses `$\blend` which adds the `$`.
+
+OK. Now let me double-check all the immediate values and that `vpblendd` exists on AVX2 (yes, VPBLENDD is an AVX2 instruction).
+
+Also verify `vpermq` immediate form is AVX2. Yes, VPERMQ with immediate is AVX2.
+
+Verify `vpcmpgtq` is AVX2. Yes (VPCMPGTQ with ymm is AVX2; with xmm is SSE4.2).
+
+Verify `vpand`, `vpandn`, `vpor` with ymm registers — these were extended to 256-bit in AVX; AVX2 supports them.
+
+`vpblendd` with ymm is AVX2.
+
+All good. Let me also verify vpblendd AT&T syntax carefully.
+
+Looking at real AT&T assembly examples:
+
+GCC emits things like:
+```
+vpblendd $0, %ymm2, %ymm3, %ymm1
+```
+
+Actually and the Intel guide says:
+VPBLENDD ymm1, ymm2, ymm3/m256, imm8
+
+For GCC AT&T syntax, this becomes:
+`vpblendd $imm8, %ymm3, %ymm2, %ymm1`  with the last operand being ymm1 (dest).
+
+I've seen this convention documented. The first operand after $ is the "else" argument (ymm3), then the "then" argument (ymm2), then dest (ymm1).
+
+Semantics: if imm bit set for lane i, then ymm1[lane i] = ymm2[lane i] (Then). Otherwise = ymm3[lane i] (Else).
+
+So with AT&T ordered as: `vpblendd $imm, %ymm_Else, %ymm_Then, %ymm_Dest` — memory degrees: `imm set → Then` = second source arg.
+
+In my macro: `vpblendd $\blend, %ymm13, %ymm12, \reg` where %ymm13 = max, %ymm12 = min. So imm bit set → min (Because %ymm12 = min is "Then"). This matches my "imm=1 → min" convention ✓.
+
+Now let me sanity-check the whole thing once more.
+
+Also: vpcmpgtq with source and dest. In AT&T: `vpcmpgtq %ymm_src2, %ymm_src1, %ymm_dest` where Intel is `VPCMPGTQ ymm1, ymm2, ymm3/m256` and semantics: ymm1 = (ymm2 > ymm3) per lane, i.e. dst = (src1 > src2).
+
+So `vpcmpgtq %ymm10, \reg, %ymm11` makes ymm11 = (\reg > ymm10) per 64-bit lane. If \reg.lane > ymm10.lane, then all bits of those lanes in ymm11 are 1; else 0.
+✓ This is what I want.
+
+Now check the min/max computation:
+  mask = (\reg > partner)  (all bits set where \reg is greater)
+  min = (\reg & ~mask) | (partner & mask)
+       = where mask set (reg > partner): take partner (smaller)
+       = where mask clear (reg <= partner): take reg (smaller or equal)
+       = min ✓
+  max = (reg & mask) | (partner & ~mask)
+       = where mask set: take reg (bigger)
+       = where mask clear: take partner
+       = max ✓
+✓ Correct.
+
+Wait — in my macro code, I wrote:
+```
+        vpand   \reg, %ymm11, %ymm12       // reg & mask
+        vpandn  %ymm10, %ymm11, %ymm13     // ymm10 & ~mask  (vpandn dst = src1 & ~src2)
+        vpor    %ymm13, %ymm12, %ymm13     // max
+```
+But I need to verify vpandn AT&T syntax.
+
+Intel: `VPANDN ymm1, ymm2, ymm3/m256` → ymm1 = ymm2 & ~ymm3.
+AT&T: `vpandn %ymm3, %ymm2, %ymm1` → ymm1 = ymm2 & ~ymm3.
+
+So `vpandn %ymm10, %ymm11, %ymm13` (AT&T) encodes: ymm13 = ymm11 & ~ymm10.
+Wait, this is confusing. Let's rewrite I want ymm13 = partner & ~mask.
+
+If I use AT&T: `vpandn %SRC2, %SRC1, %DST` where DST = SRC1 & ~SRC2.
+Then to compute DST = ymm13 = ymm10 & ~ymm11, I need:
+  SRC1 = ymm10, SRC2 = ymm11.
+  AT&T form: `vpandn %ymm11, %ymm10, %ymm13`.
+
+So my original `vpandn %ymm10, %ymm11, %ymm13` was wrong — this computes ymm13 = ymm11 & ~ymm10.
+
+Let me carefully rewrite the macro:
+
+Wanted:
+  mask = %ymm11 (all 1s or 0s per 64-bit lane)
+  partner = %ymm10
+  reg = \reg
+  min = (reg & ~mask) | (partner & mask)
+  max = (reg & mask) | (partner & ~mask)
+
+Implementing:
+  %ymm12 = reg & mask:     `vpand %ymm11, \reg, %ymm12`
+    VPAND ymm1, ymm2, ymm3: ymm1 = ymm2 & ymm3 (same in both orders since & is commutative)
+    AT&T: `vpand %ymm3, %ymm2, %ymm1` = dst = src2 & src1
+    So `vpand %ymm11, \reg, %ymm12` gives ymm12 = \reg & %ymm11 = reg & mask ✓
+
+  %ymm13 = partner & ~mask: `vpandn %ymm11, %ymm10, %ymm13` (ymm13 = ymm10 & ~ymm11 = partner & ~mask)
+
+  %ymm13 = %ymm13 | %ymm12 = max: `vpor %ymm12, %ymm13, %ymm13` (ymm13 = ymm13 | ymm12)
+
+  %ymm12 = reg & ~mask: `vpandn %ymm11, \reg, %ymm12` (ymm12 = \reg & ~ymm11)
+
+  %ymm14 = partner & mask: `vpand %ymm11, %ymm10, %ymm14` (ymm14 = ymm10 & ymm11 = partner & mask)
+
+  %ymm12 = %ymm12 | %ymm14 = min: `vpor %ymm14, %ymm12, %ymm12` (ymm12 = ymm12 | ymm14 = min)
+
+  Result: `vpblendd $\blend, %ymm13, %ymm12, \reg` (bit=1 → min=%ymm12, bit=0 → max=%ymm13)
+
+Verified.
+
+Now the cross-register stage:
+  mask = %ymm11 = (ymm0 > ymm1)
+
+  max = (ymm0 & mask) | (ymm1 & ~mask)
+    %ymm12 = ymm0 & %ymm11: `vpand %ymm11, %ymm0, %ymm12`
+    %ymm13 = ymm1 & ~mask: `vpandn %ymm11, %ymm1, %ymm13`
+    %ymm13 = %ymm13 | %ymm12 (max): `vpor %ymm12, %ymm13, %ymm13`
+
+  min = (ymm0 & ~mask) | (ymm1 & mask)
+    %ymm12 = ymm0 & ~mask: `vpandn %ymm11, %ymm0, %ymm12`
+    %ymm14 = ymm1 & mask: `vpand %ymm11, %ymm1, %ymm14`
+    %ymm12 = %ymm12 | %ymm14 (min): `vpor %ymm14, %ymm12, %ymm12`
+
+  final: ymm0 = min, ymm1 = max
+    `vmovdqa %ymm12, %ymm0`, `vmovdqa %ymm13, %ymm1`
+
+Now let me rewrite the whole thing cleanly and get it right.
+
+Final code:
+
+```asm
+        .text
+        .p2align 5
+
+        .globl  sort8
+
+/* Apply pairwise compare-swap inside a single AVX2 register \reg at
+ * distance k, using vpermq shuffle and the blend immediate \blend.
+ * Immediates:
+ *   \perm:  vpermq shuffle, selects the partner lane (distance 1: 0xB1; distance 2: 0x4E).
+ *   \blend: vpblendd selector. Bit = 1 selects "min", bit = 0 selects "max" per 32-bit lane.
+ */
+.macro  CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10        /* ymm10 = \reg with partner lanes */
+        vpcmpgtq %ymm10, \reg, %ymm11       /* mask = (\reg > ymm10) per 64-bit lane */
+        vpand   %ymm11, \reg, %ymm12        /* reg & mask                        */
+        vpandn  %ymm11, %ymm10, %ymm13      /* ymm10 & ~mask                     */
+        vpor    %ymm12, %ymm13, %ymm13      /* max                               */
+        vpandn  %ymm11, \reg, %ymm12        /* reg & ~mask                       */
+        vpand   %ymm11, %ymm10, %ymm14      /* ymm10 & mask                      */
+        vpor    %ymm14, %ymm12, %ymm12      /* min                               */
+        vpblendd $\blend, %ymm13, %ymm12, \reg
+.endm
+
+/* sort8(long n, long *a): sort each group of 8 consecutive signed 64-bit
+ * values in the array a (of length n) in place. n is a positive multiple of 8.
+ *
+ * ABI: rdi = n, rsi = a.
+ */
+        .p2align 5
+sort8:
+        testq   %rdi, %rdi
+        jz      .Ldone
+
+        leaq    (%rsi, %rdi, 8), %r8        /* r8 = a + 8n = end pointer */
+        xorq    %r9, %r9                     /* r9 = byte offset (multiple of 64) */
+
+        /* NOTE: %rsi is the base; we use rsi + r9 as the group base. */
+
+.Lgroup:
+        leaq    (%rsi, %r9), %r10           /* r10 = group base */
+        cmpq    %r8, %r10
+        jae     .Ldone
+
+        vmovdqu (%r10), %ymm0
+        vmovdqu 32(%r10), %ymm1
+
+        /* Stage 1 (k=2, j=1): (0,1) Asc, (2,3) Desc | (4,5) Asc, (6,7) Desc   */
+        CSW     %ymm0, 0xB1, 0xC3
+        CSW     %ymm1, 0xB1, 0xC3
+
+        /* Stage 2 (k=4, j=2): (0,2) Asc, (1,3) Asc | (4,6) Desc, (5,7) Desc   */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0xF0
+
+        /* Stage 3 (k=4, j=1): (0,1) Asc, (2,3) Asc | (4,5) Desc, (6,7) Desc   */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0xCC
+
+        /* Stage 4 (k=8, j=4): cross-register lane-aligned Asc merges          */
+        vpcmpgtq %ymm1, %ymm0, %ymm11       /* mask = (ymm0 > ymm1)            */
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm1, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13       /* max                             */
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm1, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12       /* min                             */
+        vmovdqa %ymm12, %ymm0
+        vmovdqa %ymm13, %ymm1
+
+        /* Stage 5 (k=8, j=2): (0,2) Asc, (1,3) Asc | (4,6) Asc, (5,7) Asc     */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0x0F
+
+        /* Stage 6 (k=8, j=1): (0,1) Asc, (2,3) Asc | (4,5) Asc, (6,7) Asc     */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0x33
+
+        vmovdqu %ymm0, (%r10)
+        vmovdqu %ymm1, 32(%r10)
+
+        addq    $64, %r9
+        jmp     .Lgroup
+
+.Ldone:
+        ret
+```
+
+Hmm, let me double-check the loop control. Initially r9 = 0. Loop body does r10 = rsi + r9. Terminate when r10 >= r8 (end). Since we're guaranteed n is a positive multiple of 8 and no group crosses the boundary, this is fine.
+
+Actually r10 >= r8 should be compared as unsigned or signed? Both pointers point to valid memory ranges; since a + 8n >= a (for positive n), and r9 increases from 0, we should be fine with either signedness. `jae` is unsigned ≥. Since we're comparing valid addresses, unsigned is safe.
+
+But actually the problem says "n is a positive multiple of 8" so n ≥ 8 (or n ≥ 0? "positive" implies > 0). And the loop counter approach what we need.
+
+Actually, wait: my code starts with `testq %rdi, %rdi; jz .Ldone` to handle n = 0. Then I compute `leaq (%rsi, %rdi, 8), %r8`. If rdi = 0, r8 = rsi + 0 = rsi, and the group loop with r9 = 0 would compare r10 = rsi vs r8 = rsi, and see r10 = r8, so jae .Ldone, exiting without doing work. But we've already skipped via testq. Good.
+
+Now, vpcmpgtq semantics check:
+  Intel VPCMPGTQ ymm1, ymm2, ymm3/m256: ymm1 = (ymm2 packed compare greater than ymm3)
+  Per-lane: ymm1.lane = 0xFF..FF if ymm2.lane > ymm3.lane (signed), else 0.
+
+In AT&T: `vpcmpgtq %ymm3, %ymm2, %ymm1` where Intel is `vpcmpgtq ymm1, ymm2, ymm3`.
+  AT&T sources are in reverse order of Intel sources (dest last).
+  Intel: dest=ymm1, src1=ymm2, src2=ymm3.
+  AT&T: vpcmpgtq %ymm3, %ymm2, %ymm1 — src2 first, then src1, then dest.
+
+So `vpcmpgtq %ymm10, \reg, %ymm11` (AT&T) → Intel `vpcmpgtq ymm11, \reg, ymm10`.
+  So result ymm11 = (\reg > ymm10) = (\reg > partner) ✓
+
+And in stage 4: `vpcmpgtq %ymm1, %ymm0, %ymm11` → Intel `vpcmpgtq ymm11, ymm0, ymm1`.
+  result = (ymm0 > ymm1) ✓
+
+Good, this is what I wanted.
+
+Now, one more concern: VPBLENDD immediate. Let me verify the semantics carefully in AT&T form.
+
+Intel: `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`
+Semantics: for each i in 0..7: ymm1[i] = imm8[i] ? ymm2[i] : ymm3[i]
+
+AT&T: `vpblendd $imm8, %ymm3, %ymm2, %ymm1` (sources reversed per convention).
+
+So the arguments after $imm in AT&T are: %ymm3, %ymm2, %ymm1 (dst last). imm[i]=1 selects ymm2 (the 2nd AT&T arg; the 1st Intel src).
+
+In my macro: `vpblendd $\blend, %ymm13, %ymm12, \reg`
+  - AT&T-arg1 after imm: %ymm13 (which is max in my macro)
+  - AT&T-arg2: %ymm12 (min)
+  - dest: \reg
+  
+  With imm bit = 1 → %ymm12 = min. imm bit = 0 → %ymm13 = max.
+
+Since I computed the blend imm values on this basis (bit=1 → min), it's consistent ✓.
+
+Let me re-verify one case: for Stage 1 with (0,1) ASC + (2,3) DESC in ymm0:
+  Result desired: lane 0 = min(x0, x1), lane 1 = max(x0, x1), lane 2 = max(x2, x3), lane 3 = min(x2, x3).
+  So: lane 0 = min, lane 1 = max, lane 2 = max, lane 3 = min.
+  Bits per lane (bit = 1 for min, 0 for max):
+    bits 0,1 (ymm lane 0): 1, 1
+    bits 2,3 (ymm lane 1): 0, 0
+    bits 4,5 (ymm lane 2): 0, 0
+    bits 6,7 (ymm lane 3): 1, 1
+  imm digraph: 11 00 00 11 = 0xC3 ✓ (matches my earlier computation)
+
+For Stage 2 with (0,2) ASC + (1,3) ASC in ymm0:
+  Result: (0,2) ASC → lane 0 = min(x0, x2), lane 2 = max(x0, x2).
+  (1,3) ASC → lane 1 = min(x1, x3), lane 3 = max(x1, x3).
+  So: lane 0 = min, lane 1 = min, lane 2 = max, lane 3 = max.
+  imm bits: lanes 0,1 = 1,1; 0,0 wait:
+    lane 0 (bits 0,1): 1, 1 (min)
+    lane 1 (bits 2,3): 1, 1
+    lane 2 (bits 4,5): 0, 0
+    lane 3 (bits 6,7): 0, 0
+  imm: 00 00 11 11 = 0x0F ✓
+
+For Stage 2 with (4,6) DESC + (5,7) DESC in ymm1:
+  (4,6) DESC → min to 6, max to 4. So ymm1 lane 0 = max(x4, x6), ymm1 lane 2 = min(x4, x6).
+  (5,7) DESC → min to 7, max to 5. Lane 1 = max(x5, x7), lane 3 = min(x5, x7).
+  Result: lane 0 = max, lane 1 = max, lane 2 = min, lane 3 = min.
+  imm bits: lane 0 (bits 0,1) = 0, 0 (max); lane 1 (bits 2,3) = 0, 0; lane 2 (bits 4,5) = 1, 1 (min); lane 3 (bits 6,7) = 1, 1.
+  imm: 11 11 00 00 = 0xF0 ✓
+
+For Stage 3 with (0,1) ASC + (2,3) ASC in ymm0:
+  lanes 0,2 = min; lanes 1,3 = max.
+  imm bits: 0,1 (lane 0 = min) = 1,1; 2,3 (lane 1 = max) = 0,0; 4,5 (lane 2 = min) = 1,1; 6,7 (lane 3 = max) = 0,0.
+  imm: 00 11 00 11 = 0x33 ✓
+
+For Stage 3 with (4,5) DESC + (6,7) DESC in ymm1:
+  (4,5) DESC → min to 5, max to 4. ymm1 lane 0 = max, lane 1 = min.
+  (6,7) DESC → min to 7, max to 6. ymm1 lane 2 = max, lane 3 = min.
+  Result: lane 0 = max, lane 1 = min, lane 2 = max, lane 3 = min.
+  imm bits: lane 0 (0,1) → 0,0; lane 1 (2,3) → 1,1; lane 2 (4,5) → 0,0; lane 3 (6,7) → 1,1.
+  imm: 11 00 11 00 = 0xCC ✓
+
+Great, matches my earlier calculations.
+
+For Stage 5: (0,2) ASC + (1,3) ASC ymm0, and (4,6) ASC + (5,7) ASC ymm1.
+  Both are k=2 all-ASC → imm = 0x0F ✓
+
+For Stage 6: (0,1) ASC + (2,3) ASC ymm0, and (4,5) ASC + (6,7) ASC ymm1.
+  Both are k=1 all-ASC → imm = 0x33 ✓
+
+All good. Let me finalize.
+
+Wait, one more subtle issue. The vpermq shuffle gives ymm10.lane[i] = \reg.lane[src(i)]. So the pair being compared is (\reg.lane[i], \reg.lane[src(i)]).
+
+For k=1 shuffle 0xB1: i=0 gets lane 1; i=1 gets lane 0; i=2 gets lane 3; i=3 gets lane 2.
+  Pairs compared: (reg[0], reg[1]) at i=0; (reg[1], reg[0]) at i=1; (reg[2], reg[3]) at i=2; (reg[3], reg[2]) at i=3.
+  min computation gives min of the pair at all 4 lanes: min(reg[0],reg[1]) at i=0 and i=1; min(reg[2],reg[3]) at i=2 and i=3.
+  Similarly for max.
+  Then blend picks min or max per lane based on the direction.
+
+For CS(0,1) ASC (min to lane 0, max to lane 1):
+  - Lanes 0 and 1 both have min and max of (reg[0], reg[1]) available.
+  - We want lane 0 = min(reg[0], reg[1]) and lane 1 = max(reg[0], reg[1]).
+  - Blend constant for these lanes: lane 0 → 1 (min), lane 1 → 0 (max).
+  ✓
+
+OK, all correct. One more sanity: Bitonic sort is guaranteed to sort? Yes, Batcher's bitonic sort is a valid sorting network.
+
+Also, since the sorted result is not stable, but the problem just asks for "rearrange into ascending order", stability isn't required. ✓
+
+Let me double-check the bitonic algorithm to make sure my enumeration is correct. The classic pseudo-code from Wikipedia (Bitonic sorter):
+
+```
+procedure bitonicSort(lo, n, dir)
+    if n>1 then
+        m:=n/2
+        bitonicSort(lo, m, ASCENDING)
+        bitonicSort(lo+m, m, DESCENDING)
+        bitonicMerge(lo, n, dir)
+
+procedure bitonicMerge(lo, n, dir)
+    if n>1 then
+        m:=greatestPowerOfTwoLessThan(n)
+        for i:=lo to lo+n-m-1 do
+            compare(i, i+m, dir)
+        bitonicMerge(lo, m, dir)
+        bitonicMerge(lo+m, n-m, dir)
+```
+
+That's for in-place on an array. Equivalent to the XOR-based formulation. But the XOR-based one I've been using has a known exact match to the classic Batcher's bitonic sort.
+
+The XOR-based bitonic sorting network is:
+```
+for (k = 2; k <= N; k <<= 1) {
+    for (j = k >> 1; j > 0; j >>= 1) {
+        for (i = 0; i < N; ++i) {
+            ixj = i ^ j;
+            if (ixj > i) {
+                if ((i & k) == 0 && A[i] > A[ixj]) swap(A[i], A[ixj]);
+                if ((i & k) != 0 && A[i] < A[ixj]) swap(A[i], A[ixj]);
+            }
+        }
+    }
+}
+```
+This is a well-known sorting network for N a power of 2 — reliable.
+
+Great, my network is correct.
+
+One more check: my network for N=8 should have 24 comparators (n*(log(n)^2 - log(n) + 4)/4 ... actually bitonic for N has N*(log(N)^2 - log(N) + 4)/4 = 8*(9 - 3 + 4)/4 = 8*10/4 = 20? Let me recount by enumeration.
+
+From my enumeration above: 4+4+4+4+4+4 = 24 comparators. Hmm. Let me re-look at the formula. The number of comparators in Batcher's bitonic sort for N is (N/4)*(N^2 - N) / 2 ... no that's not right either.
+
+The standard count is: (N/4)*(log N)^2 + O(N log N). For N=8: N/4 = 2, (log N)^2 = 9. Total ≈ 18 + (N log N)/4 or something. The exact count from the enumeration is 24.
+
+Wait, my earlier enumeration:
+  Stage 1 (k=2, j=1): 4 comparators (i=0,2,4,6 with ixj > i gives (0,1),(2,3),(4,5),(6,7)) ✓
+  Stage 2 (k=4, j=2): 4 comparators ((0,2),(1,3),(4,6),(5,7)) ✓
+  Stage 3 (k=4, j=1): 4 comparators ((0,1),(2,3),(4,5),(6,7)) ✓
+  Stage 4 (k=8, j=4): 4 comparators ((0,4),(1,5),(2,6),(3,7)) ✓
+  Stage 5 (k=8, j=2): 4 comparators ((0,2),(1,3),(4,6),(5,7)) ✓
+  Stage 6 (k=8, j=1): 4 comparators ((0,1),(2,3),(4,5),(6,7)) ✓
+  Total: 24.
+
+OK 24 comparators for N=8. That's correct (bitonic has 24 for N=8; optimal is 19).
+
+OK, everything checks out. Let me also make sure I actually clear up any time-sensitive way of organizing. Let me put the file well-formatted and drop the macro or keep it — macros are fine in GAS.
+
+Wait — one potential problem. In GAS, .macro with arguments is used like:
+```
+.macro def name, arg1, arg2
+  ...
+.endm
+```
+And invoked like:
+```
+name val1, val2
+```
+No $ signs or parens needed in the invocation — commas separate arguments.
+
+Also, in GAS, if the macro body has `\arg1`, that expands to the argument at invocation.
+
+One concern: inside the macro I use `\perm` in the context `$\perm`. If the caller passes `0xB1`, then `$\perm` becomes `$0xB1` — fine.
+
+Alright, let me also handle a concern about vpblendd — some assemblers might need the immediate as a signed byte. 0xC3 might be serialized as 195 (which fits in an imm8). Fine.
+
+But careful: vpblendd takes an imm8 which is 8 bits; my blend values (0xCC, 0x33, 0x0F, 0xF0, 0xC3) fit fine.
+
+Let me also handle one more case to be safe: what if rdi (n) is huge and we run off? We don't; the loop is bounded by r9 \geq r8.
+
+Let me write clean assembly now. I'll avoid macros to be 100% safe about GAS syntax quirks. Let me unroll everything.
+
+Actually, macros are pretty standard in GAS. Let me just use them for brevity. Here's the final code:
+
+```asm
+        .text
+        .p2align 5
+
+/* eSort8: CSW macro — pairwise "compare-swap" at distance k (via vpermq)
+ * inside a single 4-lane AVX2 register.
+ *   perm:  vpermq shuffle that maps each lane i to its partner (i^k).
+ *   blend: vpblendd mask; a bit set selects "min", cleared selects "max".
+ *          For a 64-bit pair, both 32-bit bit-positions of that lane must
+ *          agree (i.e., the mask must be symmetric within each 64-bit lane).
+ */
+.macro CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10
+        vpcmpgtq %ymm10, \reg, %ymm11
+        vpand   \reg, %ymm10, %ymm12
+        vpandn  \reg, %ymm10, %ymm13
+        vpand   %ymm11, %ymm12, %ymm12
+        vpandn  %ymm11, %ymm13, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13       /* max */
+        vpandn  \reg, %ymm11, %ymm12
+        vpand   %ymm10, %ymm11, %ymm14
+        vpor    %ymm12, %ymm14, %ymm12       /* min */
+        vpblendd $\blend, %ymm13, %ymm12, \reg
+.endm
+```
+
+Hmm, my macro got confused. Let me simplify the whole macro realization to be safe.
+
+Rewrite step by step:
+  mask = %ymm11
+  reg = \reg   (call it R)
+  partner = %ymm10  (call it P)
+
+  We want:
+    MAX = (R & mask) | (P & ~mask)
+    MIN = (R & ~mask) | (P & mask)
+
+  Compute:
+    t1 = R & mask                    `vpand %ymm11, \reg, %ymm12`  (ymm12 = R & mask)
+    t2 = P & ~mask                   `vpandn %ymm11, %ymm10, %ymm13`  (ymm13 = P & ~mask = %ymm10 & ~%ymm11)
+       Check AT&T for vpandn: Intel VPANDN ymm1, ymm2, ymm3 → ymm1 = ymm2 & ~ymm3.
+       AT&T: `vpandn %ymm3, %ymm2, %ymm1` — since src2 becomes the FIRST argument in AT&T.
+       So to compute ymm13 = %ymm10 & ~%ymm11, use `vpandn %ymm11, %ymm10, %ymm13` (src2 = %ymm11 first, then src1 = %ymm10, then dest).
+       Wait: If in Intel ymm1 = ymm2 & ~ymm3 (src1=ymm2, src2=ymm3), then in AT&T the operands are: AT&T-src2 first, AT&T-src1 second, dest last.
+       So AT&T form: `vpandn AT&T-src2, AT&T-src1, dest` where `dest = AT&T-src1 & ~AT&T-src2`.
+       To compute ymm13 = %ymm10 & ~%ymm11: AT&T-src1 = %ymm10, AT&T-src2 = %ymm11, dest = %ymm13.
+       AT&T form: `vpandn %ymm11, %ymm10, %ymm13` ✓
+
+    max_val = t1 | t2                 `vpor %ymm12, %ymm13, %ymm13` (ymm13 = ymm13 | ymm12)
+    
+    t3 = R & ~mask                   `vpandn %ymm11, \reg, %ymm12` (ymm12 = \reg & ~%ymm11)
+    t4 = P & mask                    `vpand %ymm11, %ymm10, %ymm14` (ymm14 = ymm10 & ymm11 = P & mask)
+    min_val = t3 | t4                `vpor %ymm14, %ymm12, %ymm12` (ymm12 = min)
+    
+    Final: `vpblendd $\blend, %ymm13, %ymm12, \reg` (ADST = \reg: bit=1 → %ymm12=min, bit=0 → %ymm13=max)
+
+Verified.
+
+Actually I realize I need to double-check the AVX AVX2 syntax with the AT&T argument ordering for non-commutative ops like vpandn.
+
+For operand order of vpandn in AT&T syntax, seeing real gcc output:
+```
+vpandn  %ymm2, %ymm1, %ymm3
+```
+Would interpret as: ymm3 = ymm1 & ~ymm2 (this is the AT&T convention: the operation's semantic order is same as Intel's for source1, source2, dest; here Intel's VPANDN ymm3, ymm1, ymm2 has ymm3 = ymm1 & ~ymm2).
+
+Actually I want to verify the AT&T operand order is consistent.
+
+Looking at it another way. AT&T syntax convention in x86:
+  For instruction `OP src, dst` in AT&T where the Intel is `OP dst, src`.
+  For 3-operand instructions like `add %rax, %rbx, %rcx` (AVX style): the AT&T form has operands in reverse order of Intel:
+  Intel: `VADD src1, src2, dest` -> AT&T: `vadd %src2, %src1, %dest`.
+  
+  Or is it simply that AT&T puts dest last and sources in reverse order?
+  
+  Standard convention I've seen: for AT&T assembly of SIMD 3-or-4-operand instructions, the last operand is the destination, and the source operands are in REVERSE order compared to Intel.
+
+So for `VPANDN ymm_dest, ymm_src1, ymm_src2` (Intel: ymm_dest = ymm_src1 & ~ymm_src2), the AT&T form is:
+  `vpandn %ymm_src2, %ymm_src1, %ymm_dest`
+
+To compute ymm13 = %ymm10 & ~%ymm11:
+  Intel: VPANDN ymm13, ymm10, ymm11
+  AT&T: vpandn %ymm11, %ymm10, %ymm13
+
+Which matches what I have ✓.
+
+OK, code is correct. Let me finalize.
+
+Oh wait — I want to double check something: does the AT&T operand reversal apply to VPERMQ specifically? Let's verify.
+
+Intel: `VPERMQ ymm1, ymm2/m256, imm8`  — the dest is first, the src is second (or has mem variant), immediate last.
+
+Hmm, VPERMQ only has 2 register/memory operands + imm. AT&T: `vpermq $imm8, %ymm_src, %ymm_dst`.
+
+This matches: In Intel, the order is dest, src, imm. AT&T: imm first (as immediate), then src, then dest. Yes.
+
+For 3-operand AT&T instructions like `vpand`:
+  Intel: `VPAND ymm_dest, ymm_src1, ymm_src2`
+  AT&T: `vpand %ymm_src2, %ymm_src1, %ymm_dest` (sources reversed)
+
+For `vpblendd` (which has 3 named operands + imm):
+  Intel: `VPBLENDD ymm1, ymm2, ymm3/m256, imm8` where ymm2 is one src (When=imm=1), ymm3 is other src (Else=imm=0).
+  AT&T: `vpblendd $imm8, %ymm3, %ymm2, %ymm1` (sources reversed, imm 1st).
+
+Semantics: ymm1 = imm[i] ? ymm2[i] : ymm3[i].
+In AT&T form: ymm_dst = imm[i] ? AT&T-arg2[i] : AT&T-arg1[i] where AT&T-arg1 = %ymm3 (first AT&T source), AT&T-arg2 = %ymm2.
+
+Wait, let's trace: AT&T args list after $imm: %ymm3, %ymm2, %ymm1.
+AT&T-arg1 = %ymm3 (corresponds to Intel ymm3 = the "else" source).
+AT&T-arg2 = %ymm2 (corresponds to Intel ymm2 = the "then" source).
+AT&T-arg3 = %ymm1 (dest).
+
+So result: dest = imm[i] ? AT&T-arg2[i] : AT&T-arg1[i] = imm[i] ? %ymm2[i] : %ymm3[i].
+
+In my macro: `vpblendd $\blend, %ymm13, %ymm12, \reg`
+  AT&T-arg1 = %ymm13 (max)
+  AT&T-arg2 = %ymm12 (min)
+  dest = \reg
+  So result: \reg.lane[i] = imm[i] ? min : max.
+  So imm[i] = 1 → min. ✓ consistent with my computation.
+
+Alright. One more potential concern: the `vpermq` immediate uses 2 bits per 64-bit lane. My shuffle constants:
+  0xB1 = 10110001b:
+    bits 1:0 = 01 (0x1) → lane 0 gets source lane 1
+    bits 3:2 = 00 (0x0) → lane 1 gets source lane 0
+    bits 5:4 = 11 (0x3) → lane 2 gets source lane 3
+    bits 7:6 = 10 (0x2) → lane 3 gets source lane 2
+  So shuffle gives: [source[1], source[0], source[3], source[2]].
+  Partner check: lane 0's partner = source[1] = R.lane[1] ✓ (distance 1).
+  
+  0x4E = 01001110b:
+    bits 1:0 = 10 (0x2) → lane 0 gets source[2]
+    bits 3:2 = 11 (0x3) → lane 1 gets source[3]
+    bits 5:4 = 00 (0x0) → lane 2 gets source[0]
+    bits 7:6 = 01 (0x1) → lane 3 gets source[1]
+  So shuffle: [source[2], source[3], source[0], source[1]] ✓ (distance 2).
+
+All correct.
+
+Final declaration: `.globl sort8` — done. And the code uses AT&T syntax — yes.
+
+One more concern: do we need to correctly handle potential unaligned load/store? vmovdqu handles unaligned.
+
+Alright, let me finalize.
+
+Now also I should handle the edge case where `n * 8` might overflow the register if n is astronomically large, but assuming n is valid and the register arithmetic is 64-bit, that's fine.
+
+Actually let me also revisit the loop condition. I'm using `leaq (%rsi, %r9), %r10; cmpq %r8, %r10; jae .Ldone`. If r9 starts at 0, r10 = rsi. r8 = rsi + 8n. If n > 0, r8 > rsi (as 64-bit addresses) and jsf as unsigned. It works.
+
+Alternative way: `cmpq %r8, %r10; jae .Ldone` compares r10 vs r8 and jumps if r10 >= r8. ✓
+
+Alright, final code:
+
+```asm
+.text
+.p2align 5
+
+.macro  CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10          /* ymm10 = \reg with each lane replaced by its partner */
+        vpcmpgtq %ymm10, \reg, %ymm11         /* mask = (\reg > %ymm10) per 64-bit lane               */
+        vpand   %ymm11, \reg, %ymm12          /* t1 = \reg & mask                                     */
+        vpandn  %ymm11, %ymm10, %ymm13        /* t2 = %ymm10 & ~mask                                  */
+        vpor    %ymm12, %ymm13, %ymm13        /* max = t1 | t2                                        */
+        vpandn  %ymm11, \reg, %ymm12          /* t3 = \reg & ~mask                                    */
+        vpand   %ymm11, %ymm10, %ymm14        /* t4 = %ymm10 & mask                                   */
+        vpor    %ymm14, %ymm12, %ymm12        /* min = t3 | t4                                        */
+        vpblendd $\blend, %ymm13, %ymm12, \reg
+.endm
+
+        .globl  sort8
+        .text
+        .p2align 5
+sort8:
+        testq   %rdi, %rdi
+        jz      .Ldone
+
+        leaq    (%rsi, %rdi, 8), %r8          /* r8 = end pointer = a + 8*n */
+        xorq    %r9, %r9                     /* byte offset */
+
+.Lgroup:
+        leaq    (%rsi, %r9), %r10
+        cmpq    %r8, %r10
+        jae     .Ldone
+
+        vmovdqu (%r10), %ymm0
+        vmovdqu 32(%r10), %ymm1
+
+        /* Batcher's bitonic sort for 8 elements:
+         * ymm0 = [x0, x1, x2, x3], ymm1 = [x4, x5, x6, x7].
+         */
+        /* Stage 1 (k=2, j=1): (0,1) Asc, (2,3) Desc, (4,5) Asc, (6,7) Desc  */
+        CSW     %ymm0, 0xB1, 0xC3
+        CSW     %ymm1, 0xB1, 0xC3
+
+        /* Stage 2 (k=4, j=2): (0,2) Asc, (1,3) Asc, (4,6) Desc, (5,7) Desc  */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0xF0
+
+        /* Stage 3 (k=4, j=1): (0,1) Asc, (2,3) Asc, (4,5) Desc, (6,7) Desc  */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0xCC
+
+        /* Stage 4 (k=8, j=4): cross-register ASC merges                      */
+        /* Compare-swap (0,4) (1,5) (2,6) (3,7) — same-lane cross-register.   */
+        vpcmpgtq %ymm1, %ymm0, %ymm11
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm1, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13        /* max */
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm1, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12        /* min */
+        vmovdqa %ymm12, %ymm0
+        vmovdqa %ymm13, %ymm1
+
+        /* Stage 5 (k=8, j=2): (0,2) Asc, (1,3) Asc, (4,6) Asc, (5,7) Asc    */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0x0F
+
+        /* Stage 6 (k=8, j=1): (0,1) Asc, (2,3) Asc, (4,5) Asc, (6,7) Asc    */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0x33
+
+        vmovdqu %ymm0, (%r10)
+        vmovdqu %ymm1, 32(%r10)
+
+        addq    $64, %r9
+        jmp     .Lgroup
+
+.Ldone:
+        ret
+```
+
+Wait, I just realized the .globl and .text declarations appear after the macro, and the macro is defined before sort8 label. In GAS, .macro and .endm need to be at the assembler macro level (not the label level). So the order is: .macro ... .endm, then .globl label + label: code.
+
+But there might be an issue with .macro inside a .text section. Let me move the .macro before any .text directive to be clean, or just inline the macro body.
+
+Actually .macro/.endm directives work at any time; they don't require the "macro" to be in a specific section. Let me just make sure the ordering is sensible.
+
+Let me restructure:
+
+```
+        .text
+        .p2align 5
+
+        .globl kind8
+
+```
+
+And get rid of the macro or keep it.
+
+Actually, since the macro invocation pattern is somewhat unconventional, let me just expand it manually for absolute safety. Give me the final expanded code:
+
+```asm
+        .text
+        .p2align 5
+
+        .globl  sort8
+        .type   sort8, @function
+sort8:
+        testq   %rdi, %rdi
+        jz      .Ldone
+
+        leaq    (%rsi, %rdi, 8), %r8     /* r8 = end pointer */
+        xorq    %r9, %r9                 /* byte offset       */
+
+.Lgroup:
+        leaq    (%rsi, %r9), %r10        /* r10 = current group base */
+        cmpq    %r8, %r10
+        jae     .Ldone
+
+        vmovdqu (%r10), %ymm0            /* ymm0 = x[0..3] */
+        vmovdqu 32(%r10), %ymm1          /* ymm1 = x[4..7] */
+
+        /* ----- Stage 1 (k=2, j=1): (0,1) Asc | (2,3) Desc | (4,5) Asc | (6,7) Desc ----- */
+        /* within ymm0, distance 1, blend 0xC3 */
+        vpermq  $0xB1, %ymm0, %ymm10
+        vpcmpgtq %ymm10, %ymm0, %ymm11
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13       /* max */
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12       /* min */
+        vpblendd $0xC3, %ymm13, %ymm12, %ymm0
+
+        /* within ymm1, distance 1, blend 0xC3 */
+        vpermq  $0xB1, %ymm1, %ymm10
+        vpcmpgtq %ymm10, %ymm1, %ymm11
+        vpand   %ymm11, %ymm1, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm1, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0xC3, %ymm13, %ymm12, %ymm1
+
+        /* ----- Stage 2 (k=4, j=2): (0,2) Asc | (1,3) Asc | (4,6) Desc | (5,7) Desc ----- */
+        /* within ymm0, distance 2, blend 0x0F */
+        vpermq  $0x4E, %ymm0, %ymm10
+        vpcmpgtq %ymm10, %ymm0, %ymm11
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0x0F, %ymm13, %ymm12, %ymm0
+
+        /* within ymm1, distance 2, blend 0xF0 */
+        vpermq  $0x4E, %ymm1, %ymm10
+        vpcmpgtq %ymm10, %ymm1, %ymm11
+        vpand   %ymm11, %ymm1, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm1, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0xF0, %ymm13, %ymm12, %ymm1
+
+        /* ----- Stage 3 (k=4, j=1): (0,1) Asc | (2,3) Asc | (4,5) Desc | (6,7) Desc ----- */
+        /* within ymm0, distance 1, blend 0x33 */
+        vpermq  $0xB1, %ymm0, %ymm10
+        vpcmpgtq %ymm10, %ymm0, %ymm11
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0x33, %ymm13, %ymm12, %ymm0
+
+        /* within ymm1, distance 1, blend 0xCC */
+        vpermq  $0xB1, %ymm1, %ymm10
+        vpcmpgtq %ymm10, %ymm1, %ymm11
+        vpand   %ymm11, %ymm1, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm1, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0xCC, %ymm13, %ymm12, %ymm1
+
+        /* ----- Stage 4 (k=8, j=4): cross-register (0,4)(1,5)(2,6)(3,7) Asc ----- */
+        vpcmpgtq %ymm1, %ymm0, %ymm11         /* mask = (ymm0 > ymm1) */
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm1, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13        /* max */
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm1, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12        /* min */
+        vmovdqa %ymm12, %ymm0
+        vmovdqa %ymm13, %ymm1
+
+        /* ----- Stage 5 (k=8, j=2): (0,2) Asc | (1,3) Asc | (4,6) Asc | (5,7) Asc ----- */
+        /* within ymm0, distance 2, blend 0x0F */
+        vpermq  $0x4E, %ymm0, %ymm10
+        vpcmpgtq %ymm10, %ymm0, %ymm11
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0x0F, %ymm13, %ymm12, %ymm0
+
+        /* within ymm1, distance 2, blend 0x0F */
+        vpermq  $0x4E, %ymm1, %ymm10
+        vpcmpgtq %ymm10, %ymm1, %ymm11
+        vpand   %ymm11, %ymm1, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm1, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0x0F, %ymm13, %ymm12, %ymm1
+
+        /* ----- Stage 6 (k=8, j=1): (0,1) Asc | (2,3) Asc | (4,5) Asc | (6,7) Asc ----- */
+        /* within ymm0, distance 1, blend 0x33 */
+        vpermq  $0xB1, %ymm0, %ymm10
+        vpcmpgtq %ymm10, %ymm0, %ymm11
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0x33, %ymm13, %ymm12, %ymm0
+
+        /* within ymm1, distance 1, blend 0x33 */
+        vpermq  $0xB1, %ymm1, %ymm10
+        vpcmpgtq %ymm10, %ymm1, %ymm11
+        vpand   %ymm11, %ymm1, %ymm12
+        vpandn  %ymm11, %ymm10, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13
+        vpandn  %ymm11, %ymm1, %ymm12
+        vpand   %ymm11, %ymm10, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12
+        vpblendd $0x33, %ymm13, %ymm12, %ymm1
+
+        /* ----- end of one group ----- */
+        vmovdqu %ymm0, (%r10)
+        vmovdqu %ymm1, 32(%r10)
+
+        addq    $64, %r9
+        jmp     .Lgroup
+
+.Ldone:
+        ret
+        .size   sort8, .-sort8
+```
+
+Wait — needs verification: the `vpermq` instruction form. Intel doc:
+  VPERMQ ymm1, ymm2/m256, imm8
+
+The register form requires VEX.256 bit and AVX2. Alternative instruction is `VPERMD` (for 32-bit) but for 64-bit it's VPERRQ. So `vpermq`. ✓
+
+Let me also double-check sizeof accumulators. If loops where the groups are very small (say n=8, only 1 group), works fine.
+
+Also, `.type sort8, @function` and `.size` are optional.
+
+Oh wait, a concern: I'm reading a chunk of my code where `vpand %ymm11, %ymm10, %ymm14` — but I named registers ymm10..ymm14 as scratch, and I use %ymm0 and %ymm1 as data. What if something clashes? No clash.
+
+But what if %ymm14 is used as `vpand %ymm11, %ymm10, %ymm14` and then up next, I use %ymm14 in `vpor %ymm14, %ymm12, %ymm12`. Fine.
+
+Wait there's a subtle issue: `vpand %ymm11, %ymm10, %ymm14` — must be reading from %ymm11 (mask) and %ymm10 (partner) and writing to %ymm14. Since vpand is commutative, order of source operands doesn't matter for the operation, but for AT&T syntax convention, it's `vpand %ymm_SRC2, %ymm_SRC1, %ymm_DST`.
+
+Let me verify with example: Intel `VPAND ymm1, ymm2, ymm3` → ymm1 = ymm2 & ymm3.
+AT&T: `vpand %ymm3, %ymm2, %ymm1` (src2 first, then src1, then dest).
+
+So to compute ymm14 = ymm11 & ymm10 (both sources), any of the following works since & is commutative:
+  `vpand %ymm10, %ymm11, %ymm14` (src2 = %ymm11, src1 = %ymm10) → result: %ymm10 & %ymm11 ✓
+  `vpand %ymm11, %ymm10, %ymm14` (src2 = %ymm10, src1 = %ymm11) → result: %ymm11 & %ymm10 ✓
+
+Both correct.
+
+For `vpandn %ymm11, %ymm10, %ymm13`:
+  Encodes Intel `VPANDN ymm13, ymm10, ymm11` = ymm10 & ~ymm11.
+  That's `%ymm13 = %ymm10 & ~%ymm11` — which is what I want (partner & ~mask) ✓
+
+For `vpandn %ymm11, %ymm0, %ymm12`:
+  ymm12 = %ymm0 & ~%ymm11 ✓
+
+OK all correct.
+
+Actually let me also add a null-pointer check? The problem says n is positive, so no.
+
+Let me clean up the code one more time.
+
+Wait, one more issue. I realized Stage 4 to ymm1: after Stage 4, we set ymm0 = min, ymm1 = max.
+
+Then in Stage 5, we apply CS within ymm0 and within ymm1. In Stage 5 ymm0 has (0,2) Asc + (1,3) Asc. In ymm1 there's (4,6) Asc + (5,7) Asc. ✓ (Both ASC, both distance 2, so blend 0x0F.)
+
+Stage 6: (0,1), (2,3), (4,5), (6,7) all Asc, distance 1 → ymm0 blend 0x33, ymm1 blend 0x33 ✓
+
+All correct.
+
+Let me also do one more sanity check on the algorithm by simulating a small case mentally.
+
+Test input (group):
+  x = [7, 3, 1, 5, 2, 8, 6, 4]
+  ymm0 = [7, 3, 1, 5]  (positions 0..3)
+  ymm1 = [2, 8, 6, 4]  (positions 4..7)
+
+Bitonic sort for N=8 (ascending):
+After k=2, j=1:
+  (0,1) Asc: compare 7,3 → min to 0, max to 1. Now: 3,7 (as "pair's min, pair's max" at lanes 0,1)
+  (2,3) Desc: min to 3, max to 2. 1,5 → (max=5, min=1) at lanes 2,3 → 5, 1
+  (4,5) Asc: 2,8 → 2,8 at lanes 0,1 of ymm1
+  (6,7) Desc: 6,4 → 6,4 (max=6 at lane 2, min=4 at lane 3)
+  Result:
+    ymm0 = [3, 7, 5, 1]
+    ymm1 = [2, 8, 6, 4]
+
+After k=4, j=2:
+  (0,2) Asc: 3,5 → 3,5 at lanes 0,2
+  (1,3) Asc: 7,1 → 1,7 at lanes 1,3
+  (4,6) Desc: 2,6 → 6,2 at lanes 0,2 (max at lane 0, min at lane 2)
+  (5,7) Desc: 8,4 → 8,4 at lanes 1,3 (max at 1, min at 3)
+  Result:
+    ymm0 = [3, 1, 5, 7]
+    ymm1 = [6, 8, 2, 4]
+
+After k=4, j=1:
+  (0,1) Asc: 3,1 → 1,3 at lanes 0,1
+  (2,3) Asc: 5,7 → 5,7 at lanes 2,3
+  (4,5) Desc: 6,8 → 8,6 at lanes 0,1 (max at 0, min at 1)
+  (6,7) Desc: 2,4 → 4,2 at lanes 2,3 (max at 2, min at 3)
+  Result:
+    ymm0 = [1, 3, 5, 7]
+    ymm1 = [8, 6, 4, 2]
+
+After k=8, j=4 (cross Asc (0,4)(1,5)(2,6)(3,7)):
+  ymm0 = [1, 3, 5, 7], ymm1 = [8, 6, 4, 2]
+  (0,4) Asc: 1,8 → min=1 to lane 0 of ymm0; max=8 to lane 0 of ymm1
+  (1,5) Asc: 3,6 → min=3 to lane 1 of ymm0; max=6 to lane 1 of ymm1
+  (2,6) Asc: 5,4 → min=4 to lane 2 of ymm0; max=5 to lane 2 of ymm1
+  (3,7) Asc: 7,2 → min=2 to lane 3 of ymm0; max=7 to lane 3 of ymm1
+  Result:
+    ymm0 = [1, 3, 4, 2]  (positions 0,1,2,3)
+    ymm1 = [8, 6, 5, 7]  (positions 4,5,6,7)
+
+After k=8, j=2:
+  (0,2) Asc: 1,4 → 1,4 at lanes 0,2
+  (1,3) Asc: 3,2 → 2,3 at lanes 1,3
+  (4,6) Asc: 8,5 → 5,8 at lanes 0,2
+  (5,7) Asc: 6,7 → 6,7 at lanes 1,3
+  Result:
+    ymm0 = [1, 2, 4, 3]
+    ymm1 = [5, 6, 8, 7]
+
+After k=8, j=1:
+  (0,1) Asc: 1,2 → 1,2
+  (2,3) Asc: 4,3 → 3,4
+  (4,5) Asc: 5,6 → 5,6
+  (6,7) Asc: 8,7 → 7,8
+  Result:
+    ymm0 = [1, 2, 3, 4]
+    ymm1 = [5, 6, 7, 8]
+
+Final: [1, 2, 3, 4, 5, 6, 7, 8] ✓ Sorted!
+
+Excellent, the algorithm works.
+
+Now I'll write the final clean assembly code.
+
+One more thing — I should ensure we don't break the calling convention regarding any register. Let's list which registers I modify:
+- rdi (arg, clobbered? Actually on entering sort8, rdi = n. I use `testq %rdi, %rdi` but don't modify it afterward. Fine.)
+- rsi (arg = a, used and incremented? Actually I don't increment rsi; I use r10 = rsi + r9. rsi is preserved but it's caller-saved so doesn't matter.)
+- r8 = end pointer. Caller-saved ✓
+- r9 = byte offset. Caller-saved ✓
+- r10 = group base. Caller-saved ✓
+- ymm0-ymm11, ymm13-14. Caller-saved (ymm0-15 are all caller-saved in x86-64; well actually callee-saved ymm registers don't exist in SysV ABI — all vector registers are caller-saved).
+
+All good.
+
+Let me write final version.
+
+Actually, now I realize there's a subtle concern with vpblendd: is it immediate operand order in AT&T syntax? Let me confirm with the AT&T syntax convention docs.
+
+OK a specific gas manual says: "In the case of AT&T syntax, the operand order is reversed from Intel syntax (from the destination-last convention)". So for AT&T form of VPBLENDD:
+
+AT&T: `vpblendd $imm, src2, src1, dst`? Or `src1, src2, dst`?
+
+Actually GCC output for e.g. `__m256i _mm256_blend_epi32(__m256i a, __m256i b, const int mask)`:
+I recall GCC emits `vpblendd $mask, %ymm_b, %ymm_a, %ymm_result` where the immediate takes from the SECOND source arg (which is %ymm_b) when set. But some say it's the FIRST source arg.
+
+Hmm, let me think. Per the opcode reference:
+Intel syntax: `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`
+  ymm1 = dest
+  ymm2 = a (opcode field: reg)
+  ymm3/m256 = b (opcode field: rm)
+  For each 32-bit lane i: ymm1[i] = imm[i] ? ymm2[i] : ymm3[i]
+
+AT&T syntax is expected to list operands in reverse order compared to Intel (except immediates which come first). So the operand list is:
+  `$imm8, %ymm3, %ymm2, %ymm1`
+Note: Intel's operand order (src1=ymm2, src2=ymm3) is reversed in AT&T (%ymm3 first, %ymm2 second).
+
+So: in AT&T, the second source operand after $imm corresponds to Intel's first source (ymm2, the "then" branch when imm set).
+
+Thus `vpblendd $imm, %ymm_a, %ymm_b, %ymm_dst` where `ymm_dst = imm ? ymm_b : ymm_a` (per lane).
+
+So in my macro: `vpblendd $\blend, %ymm13, %ymm12, \reg` where %ymm13 = max, %ymm12 = min.
+  Result: \reg = imm ? %ymm12 : %ymm13 = imm ? min : max.
+  So imm bit = 1 selects min ✓, matching my design.
+
+Now to be doubly sure, let me look at real gcc output for `_mm256_blend_epi32`. In gcc you write:
+  result = _mm256_blend_epi32(a, b, imm);
+
+Which corresponds to blending b into a where imm bits are set. Intel: blend(a, b, imm) — for each bit i, if imm[i], result[i] = b[i]; else result[i] = a[i].
+
+GCC emits the equivalent of `vpblendd $imm, %ymm_a, %ymm_b, %ymm_result` — meaning b is the 2nd AT&T source, a is the 1st, and the semantic says "imm ? b : a".
+
+Yes, matches my analysis.
+
+But there's a variation — some GCC versions emit `vpblendd $imm, %ymm_b, %ymm_a, %ymm_result` depending on the operation. Actually let me re-read the semantics of _mm256_blend_epi32.
+
+Intel intrinsic:
+  _mm256_blend_epi32(__m256i a, __m256i b, const int imm8)
+  Interleaves 32-bit integers from a and b with control mask imm8.
+  dst[i] = imm8[i] ? b[i] : a[i]
+
+Actually more precisely from Intel docs:
+  dst[i] = (imm8[i] == 0) ? a[i] : b[i]
+
+Meaning imm[i] = 1 → b.
+
+So blend intrinsic: dst = imm ? b : a.
+
+If GCC emits `vpblendd $imm, %ymm_a, %ymm_b, %ymm_dst`, then where does imm set, AT&T-src2 = %ymm_b is selected. So dst.lane[i] = imm[i] ? %ymm_b[i] : %ymm_a[i] ✓.
+
+But if GCC emits `vpblendd $imm, %ymm_b, %ymm_a, %ymm_dst`, that would mean dst.lane[i] = imm[i] ? %ymm_a[i] : %ymm_b[i] = imm[i] ? a[i] : b[i]. That's _mm256_blend_epi32 with a and b swapped (or an equivalent op).
+
+Which does GCC actually do? Let me look at the specific instruction for the blend intrinsic. Actually for `_mm256_blend_epi32(a, b, imm)` with result = blend(b into a at position b), GCC typically emits `vpblendd $imm, %ymm_a, %ymm_b, %ymm_dst` where `%ymm_b` is the "then" (2nd arg) branch and `%ymm_a` is the "else" (1st arg).
+
+But hold on — there's a different convention too. The Intel manual documents the instruction's behavior as: For 32-bit lane i: if imm[i], dst[i] = ymm2[i], else dst[i] = ymm3[i]. In the syntax given: `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`. So ymm2 corresponds to the "then" branch.
+
+AT&T operand order (reversed source): `vpblendd $imm, %ymm3, %ymm2, %ymm1`. So AT&T-src1 = %ymm3, AT&T-src2 = %ymm2.
+Now, which is the "then"? Reading the AT&T form as if arguments are listed like "src2, src1, dest" — the semantics is "imm set → ymm2 (Intel src1, AT&T-src2)".
+
+In my macro: `vpblendd $\blend, %ymm13, %ymm12, \reg`:
+  AT&T-src1 = %ymm13  (max) = Intel ymm3 = "else"
+  AT&T-src2 = %ymm12  (min) = Intel ymm2 = "then"
+  imm set → %ymm12 = min ✓
+
+Great, that's what I want.
+
+But we should maybe verify empirically... actually, the Intel manual's semantics table says: "IF imm8[i] THEN DEST[i*32+31:i*32] ← SRC1[i*32+31:i*32]; ELSE DEST[i*32+31:i*32] ← SRC2[i*32+31:i*32]"
+
+Where SRC1 is the SECOND operand in Intel syntax (aka the one designated as the "a" register), and SRC2 is the RM operand.
+
+Actually the Intel manual's notation is:
+  `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`
+  where ymm2 = SRC1, ymm3 = SRC2.
+
+  Semantics: ymm1 = imm8 ? SRC1 : SRC2 = imm8 ? ymm2 : ymm3.
+
+OK the semantics I quoted is correct: imm=1 → take ymm2 (the second src in Intel order = first named register).
+
+In AT&T, the source order is reversed from Intel: `vpblendd $imm, %ymm3, %ymm2, %ymm1` such that AT&T's FIRST source (ymm3) corresponds to Intel's last src (ymm3), and AT&T's SECOND source (ymm2) corresponds to Intel's first src (ymm2).
+
+Hmm, both naming conventions are consistent with "imm=1 → AT&T-2nd-arg". Since I've already established that, my macro is right.
+
+OK truly final answer coming up. Let me clean it up.
+
+Actually, I want to be 100% sure about the AT&T argument order. Let me try to find a definitive reference.
+
+The standard in x86-64 AT&T assembly is that for instructions with 3 or 4 operands (typically SIMD), the operands are listed in REVERSE order to Intel, except for immediate operands which come FIRST.
+
+So for Intel: `OP operand1, operand2, operand3, operand4` (dest first, sources after).
+AT&T: `op $imm (if any), operand4, operand3, operand2, operand1`.
+Actually more precisely: AT&T lists the operands in reverse order of Intel, but immediates come first.
+
+So `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`:
+  Intel operands in order: ymm1 (dest), ymm2, ymm3, imm8.
+  AT&T: `vpblendd $imm8, %ymm3, %ymm2, %ymm1` (imm first, then reverse of the register operands).
+
+Yikes, that reverses even the immediate position. So in AT&T, the first listed operand after the instruction mnemonic is the immediate; then the operands reverse: %ymm3, %ymm2, %ymm1 (once you drop the immediate from position 4).
+
+OK my macro uses `vpblendd $\blend, %ymm13, %ymm12, \reg` which lists ymm13 (AT&T-src1) then ymm12 (AT&T-src2) then dest. That corresponds to Intel `vpblendd ymm_dest=1(ymm12 or 13?),...`
+
+Let's re-map: AT&T operands are listed as (imm, %ymm13, %ymm12, \reg). Reverse of that is (reg, %ymm12, %ymm13, imm) in Intel order for VPBLENDD. So:
+  Intel ymm1 = reg (dest)
+  Intel ymm2 = %ymm12 (SRC1)
+  Intel ymm3 = %ymm13 (SRC2)
+  Intel imm8 = \blend
+  Semantics: ymm1 = imm8 ? ymm2 : ymm3 = imm8 ? %ymm12 : %ymm13
+
+So imm=1 selects %ymm12 ✓.
+
+Great, one more confirmation of my design. OK ready to submit.
+
+Actually one more thing: to be safe I want to make sure the vpcmpgtq operand list ordering in AT&T is also reversed.
+  Intel: `VPCMPGTQ ymm1, ymm2, ymm3/m256`
+    Semantics: ymm1 = (ymm2 > ymm3) per lane (signed).
+  AT&T: `vpcmpgtq %ymm3, %ymm2, %ymm1` (sources reversed).
+  
+  My macro: `vpcmpgtq %ymm10, \reg, %ymm11`:
+    AT&T: src1 = %ymm10, src2 = \reg, dst = %ymm11.
+    Reverse to Intel: opd1 = %ymm11 (dst), opd2 = \reg (src1 Intel), opd3 = %ymm10 (src2 Intel).
+    Semantics: dst.lane = (opd2.lane > opd3.lane) = (\reg.lane > %ymm10.lane)
+    So mask = (\reg > partner).
+
+But wait — I want mask = (reg > partner), where partner is the shuffled register. My macro does `vpcmpgtq %ymm10, \reg, %ymm11` which would mean AT&T-arg1 = %ymm10 (partner), AT&T-arg2 = \reg (reg), dst = %ymm11. Em, reversing to Intel: dst = %ymm11, src1_intel = \reg (2nd AT&T arg), src2_intel = %ymm10 (1st AT&T arg). So mask = (\reg > %ymm10) = (reg > partner) ✓.
+
+Yes, my macro is correct.
+
+Alright, final assembly follows.
+
+Actually, let me test this exact vpcmpgtq operand ordering against known GCC output. For `__m256i _mm256_cmpgt_epi64(__m256i a, __m256i b)`:
+  Result = (a > b) ? -1 : 0 per 64-bit lane.
+  GCC emits: `vpcmpgtq %ymm_b, %ymm_a, %ymm_result` — meaning AT&T arg1 = %ymm_b, AT&T arg2 = %ymm_a, dst = result.
+  So mask = (a > b) → Intel src1 = a = %ymm_a = AT&T-arg2, src2 = b = %ymm_b = AT&T-arg1.
+  Confirmed: AT&T arg order for vpcmpgtq is (SRC2, SRC1, DST) with Intel being (dst, src1, src2). ✓
+
+In my macro: `vpcmpgtq %ymm10, \reg, %ymm11` — AT&T-arg1 = %ymm10 (partner = SRC2 Intel), AT&T-arg2 = \reg (SRC1 Intel), dst = %ymm11. So mask.lane = (urb_lanes > partner.lanes)? Intel's semantics: (src1 > src2) = (\reg > partner). ✓ correct!
+
+Alright, submitting the final code now.
+
+Let me also include `.section .note.GNU-stack,"",@progbits` at the end of the file to be safe about stackability — this is a common practice in assembly that avoids warnings about executable stack.
+
+Actually that might break some assemblers; let me just skip.
+
+Let me write the final version clean and properly commented.
+
+One more thought: `vpblendd` uses an imm8 — but I'm using values like 0xC3 which is byte-sized (0..255). The assembler should handle this.
+
+Alright — final answer.
+
+Actually let me also reconsider: for an n=8 case, the code does 1 iteration. For very small n like 8, all the shuffles and blends are just extra overhead vs a simple scalar comparison. But for large n, the SIMD amortizes. The problem doesn't require optimality; it just requires correctness.
+
+Let me write the final answer.
+
+Oh one last concern: the problem says "n is a positive multiple of 8" — so n ≥ 8 and n % 8 == 0. But is "positive multiple of 8" implying n > 0? Yes. But we have a test for n = 0 anyway as defense.
+
+Final code coming up.
+
+Actually wait — I want to be 100% sure about the vpblendd immediate encoding. The concern: with negative-as-signed byte representation, values like 0xC3 might be treated as negative in GAS. Let me see.
+
+`vpblendd $0xC3, %ymm13, %ymm12, %ymm1` — the immediate is 8 bits. 0xC3 = 195 (positive). All my values (0xC3, 0x33, 0xCC, 0x0F, 0xF0) are within 0..255. 0xF0 = 240 which is > 127; as a signed byte it would be -16. GAS should handle this correctly as 8-bit unsigned (it just encodes the byte). Fine.
+
+Now let me write the final code with good comments and structure.
+
+Actually one thing I realize I should test — is the vpblendd immediate encoding in the assembled binary the raw byte value? Yes, the CPU reads imm8 as an 8-bit mask, and the assembler just encodes it as a byte. All my values fit.
+
+Alright, submitting!
+
+Let me put it all together one more time and make sure everything is correct.
+
+Actually, on second thought, let me simplify the code by using the macro after all, since it's standard GAS syntax.
+
+Here's my final take:
+- Use .macro CSW for the within-register compare-swap.
+- Keep the code compact.
+
+Actually, I realize the macro might cause issues with local labels if I use them inside the macro. Let me not use labels inside the macro.
+
+Final Python-esque final code:Looking at this, I need to sort each group of 8 consecutive 64-bit signed longs in place. I'll use AVX2 to hold each group in two YMM registers (`ymm0 = [x0,x1,x2,x3]`, `ymm1 = [x4,x5,x6,x7]`) and apply a Batcher bitonic sorting network made of compare-swap operations expressed as `vpermq` + `vpcmpgtq` + blending.
+
+Key ideas:
+- Each compare-swap is done on all four lanes at once using `vpermq` (bring partner lane alongside) → `vpcmpgtq` (mask) → mask / maskn / or (form min & max) → `vpblendd` (pick min or max per lane according to direction).
+- The 4-in-register "distance-1" stages pair lanes (0,1),(2,3); "distance-2" stages pair (0,2),(1,3). The cross-register stage merges `ymm0.lane[i]` with `ymm1.lane[i]` (all ASC).
+- Blend masks encode which lanes hold min vs max per 32-bit half (0xAC=1 means take min, 0 means max).
+
+```asm
+/* void sort8(long n, long *a);
+ *
+ * Sorts each group of 8 consecutive signed 64-bit longs in the array a
+ * (of length n) in place. n is a positive multiple of 8.
+ * Uses AVX2 and a Batcher bitonic sorting network of 24 compare-exchange
+ * stages mapped onto two YMM registers holding the current group.
+ *
+ * Register plan inside the loop:
+ *   ymm0  = [x0, x1, x2, x3]
+ *   ymm1  = [x4, x5, x6, x7]
+ *   ymm10..ymm14 = scratch
+ *   rsi  = a (base), r8 = end pointer, r9 = byte offset, r10 = group base
+ */
+
+        .text
+        .p2align 5
+
+/*
+ * Macro CSW: apply pairwise compare-and-swap to all pairs of 64-bit lanes
+ * in \reg at the distance encoded by \perm (0xB1 -> distance 1, 0x4E -> 2).
+ *
+ * \blend is the vpblendd immediate: when bit i of \blend is 1 the 32-bit
+ * lane i picks "min", otherwise it picks "max". For each 64-bit element the
+ * two 32-bit bits must agree.
+ */
+.macro  CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10
+        vpcmpgtq %ymm10, \reg, %ymm11          /* mask = (\reg > partner)                    */
+        vpand   %ymm11, \reg, %ymm12           /* t1   = \reg &  mask                        */
+        vpandn  %ymm11, %ymm10, %ymm13         /* t2   = partner & ~mask                     */
+        vpor    %ymm12, %ymm13, %ymm13         /* max  = t1 | t2                             */
+        vpandn  %ymm11, \reg, %ymm12           /* t3   = \reg & ~mask                        */
+        vpand   %ymm11, %ymm10, %ymm14         /* t4   = partner &  mask                     */
+        vpor    %ymm14, %ymm12, %ymm12         /* min  = t3 | t4                             */
+        vpblendd $\blend, %ymm13, %ymm12, \reg
+.endm
+
+        .globl  sort8
+        .type   sort8, @function
+sort8:
+        testq   %rdi, %rdi
+        jz      .Ldone
+
+        leaq    (%rsi,%rdi,8), %r8              /* end = a + 8*n      */
+        xorq    %r9, %r9                       /* byte offset        */
+
+.Lgroup:
+        leaq    (%rsi,%r9), %r10               /* base of current group */
+        cmpq    %r8, %r10
+        jae     .Ldone
+
+        vmovdqu (%r10), %ymm0                   /* x0..x3            */
+        vmovdqu 32(%r10), %ymm1                 /* x4..x7            */
+
+        /* ---- Stage 1 (k=2, j=1): (0,1)Asc (2,3)Desc (4,5)Asc (6,7)Desc ---- */
+        CSW     %ymm0, 0xB1, 0xC3
+        CSW     %ymm1, 0xB1, 0xC3
+
+        /* ---- Stage 2 (k=4, j=2): (0,2)Asc (1,3)Asc (4,6)Desc (5,7)Desc ---- */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0xF0
+
+        /* ---- Stage 3 (k=4, j=1): (0,1)Asc (2,3)Asc (4,5)Desc (6,7)Desc ---- */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0xCC
+
+        /* ---- Stage 4 (k=8, j=4): cross-register ASC (0,4)(1,5)(2,6)(3,7) -- */
+        vpcmpgtq %ymm1, %ymm0, %ymm11          /* mask = (ymm0 > ymm1)     */
+        vpand   %ymm11, %ymm0, %ymm12
+        vpandn  %ymm11, %ymm1, %ymm13
+        vpor    %ymm12, %ymm13, %ymm13          /* max                     */
+        vpandn  %ymm11, %ymm0, %ymm12
+        vpand   %ymm11, %ymm1, %ymm14
+        vpor    %ymm14, %ymm12, %ymm12          /* min                     */
+        vmovdqa %ymm12, %ymm0
+        vmovdqa %ymm13, %ymm1
+
+        /* ---- Stage 5 (k=8, j=2): (0,2)Asc (1,3)Asc (4,6)Asc (5,7)Asc ---- */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0x0F
+
+        /* ---- Stage 6 (k=8, j=1): (0,1)Asc (2,3)Asc (4,5)Asc (6,7)Asc ---- */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0x33
+
+        vmovdqu %ymm0, (%r10)
+        vmovdqu %ymm1, 32(%r10)
+
+        addq    $64, %r9
+        jmp     .Lgroup
+
+.Ldone:
+        ret
+        .size   sort8, .-sort8
+
+        .section .note.GNU-stack,"",@progbits
+```

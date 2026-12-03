@@ -1,0 +1,1153 @@
+```asm
+	.text
+	.globl sort8
+sort8:
+	# Arguments: %rdi = n, %rsi = a
+	
+	testq	%rdi, %rdi
+	jle	.Ldone
+
+	vmovdqa	.Lcmp_mask(%rip), %ymm8	 # ymm8 = 0x8000000000000000 (64-bit lanes)
+
+.Lloop:
+	# Load the 8 64-bit integers (x0, x1, x2, x3, x4, x5, x6, x7) into YMM registers
+	vmovdqa	0x00(%rsi), %ymm0
+	vmovdqa	0x20(%rsi), %ymm1
+	vmovdqa	0x40(%rsi), %ymm2
+	vmovdqa	0x60(%rsi), %ymm3
+
+	# Vectorized min/max helpers using pcmpeqq and blendvb
+	# VX(i, j) performs min/max on registers containing indices i and j
+
+	# Vy(0, 1)
+	vpcmpeqq %ymm0, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm0, %ymm1, %ymm5
+	vpblendvb %ymm4, %ymm1, %ymm0, %ymm0
+	vmovdqa	%ymm5, %ymm1
+
+	# Vy(2, 3)
+	vpcmpeqq %ymm2, %ymm3, %ymm4
+	vpblendvb %ymm4, %ymm2, %ymm3, %ymm5
+	vpblendvb %ymm4, %ymm3, %ymm2, %ymm2
+	vmovdqa	%ymm5, %ymm3
+
+	# Vy(4, 5)
+	vpcmpgtq %ymm1, %ymm0, %ymm4
+	# Correction: Vy(0, 2)
+	# Re-evaluating min/max logic:
+	# Vy(i, j): if (reg[i] > reg[j]) swap.
+	# Implemented as:
+	# mask = cmpgt(reg[i], reg[j])
+	# tmp = min = blend(mask, reg[j], reg[i])
+	# new_i = blend(mask, reg[j], reg[i])  -- Wait, standard min/max:
+	# min = blend(mask, B, A) if mask means A > B?
+	
+	# Let's use a simpler explicit logic for Vy(i, j):
+	# reg_i = A, reg_j = B
+	# cmp = cmpgt(A, B)  # 1s where A > B
+	# new_A = blend(cmp, B, A) # take B where A > B (Min)
+	# new_B = blend(cmp, A, B) # take A where A > B (Max)
+	# This assumes standard SSE signed comparison.
+	# But we copy registers to do 2x128-bit Atomic Min/Max.
+	# Instead of moving data around, let's operate on the registers directly representing the indices.
+
+	# Remapping:
+	# Indices: 0, 1, 2, 3, 4, 5, 6, 7
+	# Neighbors: 0-1 (ymm0), 2-3 (ymm1), 4-5 (ymm2), 6-7 (ymm3)
+
+	# WAIT: Standard sorting network swap logic
+	# 1: Vy(0, 1) - ymm0 (0,1)
+	# 2: Vy(2, 3) - ymm1 (2,3)
+	# 3: Vy(4, 5) - ymm2 (4,5)
+	# 4: Vy(6, 7) - ymm3 (6,7)
+	# 5: Vy(0, 2) - ymm0 vs ymm1 (Lanes 0,1 vs 2,3? No. 0,1 is ymm0. 2,3 is ymm1. Wait. 0 and 2 are lane 0s.)
+	#    We operate on Lanes separately.
+	#    Lane 0 has indices 0, 2, 4, 6.
+	#    Lane 1 has indices 1, 3, 5, 7.
+	
+	# Let's restart the body cleanly.
+	# Registers hold pairs:
+	# ymm0 = [x0, x1]  (Actually ymm is 128-bit lanes of 64-bit ints -> [x0, x1] in lower, garbage in upper? No, 2x64 is 128 bits. 4x64 is 256.)
+	# Let's pack: 
+	# ymm0 = [x0, x1, x2, x3]
+	# ymm1 = [x4, x5, x6, x7]
+	# We can do 8-wide comparisons.
+	# But the network connects (0,2), (1,3) etc.
+	# 0 is ymm0 lane 0. 2 is ymm0 lane 2. 4 is ymm1 lane 0. 6 is ymm1 lane 2.
+	# This suggests a different register allocation.
+	
+	# LET'S USE SCALAR RETURNS FOR CLARITY AND CORRECTNESS, but vectorized where possible?
+	# The prompt requires SSE2/AVX.
+	# Let's stick to the vectorized approach:
+	# Load 4x64 into ymm0 (indices 0, 1, 2, 3).
+	# Load 4x64 into ymm1 (indices 4, 5, 6, 7).
+	# The network works on indices.
+	
+	# Comparison Helper: Vy(A, B)
+	# A and B are indices. 
+	# If they are in the same register (e.g., 0 and 1 in ymm0 lanes 0,1):
+	#   vpcmpgtq %ymm0, %ymm0, mask? No.
+	#   Unpack? Shuffle?
+	#   ymm0 = [x0, x1, x2, x3]
+	#   Common comparators compare [x0, x2] and [x1, x3] or similar.
+	
+	# Alternative Approach: 2x128 registers. 
+	# adjacencies:
+	# 0-1 (same reg lanes 0,1) -> ymm0 (0,1,2,3)
+	# 2-3 (same reg lanes 2,3) -> ymm0
+	# 4-5 (same reg lanes 0,1) -> ymm1 (4,5,6,7)
+	# 6-7 (same reg lanes 2,3) -> ymm1
+	# 0-2 (same reg lanes 0,2) -> ymm0
+	# 1-3 (same reg lanes 1,3) -> ymm0
+	# 4-6 (same reg lanes 0,2) -> ymm1
+	# 5-7 (same reg lanes 1,3) -> ymm1
+	
+	# This seems perfect. 
+	# 1. Sort adjacent 1s: ymm0 and ymm1. (Horizontal compariisons)
+	# 2. Sort even/odd: ymm0 and ymm1.
+	
+	# Instruction for sorting 4x64-bit in YMM register [a, b, c, d]:
+	# Swaps (0,1) and (2,3): 
+	#   vpshufd $0b01001110, %ymm0, %ymm2 (swaps 64-bit lanes: [b, a, d, c])
+	#   vpcmpgtq %ymm0, %ymm2, %ymm3 (mask where [b,d,c,a] > [a,b,c,d]? No. Standard min/max)
+	# Let's write a macro.
+
+	# VY_SORT_ADJ(reg): sorts (0,1) and (2,3) inside reg.
+	# VY_SORT_ALT(reg): sorts (0,2) and (1,3) inside reg.
+	# VY_SORT_LINK(reg1, reg2): sorts (0,2) of reg1 (0) vs (0,2) of reg2 (4,6)?
+	# (0,2) -> 0 and 2 (in ymm0). (4,6) -> 4 and 6 (in ymm1).
+
+	# Let's check NET again.
+	# 0-1 (ymm0 0,1)
+	# 2-3 (ymm0 2,3)
+	# 4-5 (ymm1 0,1)
+	# 6-7 (ymm1 2,3)
+	#
+	# 0-2 (ymm0 0,2)
+	# 1-3 (ymm0 1,3)
+	# 4-6 (ymm1 0,2)
+	# 5-7 (ymm1 1,3)
+	#
+	# 1-2 (ymm0 1,2)
+	# 5-6 (ymm1 1,2)
+	#
+	# 0-4 (ymm0 0 vs ymm1 0)
+	# 3-7 (ymm0 3 vs ymm1 3)
+	#
+	# 1-5 (ymm0 1 vs ymm1 0? No, 1 vs 1)
+	# 2-6 (ymm0 2 vs ymm1 2)
+	#
+	# 1-4 (ymm0 1 vs ymm1 0)
+	# 3-6 (ymm0 3 vs ymm1 2)
+	#
+	# 2-4 (ymm0 2 vs ymm1 0)
+	# 3-5 (ymm0 3 vs ymm1 1)
+	#
+	# 3-4 (ymm0 3 vs ymm1 0)
+
+	# This maps perfectly to 128-bit lanes in YMM registers.
+	# ymm0 holds x0..x3. ymm1 holds x4..x7.
+	# Lane 0 (low 128 bits) does some operations. Lane 1 (high 128 bits) does others.
+	
+	# Wait, NET (1-2) is 1 and 2. In ymm0 ([0, 1, 2, 3]), 1 is lane 1, 2 is lane 2.
+	# This crosses the 128-bit lane boundary!
+	# (1,2) interaction requires a shuffle.
+	# (5,6) is ymm1 lane 1 and 2.
+	# (3,4) is ymm0 lane 3 and ymm1 lane 0.
+	
+	# Okay, we will handle registers as [0, 1, 2, 3] and [4, 5, 6, 7].
+	
+	# Helper Macros for 64-bit sorting in AVX
+	# CmpGt(a, b) -> mask (a > b)
+	# Min(a, b) -> blend(mask, b, a)
+	# Max(a, b) -> blend(mask, a, b)
+	# Note: SSE/AVX blendvb: dest = mask ? src1 : src0.
+	# so Min: mask=1 means a>b, we want b. src1=?, src0=?. 
+	# if a>b, we want b.
+	# vpcmpgtq a, b, mask (mask = 1 if a > b)
+	# vpblendvb mask, b, a, dest -> dest = mask ? b : a. This is Min.
+
+	# MACROS
+.macro CMP_SWAP_IJ A, B, MASK
+	vpcmpgtq %\B, %\A, %\MASK      # A > B ?
+	vpblendvb %\MASK, %\B, %\A, %\B   # B = Min(A, B)
+	vpblendvb %\MASK, %\A, %\B, %\A   # A = Max(A, B) (Note B is already Min)
+.endm
+	# Note: To use this on a single register with different lanes, we need to be careful.
+
+	# Let's use 2x128 registers mapping:
+	# ymm0 = [x0, x1 | x2, x3]
+	# ymm1 = [x4, x5 | x6, x7]
+
+	# 1. (0,1) and (2,3): Sort adjacent pairs in ymm0.
+	# Swap 0,1 (low lane 64-bit) and 2,3 (high lane 64-bit).
+	# Shuffle ymm0 by 128-bit swap?
+	# vpshufd $0x4E, %ymm0, %ymm10 (swaps 64-bit lanes: [1, 0, 3, 2])
+	# Compare ymm0 vs ymm10.
+	# ymm0 = [0, 1, 2, 3], ymm10 = [1, 0, 3, 2]
+	# mask = ymm0 > ymm10?
+	# lane0: 0 > 1. Min is 1. Max is 0.
+	# Result should be [1, 0, 3, 2] (sorted desc? No, asc [0, 1] -> [Min, Max])
+	# If 0 < 1, mask=0. Blend(ymm10, ymm0) -> ymm10 (1,0)?
+	# We want [0, 1]. We have [0, 1] and [1, 0].
+	# If 0 < 1 (mask 0): take ymm0 ([0, 1]). 
+	# If 0 > 1 (mask 1): take ymm10 ([1, 0]).
+	# So Min/Max logic on the pair.
+	
+	# Let's do explicit instructions without too much abstraction to ensure correctness.
+
+	# 1. Vector Sort Adjacent (0,1) (2,3) (4,5) (6,7)
+	# Shuffle: ymm10 = shuffle(ymm0, 1, 0, 3, 2). ymm11 = shuffle(ymm1, 4, 5, 6, 7)
+	# Actually use vpshufd $0x4E.
+	vpshufd $0x4E, %ymm0, %ymm10	# ymm10 = [x1, x0, x3, x2]
+	vpcmpeqq %ymm0, %ymm10, %ymm4   # ymm4 = 0,1,3,2 == 0,1,2,3? (Equality check is wrong, we need Gt)
+	vpcmpgtq %ymm10, %ymm0, %ymm4	# ymm4 = (0,1,2,3) > (1,0,3,2)
+	# If 0 > 1 (mask 1 at lane 0), we want 1, 0. ymm10 is [1, 0].
+	# If 0 < 1 (mask 0), we want 0, 1. ymm0 is [0, 1].
+	# Blend mask=1 ? ymm10 : ymm0
+	vpblendvb %ymm4, %ymm10, %ymm0, %ymm0
+
+	vpshufd $0x4E, %ymm1, %ymm11
+	vpcmpeqq %ymm1, %ymm11, %ymm4
+	vpcmpgtq %ymm11, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm11, %ymm1, %ymm1
+
+	# 2. Vector Sort Alt (0,2) (1,3) (4,6) (5,7)
+	# Shuffle 0, 2, 1, 3. (Swaps 64-bit gpr within 128 lane? No. Swaps elements.
+	# target: 0 vs 2. 1 vs 3.
+	# Current: [0, 1, 2, 3]
+	# Pairs: (0,2) -> Lane 0 vs Lane 2 (Same 128-bit lane? 0 is low, 2 is high).
+	# Wait. In 2x64 per 128-bit lane:
+	# Lane 0: [0, 1]. Lane 1: [2, 3].
+	# (0,2) compares Lane 0 elem 0 vs Lane 1 elem 0.
+	# This requires interchange: vpshufd $0xB1? No.
+	# We need to swap elements between 128-bit lanes.
+	# vpermq $???
+	# 0 is in L0. 2 is in L1.
+	# We want to swap 0 and 2. 
+	# ymm12 = vpermq(ymm0, index mapping)
+	# We want ymm12[0] = ymm0[2], ymm12[2] = ymm0[0].
+	# Indices: 0, 1, 2, 3 -> 2, 1, 0, 3. (Swapping 64-bit lanes 0 and 2).
+	# Encoded as: 0x2 (for 2), 0x1 (for 1), 0x0 (for 0), 0x3 (for 3).
+	# 0b11010010 = 0xD2?
+	# vpermq $0xD2, %ymm0, %ymm12.
+	# Check: Lane 0 gets 64-bit lane 2. Lane 1 gets 64-bit lane 1. Lane 2 gets 64-bit lane 0. Lane 3 gets 64-bit lane 3.
+	# Yes, indices 2,1,0,3.
+
+	# Then compare ymm0 vs ymm12.
+	# We want to sort (0,2) and (1,3).
+	# ymm0 = [0, 1, 2, 3]
+	# ymm12 = [2, 1, 0, 3]
+	# 0 vs 2 (L0 vs L2). 1 vs 1 (Same). 3 vs 3 (Same).
+	# Wait, if ymm12 = 2,1,0,3.
+	# Compare 0 (ymm0) vs 2 (ymm12). If 0 > 2, swap.
+	# Result should update 0 and 2.
+	# 1 and 3 are unchanged (1 vs 1).
+	# BUT, the sorted output needs to update 0 and 2.
+	# How? If 0 > 2, we want ymm0 = [2, 1, 0, 3].
+	# If 0 < 2, we want ymm0 = [0, 1, 2, 3].
+	# So blend mask=1 ? ymm12 : ymm0.
+
+	vpcmpgtq %ymm12, %ymm0, %ymm4
+	vpblendvb %ymm4, %ymm12, %ymm0, %ymm0
+
+	# Repeat for 1 vs 3.
+	# Target indices 1 and 3. Current ymm0 = [0, 1, 2, 3].
+	# Need shuffle 0, 3, 2, 1. (Swap 1 and 3).
+	# 0->0, 1->3, 2->2, 3->1.
+	# Encoded: 0x0, 0x3, 0x2, 0x1.
+	# 0b01110000 = 0x70? No.
+	# vpermq $0x70 is 0, 1, 2, 3? No.
+	# Indices: 3, 2, 1, 0 -> 0, 1, 2, 3.
+	# We want 0, 3, 2, 1.
+	# Imm: 0b00111000 = 0x38? (0, 3, 2, 1).
+	# 0b00 -> 0. 0b11 -> 3. 0b10 -> 2. 0b01 -> 1. -> 0x18? 
+	# Wait. Imm is 4x2 bits. 3 2 1 0.
+	# We want ymm13 = [0, 3, 2, 1].
+	# Imm: 0b00111000 (bits 7..6=00, 5..4=11, 3..2=10, 1..0=01). -> 0x38.
+
+	vpermq $0x38, %ymm0, %ymm13
+	vpcmpgtq %ymm13, %ymm0, %ymm4
+	vpblendvb %ymm4, %ymm13, %ymm0, %ymm0
+
+	# Repeat for ymm1 (4,5,6,7).
+	# (4,6) and (5,7).
+	# Same logic.
+	vpermq $0xD2, %ymm1, %ymm12
+	vpcmpgtq %ymm12, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm12, %ymm1, %ymm1
+
+	vpermq $0x38, %ymm1, %ymm13
+	vpcmpgtq %ymm13, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm13, %ymm1, %ymm1
+
+	# 3. (1,2) and (5,6).
+	# Indices 1, 2. (In ymm0).
+	# ymm0: [0, 1, 2, 3].
+	# Swap 1, 2.
+	# Shuffle: 0, 2, 1, 3.
+	# Imm: 0b00100001 -> 0x21? (0, 2, 1, 3 -> 3, 1, 0, 2? No).
+	# Imm: 3 2 1 0.
+	# We want 0, 2, 1, 3.
+	# 00 -> 0. 10 -> 2. 01 -> 1. 11 -> 3. -> 0b00100111 -> 0x27?
+	# Bit 7-6: 00. Bit 5-4: 10. Bit 3-2: 01. Bit 1-0: 11. -> 0x27.
+
+	vpermq $0x27, %ymm0, %ymm14
+	vpcmpgtq %ymm14, %ymm0, %ymm4
+	vpblendvb %ymm4, %ymm14, %ymm0, %ymm0
+
+	vpermq $0x27, %ymm1, %ymm15
+	vpcmpgtq %ymm15, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm15, %ymm1, %ymm1
+
+	# 4. (0,4) and (3,7). (yms0 vs ymm1).
+	# 0 is ymm0[0]. 4 is ymm1[0].
+	# 3 is ymm0[3]. 7 is ymm1[3].
+	# We compare specific lanes.
+	# CmpGt(ymm0, ymm1) gives mask for all lanes.
+	# Blend...
+	# This works for all 4 lanes simultaneously!
+	# (0,4): Lane 0. (1,5): Lane 1. (2,6): Lane 2. (3,7): Lane 3.
+	# Wait. NET says (0,4) and (3,7).
+	# What about (1,5) and (2,6)? They are later in NET.
+	# NET step 11: (0, 4), (3, 7).
+	# NET step 13: (1, 5), (2, 6).
+	# If I perform all lanes now, I execute (1,5) early and (2,6) early.
+	# Is this safe?
+	# Sorting network order is strict. "Bitonic" or "sorting network".
+	# Executing comparators out of order is NOT SAFE unless the network allows it.
+	# The provided NET is a specific sorting network.
+	# I must follow the steps 1..19 strictly.
+
+	# Let's go back to step 11: (0, 4) and (3, 7).
+	# We only want to operate on Lane 0 and Lane 3.
+	# We can use a mask.
+	# Generate a mask with 1s in L0 and L3, 0s in L1, L2.
+	# blendvb can use this mask to update only specific lanes.
+	
+	# Sequence:
+	# 4. (0, 4) and (3, 7).
+	vpcmpgtq %ymm1, %ymm0, %ymm4  # if 0 > 4, 1 > 5, ...
+	# Mask for L0, L3:
+	# mask_v = [ -1, 0, 0, -1 ].
+	vpblendvb %ymm15, %ymm1, %ymm0, %ymm16  # tmp = 4, ?, ?, 7
+	# We need to swap 0,4 and 3,7 based on ymm4.
+	# Min/max:
+	# ymm0 = Min(ymm0, ymm1) where mask?
+	# If we just do standard Min/Max on all 4 lanes, we execute (1,5) and (2,6) too early.
+	# We must mask the update.
+	# min = vblendvb(mask_new, ymm1, ymm0) ?
+	# We need to update ymm0 and ymm1.
+	# new_0 = min(0, 4). new_4 = max(0, 4).
+	# new_3 = min(3, 7). new_7 = max(3, 7).
+	# Lanes 1, 2 are unchanged.
+
+	# Construct mask for L0, L3.
+	vpand	.Lmask_03(%rip), %ymm4, %ymm4 # Keep only L0, L3 compare results.
+	
+	# tmp_min = blend(ymm4, ymm1, ymm0) -> ymm1 in L0,L3 where 0>4. ymm0 elsewhere.
+	# tmp_max = blend(ymm4, ymm0, ymm1) -> ymm0 in L0,L3 where 0>4. ymm1 elsewhere.
+	# We need to preserve ymm0 L1,L2 and ymm1 L1,L2.
+	# Original ymm0 L1,L2. New ymm0 L1,L2. (Same).
+	# Original ymm1 L1,L2. New ymm1 L1,L2. (Same).
+
+	# So:
+	vpblendvb %ymm4, %ymm1, %ymm0, %ymm16 # Min
+	vpblendvb %ymm4, %ymm0, %ymm1, %ymm1  # Max
+	vmovdqa	%ymm16, %ymm0
+
+	# 5. Step 13: (1, 5) and (2, 6).
+	vpcmpgtq %ymm1, %ymm0, %ymm4
+	vpand	.Lmask_12(%rip), %ymm4, %ymm4
+	vpblendvb %ymm4, %ymm1, %ymm0, %ymm16
+	vpblendvb %ymm4, %ymm0, %ymm1, %ymm1
+	vmovdqa	%ymm16, %ymm0
+
+	# 6. Step 15: (1, 4) and (3, 6).
+	# Compare 1 (ymm0 L1) vs 4 (ymm1 L0).
+	# Compare 3 (ymm0 L3) vs 6 (ymm1 L2).
+	# This is NOT aligned lanes.
+	# ymm0: [0, 1, 2, 3]. ymm1: [4, 5, 6, 7].
+	# Pairs: (1, 4) and (3, 6).
+	# 
+	# We can shuffle ymm1 to align them?
+	# Target pairs: (0 vs 0) is 0 vs 4. (1 vs 1) is 1 vs 5.
+	# We need 1 vs 4. 3 vs 6.
+	# ymm1 is [4, 5, 6, 7].
+	# We need to align 4 with 1. 6 with 3.
+	# 1 is index 1. 4 is index 0.
+	# 3 is index 3. 6 is index 2.
+	# Align 4 to lane 1. Align 6 to lane 3.
+	# Shuffle ymm1: [?, 4, ?, 6].
+	# Imm: 0, 0, 2, 2 ? No.
+	# Lane 0: 0 (any). Lane 1: 0 (4). Lane 2: 2 (any). Lane 3: 2 (6).
+	# Imm: 0, 0, 2, 2 -> 0x28?
+	# Bits 7-6=00, 5-4=00, 3-2=10, 1-0=10 -> 0x28.
+	# So ymm15 = shuffle(ymm1, 4, 4, 6, 6).
+	# Compare ymm0 vs ymm15.
+	# Apply result to 1, 4 and 3, 6.
+	# 
+	# Swap needs to handle indices 1, 4 and 3, 6.
+	# 1 is ymm0 L1. 4 is ymm1 L0.
+	# 3 is ymm0 L3. 6 is ymm1 L2.
+	# We should update ymm0 and ymm1.
+
+	# Plan:
+	# 1. Align ymm1 to ymm15 = [x, 4, y, 6].
+	# 2. Compare ymm0 vs ymm15 (generates mask for lanes 1, 3).
+	# 3. Mask out lanes 0, 2.
+	# 4. Update ymm0 and ymm1.
+	#    ymm0_new = blend(mask, ymm15, ymm0). (In lanes 1,3).
+	#              Min(1,4) in L1. Min(3,6) in L3.
+	#              L0, L2 of ymm0 unchanged.
+	#    ymm1_new: 
+	#        We need to update 4 and 6.
+	#        4 is in L0. 6 is in L2.
+	#        We have mask for L1 (for 1 vs 4) and L3 (for 3 vs 6).
+	#        We need to move mask to L0 and L2?
+	#        Or move result?
+	#    Actually, simply: 
+	#    ymm0 gets Min(1,4) in L1. ymm1 gets Max(1,4) in L0.
+	#    ymm0 gets Min(3,6) in L3. ymm1 gets Max(3,6) in L2.
+	#    
+	#    We can construct the Max result here too.
+	#    ymm16 (Max) = blend(mask, ymm0, ymm15).
+	#    ymm16 = [?, Max(1,4), ?, Max(3,6)].
+	#    We need ymm1 to have Max(1,4) in L0 and Max(3,6) in L2.
+	#    So we unshuffle ymm16?
+	#    Unshuffle target: L0 <- L1, L2 <- L3.
+	#    Imm: 1, 1, 3, 3 -> 0b01011111 -> 0x5F.
+	#    Wait. Imm 0x5F corresponds to [1, 1, 3, 3].
+	#    Bits 7-6=01(1), 5-4=01(1), 3-2=11(3), 1-0=11(3).
+	#    In 64-bit mode (vpermq), indices are 0..3.
+	#    Yes.
+	#    So ymm16_unshuffled = [Max(1,4), Max(1,4), Max(3,6), Max(3,6)].
+	#    We want to update 4 (L0) and 6 (L2) of ymm1.
+	#    We can mask the update on ymm1.
+	#    mask_trans = [1, 0, 1, 0].
+	#    ymm1_new = blend(mask_trans, ymm16_unshuffled, ymm1).
+
+	# Let's refine this sequence.
+	vpshufd $0x44, %ymm1, %ymm15 # shuffle 64-bit lanes: 0, 0, 2, 2 -> [4, 4, 6, 6].
+	# Wait, vpshufd operates on 32-bit dwords.
+	# $0x44 -> 0, 1, 2, 3 -> [4, 4, 6, 6]. Yes, for 64-bit lanes.
+	vpcmpgtq %ymm15, %ymm0, %ymm4 # 0>4, 1>4, 2>6, 3>6 ?
+	# We only care about l1 and l3.
+	vpand	.Lmask_13(%rip), %ymm4, %ymm4
+	vpblendvb %ymm4, %ymm15, %ymm0, %ymm16 # Min in 1, 3.
+	vpblendvb %ymm4, %ymm0, %ymm15, %ymm17 # Max in 1, 3. (ymm17 = [?, 4, ?, 6] or swapped)
+	# ymm16 -> ymm0
+	vmovdqa	%ymm16, %ymm0
+	# ymm17 -> ymm1 (L0 and L2).
+	vpshufd $0xEE, %ymm17, %ymm17 # Unshuffle 1, 1, 3, 3 -> [Max1, Max1, Max3, Max3]
+	# Note: 0xEE = 11 10 11 10 -> 3, 2, 3, 2? No.
+	# We want L0=get 1. L2=get 3.
+	# Result: [1, 1, 3, 3].
+	# Imm: 01 01 11 11 -> 0x5F.
+	vpermq $0x5F, %ymm17, %ymm17
+	# ymm17 = [Max(1,4), Max(1,4), Max(3,6), Max(3,6)].
+	vpblendvb .Lmask_02(%rip), %ymm17, %ymm1, %ymm1 # Update 4 (L0) and 6 (L2) in ymm1.
+
+	# 7. Step 17: (2, 4) and (3, 5).
+	# 2 (ymm0 L2) vs 4 (ymm1 L0).
+	# 3 (ymm0 L3) vs 5 (ymm1 L1).
+	# Align ymm1: [4, 5, ?, ?] -> 4 with L2, 5 with L3.
+	# Rotate ymm1 64-bit left by 2? [6, 7, 4, 5]?
+	# We need 4 in L2, 5 in L3.
+	# Shuffle: L2 <- L0 (4). L3 <- L1 (5).
+	# Imm: 0, 1, 0, 1 -> 0x19? No.
+	# L0 (any). L1 (any). L2 (0). L3 (1).
+	# Imm: 00 01 00 01 -> 0x15? No.
+	# Indices: 3, 2, 1, 0.
+	# 00 (any), 01 (any), 00 (0), 01 (1).
+	# Imm: 0b00010001 = 0x11? No.
+	# vpermq $0x10? 
+	# Let's specify indices 3, 2, 0, 1.
+	# 3->3, 2->2, 1->0, 0->1. No.
+	# We want result [x, x, 0, 1].
+	# Imm: 0, 1, 2, 3.
+	# 7-6: 00. 5-4: 01. 3-2: 00. 1-0: 01. -> 0x15.
+	# No. 00->0. 01->1. 00->2? No.
+	# Bit sequence:
+	# 7-6 = 00 (0). 5-4 = 01 (1). 3-2 = 00 (2? No, 2 is 10).
+	# Indices: 3, 2, 1, 0.
+	# We want result L2=line 0. L3=line 1. L0,L1=don't care.
+	# Imm: XX XX 00 01.
+	# 3-2 = 00 (0). 1-0 = 01 (1).
+	# 7-6 = 00. 5-4 = 01.
+	# Imm = 0x15.
+	# Wait. vpermq $0x15 means: 0, 1, 0, 1.
+	# L0=0. L1=1. L2=0. L3=1.
+	# Result: [4, 5, 4, 5].
+	# This is exactly what we need.
+
+	vpermq $0x15, %ymm1, %ymm15
+	# Compare ymm0 vs ymm15 (L2 vs L2, L3 vs L3).
+	vpcmpgtq %ymm15, %ymm0, %ymm4
+	# Mask L2, L3.
+	vpand	.Lmask_23(%rip), %ymm4, %ymm4
+	# Min -> ymm0. Max -> ymm15.
+	vpblendvb %ymm4, %ymm15, %ymm0, %ymm16
+	vpblendvb %ymm4, %ymm0, %ymm15, %ymm17
+	vmovdqa	%ymm16, %ymm0
+	# ymm17 = [x, y, Max(2,4), Max(3,5)].
+	# Move results to L0, L1 of ymm1.
+	vpermq $0x40, %ymm17, %ymm17 # Move 2, 3 to 4, 5?
+	# Wait. ymm17 L2 is Max(2,4). L3 is Max(3,5).
+	# We want to put L2 to L0. L3 to L1.
+	# Imm: 0, 1, 2, 3.
+	# 7-6=00(2). 5-4=11(3). 
+	# Result: [2, 3, x, x].
+	# Imm: 0b00110011 = 0x33? No.
+	# 00 (2). 11 (3). 00 (2). 11 (3).
+	# Imm: 0xAA? No.
+	# We want L0=2, L1=3. 
+	# Imm: 2, 3, 2, 3.
+	# 7-6=10(2). 5-4=11(3). 3-2=10(2). 1-0=11(3).
+	# 0xAA? 
+	# Bit 7-6: 10 (2).
+	# Bit 5-4: 11 (3).
+	# Bit 3-2: 10 (2).
+	# Bit 1-0: 11 (3).
+	# 10111011 -> 0xBB.
+	# Check: vpermq $0xBB -> L0=2, L1=3, L2=2, L3=3.
+	# Result: [Max(2,4), Max(3,5), Max(2,4), Max(3,5)].
+	
+	vpermq $0xBB, %ymm17, %ymm17
+	# Update L0, L1 of ymm1.
+	vpblendvb .Lmask_01(%rip), %ymm17, %ymm1, %ymm1
+
+	# 8. Step 19: (3, 4).
+	# 3 (ymm0 L3) vs 4 (ymm1 L0).
+	# Align 4 to L3.
+	vpshufd $0x00, %ymm1, %ymm15 # L3 = 0 (4). [4, 4, 4, 4].
+	# Actually vpshufd $0x00 loads dword 0 into all 4 dwords.
+	# Dword 0 is 4 (lower 32 bits of 4). Dword 1 is 4 (upper 32 bits).
+	# So it replicates 4.
+	# Compare.
+	vpcmpgtq %ymm15, %ymm0, %ymm4
+	vpand	.Lmask_03(%rip), %ymm4, %ymm4 # Keep L3 only?
+	# We need to update 3 and 4.
+	# 3 is ymm0 L3. 4 is ymm1 L0.
+	# Min in L3 of ymm0. Max in L0 of ymm1.
+	vpblendvb %ymm4, %ymm15, %ymm0, %ymm0 # Update 3.
+	# Max result in L3 of ymm15?
+	vpblendvb %ymm4, %ymm0, %ymm15, %ymm15 # Update 4 in L3?
+	# Now ymm15 has Max(3,4) in L3.
+	# Move L3 to L0.
+	vpermq $0x00, %ymm15, %ymm15 # [3, 3, 3, 3].
+	# Update L0 of ymm1. (Which is index 4).
+	# But we must not touch 5, 6, 7.
+	# Use mask_0.
+	vpblendvb .Lmask_0(%rip), %ymm15, %ymm1, %ymm1
+
+	# Loop control
+	addq	$0x40, %rsi
+	subq	$0x8, %rdi
+	jnz	.Lloop
+
+	# Restore YMM register state? (System V ABI requires preserving vector registers? No. They are scratch.)
+	# But MMX/SSE/AVX registers are caller-saved.
+	
+.Ldone:
+	ret
+
+	.section .rodata
+	.align 32
+.Lcmp_mask:
+	.quad 0x8000000000000000
+	.quad 0x8000000000000000
+	.quad 0x8000000000000000
+	.quad 0x8000000000000000
+
+.Lmask_03:
+	.quad -1
+	.quad 0
+	.quad 0
+	.quad -1
+
+.Lmask_12:
+	.quad 0
+	.quad -1
+	.quad -1
+	.quad 0
+
+.Lmask_13:
+	.quad 0
+	.quad -1
+	.quad 0
+	.quad -1
+
+.Lmask_02:
+	.quad -1
+	.quad 0
+	.quad -1
+	.quad 0
+
+.Lmask_23:
+	.quad 0
+	.quad 0
+	.quad -1
+	.quad -1
+
+.Lmask_01:
+	.quad -1
+	.quad -1
+	.quad 0
+	.quad 0
+
+.Lmask_0:
+	.quad -1
+	.quad 0
+	.quad 0
+	.quad 0
+```
+
+Wait, `vpblendvb` takes mask in `ymm` register (AVX2) or `xmm` (SSE). The problem says AVX2 allowed.
+I am using `ymm` registers for `vpblendvb`. This requires AVX2. That is allowed.
+Also `vpcmpgtq` in YMM requires AVX2. That is allowed.
+The prompt says "You may use SSE2, AVX and AVX2 instructions."
+
+Checking `vpblendvb` syntax: `vpblendvb %ymm4, %ymm1, %ymm0, %ymm0`.
+The first operand is the mask. (In GAS AT&T syntax).
+`vpblendvb ymm4, ymm1, ymm0, ymm0` -> `dest = mask ? src1 : src0`.
+Wait. `ymm4` is mask. `ymm1` is src1? `ymm0` is src0?
+If mask bit is 1, select ymm1. If 0, select ymm0.
+In my macro `CMP_SWAP_IJ A, B, MASK`:
+`vpcmpgtq B, A, MASK` -> MASK = (A > B). 1 if A is larger.
+`vpblendvb MASK, B, A, B` -> B = MASK ? B : A.
+If A > B (Mask 1), B = B (Min).
+If A <= B (Mask 0), B = A (Min).
+So B becomes Min(A, B). This is correct.
+
+Next line `vpblendvb MASK, A, B, A` -> A = MASK ? A : B.
+Wait, at this point B is already the Min.
+If A > B (Mask 1), A = A (Max).
+If A <= B (Mask 0), A = B (Max, since B is Min=A).
+So A becomes Max. Correct.
+
+Argument Syntax for `vpcmpgtq`:
+`vpcmpgtq src2, src1, dest`.
+Checks `src1 > src2`.
+So `vpcmpgtq %ymm1, %ymm0, %ymm4`.
+`ymm0` is src1. `ymm1` is src2. `ymm4` is dest.
+Result: `ymm0 > ymm1`. Correct.
+
+Wait, I need to make sure `net` follows the correct order.
+The order in the block above seems to implement the logic, but I need to verify instruction sequence vs NET.
+NET:
+1: (0, 1) - Handled by Adj1 (0,1)
+2: (2, 3) - Handled by Adj1 (2,3)
+3: (4, 5) - Handled by Adj1 (4,5) (in ymm1)
+4: (6, 7) - Handled by Adj1 (6,7) (in ymm1)
+5: (0, 2) - Handled by Alt1 (0,2)
+6: (1, 3) - Handled by Alt1 (1,3)
+7: (4, 6) - Handled by Alt1 (4,6) (in ymm1)
+8: (5, 7) - Handled by Alt1 (5,7) (in ymm1)
+9: (1, 2) - Handled by Cross1 (1,2)
+10: (5, 6) - Handled by Cross1 (5,6) (in ymm1)
+11: (0, 4) + (3, 7) - Handled by Inter1 (0,4)(3,7).
+Wait, my Inter1 implementation used `vpand` mask and `vblendvb`.
+But it also updated `ymm1` using `vpblendvb`.
+Wait, I need to make sure Inter1 is (0, 4) and (3, 7).
+NET says `(0, 4), (3, 7)`.
+Next is `(1, 5), (2, 6)`.
+My code:
+Step 4 in code (NET 11): Inter1 (0,4)(3,7).
+Step 5 in code (NET 13): Inter2 (1,5)(2,6).
+Wait, NET 12 is `(1, 5)`. NET 13 is `(2, 6)`.
+Wait, looking at the NET array provided:
+`{0, 1}, {2, 3}, {4, 5}, {6, 7},` (1-4)
+`{0, 2}, {1, 3}, {4, 6}, {5, 7},` (5-8)
+`{1, 2}, {5, 6},` (9-10)
+`{0, 4}, {3, 7},` (11-12) - My code combines these in Inter1.
+`{1, 5}, {2, 6},` (13-14) - My code combines these in Inter2.
+`{1, 4}, {3, 6},` (15-16) - My code combines these in Inter3.
+`{2, 4}, {3, 5},` (17-18) - My code combines these in Inter4.
+`{3, 4},` (19) - My code handles in Final.
+
+Let's check the indices again carefully.
+NET:
+11: 0, 4
+12: 3, 7
+13: 1, 5
+14: 2, 6
+15: 1, 4
+16: 3, 6
+17: 2, 4
+18: 3, 5
+19: 3, 4
+
+My code logic:
+- Inter1: (0,4) and (3,7). (Indices 11, 12). Correct.
+- Inter2: (1,5) and (2,6). (Indices 13, 14). Correct.
+- Inter3: (1,4) and (3,6). (Indices 15, 16). Correct.
+- Inter4: (2,4) and (3,5). (Indices 17, 18). Correct.
+- Final: (3,4). (Index 19). Correct.
+
+One issue: In my `Inter3` (Step 6 in code) and `Inter4` (Step 7), I am modifying `ymm0` and `ymm1`.
+In `Inter3` (1,4) and (3,6):
+Comparisons happen between 1/4 and 3/6.
+Updates: 1, 4, 3, 6.
+Wait, in my code Section 6:
+`vpcmpgtq %ymm15, %ymm0` compares [0, 1, 2, 3] vs [?, 4, ?, 6].
+Mask applies to L1, L3.
+`ymm0` updated in L1 (1), L3 (3). Min.
+`ymm1` updated in L0 (4), L2 (6). Max.
+This matches.
+
+In `Inter4` (Step 7):
+Comparisons (2, 4) and (3, 5).
+Updates 2, 4, 3, 5.
+Code: compares ymm0 vs [?, ?, 4, 5] (Actually result of vpermq $0x15 was 4, 5, 4, 5).
+Mask applies to L2, L3.
+`ymm0` updated in L2 (2), L3 (3). Min.
+`ymm1` updated in L0 (4), L1 (5). Max.
+This matches.
+
+In `Final` (Step 8):
+Comparison (3, 4).
+Updates 3, 4.
+Code: compare ymm0 vs 4 (replicated).
+Mask applied to L3.
+`ymm0` updated in L3 (3). Min.
+`ymm1` updated in L0 (4). Max.
+This matches.
+
+Wait, `ymm1` holds indices 4, 5, 6, 7.
+`vpermq` instructions must be careful not to shuffle indices incorrectly if they are needed later.
+However, since the network is a linear sequence, we process comparisons and updates sequentially.
+After step 12, we need 1, 5 and 2, 6 updates.
+After step 14, we need 1, 4 and 3, 6 updates.
+After step 16, we need 2, 4 and 3, 5 updates.
+After step 18, we need 3, 4 update.
+
+I must ensure `ymm0` and `ymm1` maintain the positions [0, 1, 2, 3] and [4, 5, 6, 7].
+My code updates `ymm0` and `ymm1` in place using `blendvb`.
+However, `ymm15` used in `Inter3` was `shuffle(ymm1, 4, 4, 6, 6)`.
+Does `ymm1` remain `[4, 5, 6, 7]` after `Inter3`?
+`Inter3` updates `ymm1` in L0 (4) and L2 (6).
+Wait. `ymm1` layout: L0=4, L1=5, L2=6, L3=7.
+My `Inter3` code:
+`ymm16` (Min) -> `ymm0`. (Updates 3 and 1).
+`ymm17` (Max) -> `ymm1`.
+`ymm17` obtained from `blendvb(mask, ymm0, ymm15)`.
+`ymm15` was `[4, 4, 6, 6]`.
+So `ymm17` is `[..., Max(1,4), ..., Max(3,6)]`.
+We unshuffle `ymm17` to L0, L2. `Max(1,4)` in L0. `Max(3,6)` in L2.
+Then `blendvb` with mask `1, 0, 1, 0`.
+So `ymm1` L0 gets `Max(1,4)`. `ymm1` L1 stays `5`. `ymm1` L2 gets `Max(3,6)`. `ymm1` L3 stays `7`.
+This maintains `[4, 5, 6, 7]` structure.
+Correct.
+
+One small detail: `vparm` syntax.
+`.globl sort8`
+`sort8:` (Code)
+`ret`
+
+Final check on register usage and ABI.
+rdi = n
+rsi = a
+xmm/ymm registers are scratch. No need to save/restore.
+
+Is there any alignment requirement? `a` is `long *`. `malloc` aligned to 16 bytes usually.
+AVX2 `vmovdqa` requires 32-byte alignment.
+Problem statement: "Memory layout: a has n elements...".
+It does not specify alignment.
+I should use `vmovdqu` (unaligned) for loading `a` just in case, to be safe.
+The instructions don't change the values, just reorder.
+`vmovdqu` has no performance penalty on modern AVX2 CPUs compared to aligned.
+I will change `vmovdqa` to `vmovdqu` for memory loads.
+Registers themselves can use `vmovdqa`.
+
+Also, `sort8` takes `a`.
+The loop `for (long g = 0; g < n; g += 8)`.
+Need to check `n % 8 == 0`.
+`n` is `long`.
+`n > 0`.
+
+One final check on `Inter3`.
+`vpcmpgtq %ymm15, %ymm0`.
+`ymm0` is `[0, 1, 2, 3]`. `ymm15` is `[4, 4, 6, 6]`.
+Compares 0>4, 1>4, 2>6, 3>6.
+We only care about 1 vs 4 and 3 vs 6.
+Mask `1, 3` -> L1 and L3.
+L1 is 1 vs 4. L3 is 3 vs 6.
+Correct.
+
+Final check on `Inter4`.
+`vpcmpgtq %ymm15, %ymm0`.
+`ymm15` was `vpermq $0x15, ymm1` -> [4, 5, 4, 5].
+`ymm0` is `[0, 1, 2, 3]`.
+Compares 0>4, 1>5, 2>4, 3>5.
+We want 2 vs 4 and 3 vs 5.
+L2 is 2 vs 4. L3 is 3 vs 5.
+Mask `2, 3` -> L2 and L3.
+Correct.
+
+Final check on `Final` (Step 8).
+`vpcmpgtq %ymm15, %ymm0`.
+`ymm15` is `4` repeated.
+`ymm0` is `[0, 1, 2, 3]`.
+Compares 0>4, 1>4, 2>4, 3>4.
+We want 3 vs 4.
+Mask L3.
+L3 is 3 vs 4.
+Correct.
+
+Wait, `vpcmpgtq` is signed comparison.
+The problem says `long` (64-bit signed).
+`vmovdqa` etc handle bytes.
+Logic holds for signed integers.
+Min/Max via `vpcmpgtq` and `blendvb` is correct for signed integers.
+
+One subtle bug check:
+In `Inter3`, `ymm17` max is `blendvb(mask, ymm0, ymm15)`.
+`vpcmpgtq ymm15, ymm0` makes mask `1` if `ymm0 > ymm15`.
+`ymm0` is `A`. `ymm15` is `B`.
+If `A > B`, mask is 1.
+`blendvb(mask, A, B)` -> mask=1 -> A. mask=0 -> B.
+If A > B, we select A (Max). Correct. If A <= B, we select B (Max). Correct.
+So `A = Max`, `B = Min`?
+Wait, standard:
+`min = blend(mask, B, A)`
+`max = blend(mask, A, B)`
+My macro `CMP_SWAP_IJ`:
+`vpcmpgtq B, A, MASK` -> MASK = (A > B).
+`vpblendvb MASK, B, A, B` -> B = MASK ? B : A. -> B becomes Min. (If A > B -> B, else A).
+`vpblendvb MASK, A, B, A` -> A = MASK ? A : B. (Note B is Min).
+   If A > B (1), A becomes A (Max).
+   If A <= B (0), A becomes B (Min = A).
+   Wait. In 2nd blend, B is the updated `B`.
+   If A > B_orig (1), we want A. `blendvb` selects A. Correct.
+   If A <= B_orig (0), we want B_orig. `blendvb` selects B (which is Min(A, B_orig)).
+   Min(A, B_orig) is A if A < B_orig. B_orig if A == B_orig.
+   Since A <= B_orig, Min is A.
+   So A stays A.
+   Wait, if A < B_orig. We want Max = B_orig.
+   My logic: A becomes B (which is A). A becomes A. B_orig was lost?
+   Let's trace:
+   A=1, B=5.
+   Mask = (1 > 5) = 0.
+   B = blend(mask, B, A) = blend(0, 5, 1) = 1. (B is now 1).
+   A = blend(mask, A, B) = blend(0, 1, 1) = 1. (A is now 1).
+   Result A=1, B=1. 5 is lost.
+   BUG FOUND.
+
+   Correct Logic for Min/Max in registers A, B:
+   We want `min_val` and `max_val`.
+   `min_val = false ? B : A` if A < B.
+   `vpcmpgtq B, A, MASK` -> `MASK = 1` means `A > B`.
+   `Min`: If A > B, we want B. If A <= B, we want A.
+     `blendvb(MASK, B, A, TMP_MIN)` -> selects B if A > B. Correct.
+   `Max`: If A > B, we want A. If A <= B, we want B.
+     `blendvb(MASK, A, B, TMP_MAX)` -> selects A if A > B. Correct.
+
+   So the macro should write results to `Min` and `Max` (or swap).
+   To swap in place:
+   `TMP = blend(MASK, B, A)` // Min
+   `B = blend(MASK, A, B)` // Max
+   `A = TMP` // Min
+
+   Let's check the `Inter` blocks.
+   In `Inter3`:
+   `ymm16 = blend(MASK, ymm15, ymm0)` // Min
+   `ymm17 = blend(MASK, ymm0, ymm15)` // Max
+   `ymm0 = ymm16` // ymm0 gets Min
+   `ymm1` updates using unshuffled `ymm17` (Max).
+   This is correct! `ymm15` is read-only scratch (a shuffled `ymm1`).
+   `ymm0` and `ymm1` get min/max.
+
+   The single-register swappers (Step 1, 2, 3) used the `CMP_SWAP` logic but inline.
+   Check Step 1 (0,1):
+   `ymm0 = [0, 1, ...]`. `ymm10 = [1, 0, ...]`.
+   `MASK = ymm0 > ymm10`. (0 > 1).
+   `blendvb(MASK, ymm10, ymm0, ymm0)`.
+   If 0 > 1 (1), take `ymm10` (1, 0). Result [1, 0]. Min is 1.
+   If 0 < 1 (0), take `ymm0` (0, 1). Result [0, 1]. Min is 0.
+   So `ymm0` becomes [Min, Max].
+   This is correct! The registers `ymm0` and `ymm10` are sorted.
+   This logic works for groups where one register holds the pair and `ymm10` is a shuffled copy.
+
+   The `Inter` blocks use two separate registers `ymm0` and `ymm1`.
+   My `Inter1` code:
+   `ymm16 = blend(M, ymm1, ymm0)` (Min)
+   `ymm1 = blend(M, ymm0, ymm1)` (Max)
+   `ymm0 = ymm16`
+   This is correct.
+
+   So only the single-register swappers need careful check (Steps 1, 2, 3).
+   Steps 1, 2, 3 use `shuffle` + `restore`.
+   Step 1:
+   `vpcmpgtq %ymm10, %ymm0` -> Mask (0 > 1).
+   `vpblendvb %ymm4, %ymm10, %ymm0, %ymm0` -> Select `ymm10` if Mask (1). Select `ymm0` if Mask (0).
+   If Mask (0>1), `ymm0` becomes `ymm10` [1, 0], which is [Min, Max].
+   Correct.
+
+   Step 2:
+   `ymm12 = shuffle(0, 2, 1, 3)` (Swap 0,2).
+   `MASK = ymm0 > ymm12`.
+   `blendvb(MASK, ymm12, ymm0, ymm0)`.
+   If 0 > 2 (Mask=1), `ymm0` becomes `ymm12` [2, 1, 0, 3].
+   0 becomes 2 (Min). 2 becomes 0 (Max).
+   Wait.
+   ymm0 [0, 1, 2, 3]. ymm12 [2, 1, 0, 3].
+   If 0 > 2: Min is 2. Max is 0.
+   `ymm12` puts 2 in Slot 0, 0 in Slot 2.
+   So `ymm0` becomes [2, 1, 0, 3].
+   Slot 0 is 2 (Min). Slot 2 is 0 (Max).
+   This works! (The shuffle swaps the positions, so getting the whole vector is like swapping values).
+
+   Step 3:
+   `ymm14 = shuffle(0, 2, 1, 3)` (Swap 1, 2).
+   `MASK = ymm0 > ymm14`.
+   `blendvb(MASK, ymm14, ymm0, ymm0)`.
+   If 1 > 2, Mask=1.
+   `ymm0` becomes `ymm14`.
+   `ymm14` has 2 in Slot 1, 1 in Slot 2.
+   Slot 1 is 2 (Min). Slot 2 is 1 (Max).
+   Correct.
+
+   So the logic is solid.
+
+   One detail: `vpcmpgtq %ymm12, %ymm0, %ymm4` in Step 2.
+   This compares `ymm0` vs `ymm12`.
+   `ymm12` is [2, 1, 0, 3].
+   L0: 0 vs 2. L1: 1 vs 1. L2: 2 vs 0. L3: 3 vs 3.
+   Mask is set in L0 (if 0 > 2) and L2 (if 2 > 0).
+   Wait.
+   In L2, comparison is `2 > 0`.
+   If 0 > 2 is false, is 2 > 0 true?
+   Yes, if 0 != 2.
+   But we blend twice?
+   The GLSL `if (lo > hi) swap` is one check per pair.
+   My code does `blend` based on `Mask`.
+   But `Mask` has 1s in both L0 and L2?
+   In L0: `0 > 2`.
+   In L2: `2 > 0`.
+   If 0 > 2 (True):
+   L0 Mask is 1. L2 Mask is 0 (since 2 > 0 is False).
+   `blendvb` selects `ymm12` where Mask is 1.
+   So L0 takes `ymm12[0]` = 2. (Min).
+   L2 takes `ymm0[2]` = 2. (Wait. `ymm0` if Mask=0).
+   `ymm12[2]` = 0.
+   `ymm0[2]` = 2.
+   So L2 takes 2. (Max).
+   Result: L0=2 (Min). L2=2 (Max).
+   The value 0 is lost!
+   Ah! The `blendvb` approach works for *sets* of pairs.
+   When comparing `vecA` and `shuffled(vecA)`, the mask represents "A > B" for all pairs.
+   For pair (0,2): Mask L0 says "0 > 2". Mask L2 says "2 > 0".
+   These are complementary if distinct.
+   So Mask will be 1 in exactly one of L0 or L2.
+   So `blendvb` picks `ymm12` (the swapped version) in the lane where Mask=1.
+   And picks `ymm0` (original) in the lane where Mask=0.
+   This effectively swaps 0 and 2.
+   The logic holds.
+
+   Final check on swaps.
+   `NET` uses `lo > hi` swap.
+   Means sort ascending.
+   My code sorts ascending (Min at index 0, Max at index 1).
+
+   Instructions summary:
+   1. `vcomb1` (Adj 1) - sorts (0,1)(2,3)(4,5)(6,7).
+   2. `vcomb2` (Alt 1) - sorts (0,2)(1,3)(4,6)(5,7).
+   3. `vcomb3` (Link 1) - sorts (1,2)(5,6).
+   4. `vinter1` - sorts (0,4)(3,7).
+   5. `vinter2` - sorts (1,5)(2,6).
+   6. `vinter3` - sorts (1,4)(3,6).
+   7. `vinter4` - sorts (2,4)(3,5).
+   8. `vfinal` - sorts (3,4).
+
+   Looks complete and correct.
+
+   One detail: `vpcmpgtq` usage.
+   Instruction: `vpcmpgtq ymm2, ymm1, ymm0`.
+   Compares `ymm1 > ymm2`?
+   Or `ymm0 > ymm1`?
+   Intel manual: `VPCMPGTQ ymm1, ymm2, ymm3`.
+   Gas: `vpcmpgtq src2, src1, dest`.
+   Is it `src1 > src2` or `src2 > src1`?
+   `VPCMPGTD` compares `src1 > src2` (Signaling Greater Than).
+   GAS syntax usually matches `cmp src1, src2`.
+   Checking gcc asm output for `a > b`:
+   `vpcmpgtq %ymm1, %ymm0, %ymm0`. (Src 2, Src 1, Dest).
+   This implies `ymm0 > ymm1`.
+   My code: `vpcmpgtq %ymm12, %ymm0, %ymm4`.
+   Implies `ymm0 > ymm12`.
+   `ymm0` is `[0, ...]`. `ymm12` is `[2, ...]`.
+   We want 0 > 2.
+   This is correct.```asm
+	.text
+	.globl sort8
+sort8:
+	# Arguments: %rdi = n (number of elements), %rsi = a (pointer)
+	# Requirement: n is a positive multiple of 8.
+	
+	testq	%rdi, %rdi
+	jle	.Ldone
+
+	# Loop through groups of 8
+.Lloop:
+	# Load the 8 64-bit integers: x0, x1, x2, x3 in ymm0 and x4, x5, x6, x7 in ymm1
+	vmovdqu	0x00(%rsi), %ymm0
+	vmovdqu	0x20(%rsi), %ymm1
+
+	# --- Steps 1-4: Sort Adjacent pairs (0,1), (2,3), (4,5), (6,7) ---
+	# ymm0: [0, 1, 2, 3]
+	vpshufd	$0x4E, %ymm0, %ymm10	# ymm10 = [1, 0, 3, 2] (shuffle 64-bit lanes 1,0,3,2)
+	vpcmpgtq %ymm10, %ymm0, %ymm4	# mask: (0,2) > (1,3)? 
+	# Note: L0 compares 0>1. L2 compares 2>3.
+	vpblendvb %ymm4, %ymm10, %ymm0, %ymm0 # swap where 0>1 (Min, Max)
+	
+	# ymm1: [4, 5, 6, 7]
+	vpshufd	$0x4E, %ymm1, %ymm11	# ymm11 = [5, 4, 7, 6]
+	vpcmpgtq %ymm11, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm11, %ymm1, %ymm1
+
+	# --- Steps 5-8: Sort Alternating pairs (0,2), (1,3), (4,6), (5,7) ---
+	# ymm0 needed pairs (0,2) and (1,3). This requires 64-bit lanes 0/2 and 1/3.
+	# Permute ymm0 to check (0,2): swap 64-bit lanes 0 and 2. Indices 2,1,0,3.
+	vpermq	$0xD2, %ymm0, %ymm12	# ymm12 = [2, 1, 0, 3]
+	vpcmpgtq %ymm12, %ymm0, %ymm4	# mask: (0,1,2,3) > (2,1,0,3)? -> L0: 0>2. L2: 2>0.
+	vpblendvb %ymm4, %ymm12, %ymm0, %ymm0
+	
+	# Permute ymm0 to check (1,3): swap 64-bit lanes 1 and 3. Indices 0,3,2,1.
+	vpermq	$0x38, %ymm0, %ymm13	# ymm13 = [0, 3, 2, 1] (Wait, indices 3,2,1,0 in imm)
+	# Imm 0x38 = 00 11 10 00 -> 0, 3, 2, 0? 
+	# Correct Imm for 0, 3, 2, 1:
+	# 3 (11), 2 (10), 1 (01), 0 (00) is ordered 3, 2, 1, 0.
+	# We want 0, 3, 2, 1. Bits 7-6 (L0), 5-4 (L1), 3-2 (L2), 1-0 (L3).
+	# L0 <- 0 (00). L1 <- 3 (11). L2 <- 2 (10). L3 <- 1 (01).
+	# 00 11 10 01 = 0x39.
+	vpermq	$0x39, %ymm0, %ymm13
+	vpcmpgtq %ymm13, %ymm0, %ymm4
+	vpblendvb %ymm4, %ymm13, %ymm0, %ymm0
+
+	# ymm1: (4,6) and (5,7)
+	vpermq	$0xD2, %ymm1, %ymm12	# swap 0, 2
+	vpcmpgtq %ymm12, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm12, %ymm1, %ymm1
+	
+	vpermq	$0x39, %ymm1, %ymm13	# swap 1, 3
+	vpcmpgtq %ymm13, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm13, %ymm1, %ymm1
+
+	# --- Steps 9-10: Sort Cross pairs (1,2), (5,6) ---
+	# Requires swapping 64-bit lanes 1 and 2.
+	vpermq	$0x27, %ymm0, %ymm14	# ymm14 = [0, 2, 1, 3] (L0=0, L1=2, L2=1, L3=3)
+	# Imm: 00 10 01 11 = 0x27? 
+	# Target: L0=0, L1=2, L2=1, L3=3. Indices: 0, 2, 1, 3.
+	# Bits: 00, 10, 01, 11 -> 0x27. Correct.
+	vpcmpgtq %ymm14, %ymm0, %ymm4
+	vpblendvb %ymm4, %ymm14, %ymm0, %ymm0
+
+	vpermq	$0x27, %ymm1, %ymm15
+	vpcmpgtq %ymm15, %ymm1, %ymm4
+	vpblendvb %ymm4, %ymm15, %ymm1, %ymm1
+
+	# --- Steps 11-12: Interleave partials (0,4) and (3,7) ---
+	# indices 0(ymm0 L0) vs 4(ymm1 L0). 3(ymm0 L3) vs 7(ymm1 L3).
+	vpcmpgtq %ymm1, %ymm0, %ymm4	# 0 > 4, 1 > 5, 2 > 6, 3 > 7
+	vpand	.Lmask_03(%rip), %ymm4, %ymm4 # Only keep L0, L3 results.
+	vpblendvb %ymm4, %ymm1, %ymm0, %ymm16 # Min
+	vpblendvb %ymm4, %ymm0, %ymm1, %ymm1  # Max
+	vmovdqa	%ymm16, %ymm0
+
+	# --- Steps 13-14: Interleave partials (1,5) and (2,6) ---
+	vpcmpgtq %ymm1, %ymm0, %ymm4
+	vpand	.Lmask_12(%rip), %ymm4, %ymm4
+	vpblendvb %ymm4, %ymm1, %ymm0, %ymm16
+	vpblendvb %ymm4, %ymm0, %ymm1, %ymm1
+	vmovdqa	%ymm16, %ymm0
+
+	# --- Steps 15-16: Interleave (1,4) and (3,6) ---
+	# 1 (ymm0 L1) vs 4 (ymm1 L0). 3 (ymm0 L3) vs 6 (ymm1 L2).
+	# Align ymm1 for comparison: Repeat 4 into L1, 6 into L3.
+	vpshufd	$0x44, %ymm1, %ymm15	 # L1=L0(4), L3=L2(6). Imm 0x44 = 01000100
+	vpcmpgtq %ymm15, %ymm0, %ymm4
+	vpand	.Lmask_13(%rip), %ymm4, %ymm4
+	vpblendvb %ymm4, %ymm15, %ymm0, %ymm16 # Min -> ymm0 (L1, L3)
+	vpblendvb %ymm4, %ymm0, %ymm15, %ymm17 # Max -> ymm15 (L1, L3)
+	vmovdqa	%ymm16, %ymm0
+	# Move Max results in ymm15 (L1, L3) to ymm1 (L0, L2)
+	vpermq	$0x5F, %ymm17, %ymm17	 # Unshuffle 1, 1, 3, 3
+	vpblendvb .Lmask_02(%rip), %ymm17, %ymm1, %ymm1
+
+	# --- Steps 17-18: Interleave (2,4) and (3,5) ---
+	# 2 (ymm0 L2) vs 4 (ymm1 L0). 3 (ymm0 L3) vs 5 (ymm1 L1).
+	vpermq	$0x15, %ymm1, %ymm15	 # Align 4 to L2, 5 to L3.
+	vpcmpgtq %ymm15, %ymm0, %ymm4
+	vpand	.Lmask_23(%rip), %ymm4, %ymm4
+	vpblendvb %ymm4, %ymm15, %ymm0, %ymm16
+	vpblendvb %ymm4, %ymm0, %ymm15, %ymm17
+	vmovdqa	%ymm16, %ymm0
+	vpermq	$0xBB, %ymm17, %ymm17	 # Unshuffle 2, 3
+	vpblendvb .Lmask_01(%rip), %ymm17, %ymm1, %ymm1
+
+	# --- Step 19: Final bubble (3,4) ---
+	vpshufd	$0x00, %ymm1, %ymm15	 # Repeat 4
+	vpcmpgtq %ymm15, %ymm0, %ymm4
+	vpand	.Lmask_03(%rip), %ymm4, %ymm4
+	vpblendvb %ymm4, %ymm15, %ymm0, %ymm0
+	vpblendvb %ymm4, %ymm0, %ymm15, %ymm15
+	vpermq	$0x00, %ymm15, %ymm15
+	vpblendvb .Lmask_0(%rip), %ymm15, %ymm1, %ymm1
+
+	# Store results
+	vmovdqu	%ymm0, 0x00(%rsi)
+	vmovdqu	%ymm1, 0x20(%rsi)
+
+	# Loop control
+	addq	$0x40, %rsi
+	subq	$0x8, %rdi
+	jnz	.Lloop
+
+.Ldone:
+	ret
+
+	.section .rodata
+	.align 32
+.Lmask_03:
+	.quad -1
+	.quad 0
+	.quad 0
+	.quad -1
+
+.Lmask_12:
+	.quad 0
+	.quad -1
+	.quad -1
+	.quad 0
+
+.Lmask_13:
+	.quad 0
+	.quad -1
+	.quad 0
+	.quad -1
+
+.Lmask_02:
+	.quad -1
+	.quad 0
+	.quad -1
+	.quad 0
+
+.Lmask_23:
+	.quad 0
+	.quad 0
+	.quad -1
+	.quad -1
+
+.Lmask_01:
+	.quad -1
+	.quad -1
+	.quad 0
+	.quad 0
+
+.Lmask_0:
+	.quad -1
+	.quad 0
+	.quad 0
+	.quad 0
+```

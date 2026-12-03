@@ -1,0 +1,735 @@
+Looking at the previous code, I can see several issues:
+
+1. `rbp` is used both as the frame pointer and as loop counter `i`, which corrupts the stack frame and the saved registers.
+2. The push/pop sequence is unbalanced (pushes rax alignment but pops mix rbp twice).
+3. 16-byte stack alignment is not properly maintained for the AVX stores (`vmovapd` to stack-spill area was not the issue here, but overall hygiene matters).
+4. The `epilogue` pops `rbp` twice and never restores the original `rbp` correctly.
+
+Here's a corrected version with no frame pointer (`-fomit-frame-pointer` style), proper alignment (stack is 16-byte aligned on entry, we push 6 registers = 48 bytes + 8 return address = 56 bytes; we need 8 more to stay 16-aligned for ymm spills).
+
+Actually, simpler: use `pushq %rbp` (makes aligned to 16 after entry+push rbp = 8+8=16), then push 5 more (40) = 56, not aligned. Let's just count carefully and add a dummy push if needed.
+
+Let me write it cleanly using only `-fomit-frame-pointer` style (no `rbp` usage for frame):
+
+```asm
+	.text
+	.globl	bicg
+	.type	bicg, @function
+bicg:
+	pushq	%rbp                     /* align: rsp % 16 == 8 after call, now 0 */
+	pushq	%rbx
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	pushq	%rdi                     /* 6 pushes + 1 = 7 pushes -> rsp % 16 == 8; add one dummy */
+```
+
+Actually let me redo: on function entry `rsp % 16 == 8` (return address pushed). Each push reduces rsp by 8. After even # of pushes, `rsp % 16 == 8`; after odd #, `rsp % 16 == 0`. We use `vmovapd` to `%ymm` registers (not to stack), so strict 16-byte alignment is only needed if we spill. Alternatively just use `vmovups` for unaligned. Let's just be safe and align.
+
+Cleanest approach: don't use `rbp` for anything except preserving caller's `rbp`. Use `rbx`, `r12`-`r15`, `rdi`, `rsi`, `r8`-`r11` freely as intra-function temps. `rax` and `rcx` for counters. `rdx` for A.
+
+Let me carefully write this:
+
+Args:
+- rdi = m (long)
+- rsi = n (long)
+- rdx = A (double*)
+- rcx = s (double*)
+- r8 = q (double*)
+- r9 = p (double*)
+- stack: r (double*)
+
+I'll stash things:
+- rbx = m
+- r12 = n
+- r13 = A
+- r14 = s
+- r15 = q
+- rdi (save later) = p... but p is arg6 in r9. Let's use stack spills.
+
+Actually let me use a cleaner mapping and use `rax`/`rcx`/`rdi`/`rsi`/`r8`/`r9`/`r10`/`r11` as temps (caller-saved), and `rbx`/`rbp`/`r12`-`r15` as preserved.
+
+Persistent across loops:
+- m
+- n
+- A (or &A[i*m] once inside loop)
+- s
+- q
+- p
+- r
+
+That's 7 variables. Save in callee-served: rbx, r12, r13, r14, r15, rbp = 6. Need 1 more. We can also recompute `A + i*m*8` inside the loop from A and i.
+
+Actually I'll just use the stack to hold some. Let's carefully plan:
+
+Inside loop `i`:
+- i is counter
+- r[i] value
+- qacc
+- j counter
+
+Plan:
+- rbx = m
+- r12 = n
+- r13 = A
+- r14 = s
+- r15 = q
+- rbp = p
+- *(%rsp+0) = r pointer
+
+Actually we can just keep `r` on the stack. Alternatively we can save it to a stack slot.
+
+Let me use `pushq` for saved regs and then allocate stack space with `sub`.
+
+Simplest clean approach with lots of registers:
+
+```
+bicg:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    /* 6 pushes: on entry rsp%16==8, after 6 pushes rsp%16==8. */
+    /* Need to also subtract 8 to align to 16 for possible aligned spills */
+    /* Actually we don't use aligned stack spills; we don't need it. */
+    /* But we need space to save the r pointer since r9 gets clobbered... */
+    
+    subq $8, %rsp   /* align */
+    movq %rdi, %rbx  /* m */
+    movq %rsi, %r12  /* n */
+    movq %rdx, %r13  /* A */
+    movq %rcx, %r14  /* s */
+    movq %r8,  %r15  /* q */
+    movq %r9,  %rbp  /* p */
+    /* r is on the stack at rsp+8+48+8 = rsp+64? */
+    /* before this prologue: rsp = entry_rsp-8 (return addr pushed) */
+    /* after 6 pushes: rsp = entry_rsp-8-48 */
+    /* after subq $8: rsp = entry_rsp-64 */
+    /* stack slot for r arg: at entry_rsp - 8 + 8 = entry_rsp? No! */
+```
+
+Hmm let me redo the stack layout.
+
+At function entry (just after `call`), `rsp` points to return address. So `8(%rsp)` is the first stack argument (`r` pointer).
+
+After `pushq %rbx`: rsp new = rsp_old - 8. Now `16(%rsp)` is the saved rbx, `24(%rsp)` is the return address, `32(%rsp)` is the r pointer.
+
+Actually more simply: save `r` early with `movq 8(%rsp), %reg` BEFORE any pushes, then push.
+
+Let me just do:
+
+```
+bicg:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq  $8, %rsp    /* 16-byte align */
+    
+    /* stack on entry had r at 8(%rsp_entry). After 6 pushes and sub 8: rsp = rsp_entry - 56. */
+    /* so r is at 56+8 = 64? Let's see: rsp_entry - 56 + offset = rsp_entry + 8 → offset = 64. */
+    /* offset 64 from current rsp. */
+```
+
+That works. But easier: grab `r` first thing before pushing.
+
+```
+bicg:
+    movq 8(%rsp), %r11   /* r ptr (first stack arg) */
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq  $8, %rsp
+    /* now rewrite to also save r11 to stack or a reg we preserve */
+```
+
+Since we're clobbering r11 immediately as a temp... Let's put r pointer in a real reg. I'll use rbp for it and use r15 for p... wait rbp is used as p... 
+
+Let me reassign:
+- r11 = r (taken from stack at entry, before pushes)
+
+Hmm, but r11 is caller-saved; we can push it too. Or move to rbx and adjust others.
+
+Let me just do it: grab r from stack into `r11` FIRST (before any pushes since we know the offset is 8). Then push all callee-saved including a slot to save `r11` into, e.g., after save regs use `movq` to store.
+
+OK cleanest:
+
+```
+bicg:
+    /* save callee-saved regs */
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    /* 6 pushes → alignment is 8 mod 16 (entry rsp%16==8, minus 48 = 8 mod 16). */
+    /* Add 8 to get rsp%16 == 0 */
+    subq $8, %rsp
+    
+    /* Now compute offset to original 8(%rsp at entry) */
+    /* rsp_at_entry - rsp_now = 8 + 48 + 8 = 64. r_ptr is at rsp_at_entry + 8 = rsp_now + 72. */
+    movq 72(%rsp), %rax           /* r ptr → rax (we'll move to a persistent reg) */
+    /* persistent assignment: */
+    movq %rdi, %rbx               /* m */
+    movq %rsi, %r12               /* n */
+    movq %rdx, %r13               /* A */
+    movq %rcx, %r14               /* s */
+    movq %r8,  %r15               /* q */
+    movq %r9,  %rbp               /* p */
+    movq %rax, 0(%rsp)            /* save r at stack[0] */
+```
+
+Hmm but I also want to save r in a reg for fast `r[i]` access. Actually per-iteration I can just load it once from stack.
+
+Actually simpler: use `r13` for A in a momentary sense — let's just work through the program.
+
+Let me now write full code:
+
+```asm
+    .text
+    .globl  bicg
+    .type   bicg, @function
+bicg:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp                /* 16-byte align; rsp now % 16 == 0 */
+    
+    movq    %rdi, %rbx              /* rbx = m */
+    movq    %rsi, %r12              /* r12 = n */
+    movq    %rdx, %r13              /* r13 = A */
+    movq    %rcx, %r14              /* r14 = s */
+    movq    %r8,  %r15              /* r15 = q */
+    movq    %r9,  %rbp              /* rbp = p */
+    /* r ptr is at 72(%rsp) */
+    
+    /* ---- zero s[0..m-1] ---- */
+    vxorpd  %ymm0, %ymm0, %ymm0
+    movq    %r14, %rdi
+    movq    %rbx, %rcx
+    movq    %rcx, %rax
+    shrq    $2, %rax
+    jz      .Lz_tail
+.Lz_vec:
+    vmovapd %ymm0, (%rdi)
+    addq    $32, %rdi
+    decq    %rax
+    jnz     .Lz_vec
+.Lz_tail:
+    movq    %rcx, %rax
+    andq    $3, %rax
+    jz      .Lz_done
+    /* use masked write? simpler: scalar */
+.Lz_scal:
+    vmovsd  %xmm0, (%rdi)
+    addq    $8, %rdi
+    decq    %rax
+    jnz     .Lz_scal
+.Lz_done:
+
+    /* main loop: i from 0 to n-1 */
+    xorq    %rax, %rax              /* i = 0 */
+.Lrow:
+    cmpq    %r12, %rax
+    jge     .Ldone
+    
+    movq    %rax, %rcx              /* rcx = i */
+    movq    72(%rsp), %rdx          /* r ptr */
+    vmovsd  (%rdx,%rcx,8), %xmm15   /* xmm15 = r[i] */
+    
+    /* compute Ai = A + i*m*8 */
+    imulq   %rbx, %rcx              /* rcx = i*m */
+    leaq    (%r13,%rcx,8), %rdx     /* rdx = &A[i*m] */
+    
+    /* zero accumulators */
+    vxorpd  %ymm12, %ymm12, %ymm12    /* qacc vector */
+    vxorpd  %xmm14, %xmm14, %xmm14    /* qacc scalar */
+    
+    /* j loop vectorized over m */
+    movq    %rbx, %rcx
+    movq    %rcx, %rsi
+    shrq    $2, %rsi
+    jz      .Linn_tail
+    
+    vbroadcastsd %xmm15, %ymm13
+    xorq    %r8, %r8                /* j counter for vectorized part */
+.Linn_vec:
+    vmovapd (%rdx,%r8,8), %ymm0     /* A[j..j+3] */
+    vmovapd (%r14,%r8,8), %ymm1     /* s[j..j+3] */
+    vfmadd231pd %ymm13, %ymm0, %ymm1   /* ymm1 = s + r[i]*A */
+    vmovapd %ymm1, (%r14,%r8,8)     /* store s */
+    vmovapd (%rbp,%r8,8), %ymm2     /* p[j..j+3] */
+    vfmadd231pd %ymm2, %ymm0, %ymm12  /* ymm12 += A * p */
+    addq    $4, %r8
+    decq    %rsi
+    jnz     .Linn_vec
+    
+    /* reduce ymm12 → xmm14 */
+    vextractf128 $1, %ymm12, %xmm0
+    vaddpd  %xmm12, %xmm0, %xmm0
+    vhaddpd %xmm0, %xmm0, %xmm0     /* xmm0[0] + xmm0[1] */
+    vaddsd  %xmm0, %xmm14, %xmm14
+    
+.Linn_tail:
+    /* tail: j from current r8 to m-1 */
+    /* first recompute j position */
+    movq    %r8, %rsi
+    jmp     .Ltail_chk
+.Ltail:
+    vmovsd  (%rdx,%r8,8), %xmm0
+    vmovsd  (%r14,%r8,8), %xmm1
+    vmulsd  %xmm15, %xmm0, %xmm2
+    vaddsd  %xmm2, %xmm1, %xmm2
+    vmovsd  %xmm2, (%r14,%r8,8)
+    vmovsd  (%rbp,%r8,8), %xmm2
+    vmulsd  %xmm2, %xmm0, %xmm0
+    vaddsd  %xmm0, %xmm14, %xmm14
+    incq    %r8
+.Ltail_chk:
+    cmpq    %rbx, %r8
+    jl      .Ltail
+
+.Linner_done:
+    movq    %rax, %rcx
+    vmovsd  %xmm14, (%r15,%rcx,8)   /* q[i] = qacc */
+    incq    %rax
+    jmp     .Lrow
+
+.Ldone:
+    vzeroupper
+    addq    $8, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+    .size bicg, .-bicg
+```
+
+Issues to check:
+1. `rdx` was used for A/edge but the argument `%rdx` is C's A. Fine, we move to `r13`.
+2. Stack offset: At entry rsp0, `8(%rsp0)` is `r`. After 6 pushes (48 bytes) and `subq $8` (8 bytes), `rsp_now = rsp0 - 56`. So `r` at `rsp0 + 8 = rsp_now + 64`. I said 72. Let me recount.
+
+At function entry (right after `call bicg`), `rsp` = `rsp_after_call` which has the return address at `0(%rsp)`. So `8(%rsp)` = first stack arg = `r`.
+
+`pushq %rbx` → rsp = rsp0 - 8
+`pushq %rbp` → rsp0 - 16
+`pushq %r12` → rsp0 - 24
+`pushq %r13` → rsp0 - 32
+`pushq %r14` → rsp0 - 40
+`pushq %r15` → rsp0 - 48
+`subq $8, %rsp` → rsp0 - 56
+
+Stack arg `r` originally at `rsp0 + 8`. Now at `(rsp0 - 56) + 64 = rsp0 + 8`. So offset is `64` from current rsp. Correct: `movq 64(%rsp), %r11`, not 72.
+
+Let me redo. Let me also not push `rdi`/`rdx` etc as no need.
+
+Actually a much simpler approach: immediately move `8(%rsp)` into a register before any pushes.
+
+Let's rewrite cleanly:
+
+```asm
+bicg:
+    movq 8(%rsp), %r11      /* r pointer; before pushes, offset is 8 */
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq  $8, %rsp          /* 16-byte align */
+    /* r11 is caller-saved but we preserve contents via a stack slot or just keep in r11 (safe within function since we don't call anything) */
+```
+
+Since we don't call any other function, r11 can be used for anything. But we clobber r11 throughout. Just save it to stack:
+
+```asm
+bicg:
+    movq 8(%rsp), %r11      /* r pointer */
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq  $8, %rsp          /* rsp%16 == 0 now */
+    movq %r11, (%rsp)        /* save r at 0(%rsp) */
+```
+
+Then we can use `%r11` freely and reload `r` from `(%rsp)` at outer loop start.
+
+OK let me finalize with this approach.
+
+Also I need to double check the vectorization mask math and tail indexing.
+
+Let me rewrite more carefully with a simpler j-loop structure: split m into m_vec = (m / 4) * 4 and tail = m - m_vec.
+
+```asm
+/* inner loop */
+    movq %rbx, %rcx
+    movq %rcx, %rsi
+    andq $-4, %rsi         /* m_vec = m & ~3 */
+    jz   .Ltail_start
+    xorq %r8, %r8
+    vbroadcastsd %xmm15, %ymm13
+.Lvec:
+    vmovapd (%rdx,%r8,8), %ymm0
+    vmovapd (%r14,%r8,8), %ymm1
+    vfmadd231pd %ymm13, %ymm0, %ymm1
+    vmovapd %ymm1, (%r14,%r8,8)
+    vmovapd (%rbp,%r8,8), %ymm2
+    vfmadd231pd %ymm2, %ymm0, %ymm12
+    addq $4, %r8
+    cmpq %rsi, %r8
+    jb .Lvec
+    /* reduce ymm12 */
+    ...
+.Ltail_start:
+    /* j starts at m_vec = rsi */
+    /* ... */
+```
+
+But if m_vec == 0 (i.e., m < 4), we set rsi = 0 via `andq $-4`, then jump to tail_start with r8 can just start at 0. However my code computes `rsi = m & ~3`. Then set `r8 = 0`. But if we jumped early, r8 isn't 0. Let's set r8=0 before the branch.
+
+Actually let me use a different flow: r8 = j, rsi = m_vec:
+
+```
+    xorq %r8, %r8                      /* j = 0 */
+    /* vector part */
+    movq %rbx, %rcx
+    andq $-4, %rcx                     /* m_vec */
+    jz .Ltail_start
+    vbroadcastsd %xmm15, %ymm13
+.Lvec:
+    ...
+    addq $4, %r8
+    cmpq %rcx, %r8
+    jb .Lvec
+    /* reduce */
+.Ltail_start:
+    /* j = r8, continue until j == m */
+.Ltail:
+    cmpq %rbx, %r8
+    jge .Ltail_end
+    ... loop body ...
+    incq %r8
+    jmp .Ltail
+.Ltail_end:
+```
+
+Also should handle: ymm12 only accumulates during vector part; if we jumped early (m<4), ymm12 was zeroed and no reduction needed. That's fine because we zero it before.
+
+Let me also verify tail loop indexing — use `(%rdx,%r8,8)` where r8 is j.
+
+Actually wait, in the original code, inside tail, `vmovsd %xmm2, (%r14,%r8,8)` correctly stores updated s to index r8. Good.
+
+Now let's think about a subtle correctness issue: my `vfmadd231pd %ymm13, %ymm0, %ymm1` where ymm13 = broadcast r[i], ymm0 = A row, ymm1 = s. FMA computes `ymm1 = ymm1 * ymm13 + ymm0`? Actually `vfmadd231pd dst, src1, src2` computes `dst = src2 * src1 + dst`. Actually the encoding: `VFMADD231PD ymm1, ymm2, ymm3` computes `ymm1 = ymm3 * ymm2 + ymm1`. In AT&T: `vfmadd231pd %ymmA, %ymmB, %ymmC` — AT&T reverses: reads as `vfmadd231pd src3, src2, src1` where `dst = src1`... ugh.
+
+Let me clearly define: Intel syntax `VFMADD231PD dst, src1, src2` performs `dst = dst * src2 + src1 * 1`? No.
+
+Intel Manual: VFMADD231PD = `DEST = SRC3 * SRC2 + DEST`? Let me recall better.
+
+The three encoding variants:
+- VFMADD131PD dst, src1, src2: `dst = dst * src1 + src2`  (2 rounds through reg2=src1?)
+- VFMADD231PD dst, src1, src2: `dst = src1 * src2 + dst`
+- VFMADD213PD dst, src1, src2: `dst = src1 * dst + src2`
+
+Actually (from Intel manual):
+- VFMADD131PD: DEST ← (DEST × SRC1) + SRC2
+- VFMADD213PD: DEST ← (SRC1 × DEST) + SRC2
+- VFMADD231PD: DEST ← (SRC1 × SRC2) + DEST
+
+Yes. So `vfmadd231pd dst, src1, src2` computes `dst = src1 * src2 + dst`. In AT&T syntax, the operands are written in reverse: `vfmadd231pd %src2, %src1, %dst` where dst is the last (destination) operand.
+
+So AT&T: `vfmadd231pd %ymm_s2, %ymm_s1, %ymm_dest` computes `ymm_dest = ymm_s1 * ymm_s2 + ymm_dest`. 
+
+Correct usage for `s[j] = s[j] + r[i]*A[j]`:
+- dst = s (ymm1)
+- s1 * s2 = r[i] * A[j]
+- so: `vfmadd231pd %ymm_A, %ymm_r_broadcast, %ymm_s` → ymm_s = ymm_r * ymm_A + ymm_s ✓
+
+For q accumulation `qacc += A[j]*p[j]`:
+- dst = qacc (ymm12)
+- `vfmadd231pd %ymm_p, %ymm_A, %ymm_qacc` → ymm_qacc = ymm_A * ymm_p + ymm_qacc ✓
+
+Great, the previous code was:
+```
+vmovapd (%rdi,%r9,8), %ymm0      /* A */
+vmovapd (%rsi,%r9,8), %ymm1      /* s */
+vfmadd231pd %ymm13, %ymm0, %ymm1 /* ymm1 = ymm0 * ymm13 + ymm1  — but they want ymm13*r * ymm0*A + ymm1 */
+```
+With `ymm13 = r_broadcast` and `ymm0 = A`. So `vm_s = ymm_A * ymm_r + ymm_s` ✓. Good.
+
+```
+vmovapd (%r8,%r9,8), %ymm2       /* p */
+vfmadd231pd %ymm2, %ymm0, %ymm12 /* ymm12 = ymm0(A) * ymm2(p) + ymm12 */
+```
+That's correct.
+
+Then the closing pop error produced SIGSEGV — the crash. The pop order was:
+```
+pop %rax
+pop %rbp        /* actual r15 goes to rbp */
+pop %r15        /* r14 → r15 */
+pop %r14        /* r13 → r14 */
+pop %r13        /* r12 → r13 */
+pop %r12        /* rbx → r12 */
+pop %rbx        /* dummy rax → rbx... wait */
+pop %rbp        /* original rbp → rbp */
+```
+Pop order alone crashes? Only if the final `rbp` is used later — actually restoring a wrong `rbp` to caller, or leaving stack out of sync, will crash when caller uses it. Plus the frame pointer got overwritten inside the loop using `movq $0, %rbp` which destroyed the saved frame — and then `%rbp` was used as `i`, and then two `popq %rbp`s restored wrong values, then `ret` used the wrong stack pointer (since something got off). Actually the pushes were: rbp, rbx, r12, r13, r14, r15, rax = 7 pushes = 56 bytes + 8 = 64 = aligned. Then the pops: rax, rbp, r15, r14, r13, r12, rbx, rbp = 8 pops! That pops 8 values instead of 7. So the stack is off by 8 at the `ret` → returns to garbage → SIGSEGV. Yes, that's the bug.
+
+Now let me finalize my corrected code.
+
+Let me write it out completely:
+
+```asm
+	.text
+	.globl	bicg
+	.type	bicg, @function
+bicg:
+	/* Save callee-saved registers */
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	/* 6 pushes + 8 (ret addr) = 56 bytes used since entry */
+	/* rsp % 16 was 8 at entry, minus 56 = 0 mod 16 now. Good. */
+	
+	/* Capture r (first stack arg) now that we know the offset */
+	/* Argument r was at 8(%rsp) at entry. rsp decreased by 48. So r is at 56(%rsp). */
+	movq	56(%rsp), %r11        /* r vector pointer */
+	movq	%r11, %rbp            /* save r into rbp  -- wait, we want p in rbp. */
+```
+
+Hmm, I want to squeeze 7 macro variables into preserved registers: m, n, A, s, q, p, r. That's 7. Regions between callee-saved: rbx, rbp, r12-r15 = 6. Plus the 1 stack argument address.
+
+Actually I don't need `r` as a persistent register across the whole function — I only need `r[i]` once per outer iteration. So I can load `8(%rsp at entry)` into a register whenever needed. Similarly `A` pointer with offset i*m*8 can be computed inside the loop using A and i.
+
+Actually let me use this trick: load r once per outer iteration from the stack.
+
+Plan:
+- rbx = m
+- r12 = n
+- r13 = A
+- r14 = s
+- r15 = q
+- rbp = p
+- stack 0(%rsp) = r (saved)
+
+Then j counter in r8/r9, etc.
+
+We can't reliably push %rax first (slot for r) since rbp is a called saved and we want to use it as p...
+
+Let me just allocate stack space with `subq $8, %rsp` and store r there.
+
+```asm
+bicg:
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	subq	$8, %rsp            /* 16-byte aligned & space for r ptr */
+	
+	/* r arg was at 8(%rsp) at entry. After 6 pushes and sub $8: rsp0 - 56 - 8 = rsp0 - 64. */
+	/* r is at rsp0 + 8 = (rsp0 - 64) + 72. */
+	movq	72(%rsp), %rax
+	movq	%rax, (%rsp)         /* r saved at 0(%rsp) */
+```
+
+Let me verify the math one more:
+- On entry (after `call`), rsp = rsp0.
+- pushq %rbx  → rsp = rsp0 - 8
+- pushq %rbp  → rsp = rsp0 - 16
+- pushq %r12  → rsp = rsp0 - 24
+- pushq %r13  → rsp = rsp0 - 32
+- pushq %r14  → rsp = rsp0 - 40
+- pushq %r15  → rsp = rsp0 - 48
+- subq $8 -> rsp = rsp0 - 56
+
+Wait I made an arithmetic slip. Actually 6 pushes = 48 bytes, but the return address already occupying 8 bytes at rsp0 (rsp0 itself points at the return address). So after 6 pushes, rsp = rsp0 - 48. The `r` arg is at rsp0 + 8 = (rsp0 - 48) + 56. So `56(%rsp)`.
+
+Then `subq $8` from rsp0 - 48 gives rsp0 - 56. Then `r` at rsp0 + 8 = (rsp0 - 56) + 64. So `64(%rsp)`.
+
+OK so with `subq $8`, offset is `64`. Let me be very explicit:
+
+```
+	pushq %rbx      rsp = S0 - 8    where S0 = rsp after call (rsp0)
+```
+
+Let S = rsp after `call`. `8(%rsp=S)` = r pointer. Total pushes: 6 (48B) + 8 (sub) = 56. New rsp = S - 56. r is at S + 8 = new_rsp + 64. So `movq 64(%rsp), ...` loads r pointer. 
+
+Then I need to save it to a stack slot or register. Let's just leave it at `64(%rsp)` and load it when needed (once per outer iteration). Simple.
+
+Alternatively push one more (r11) to save directly... no, keep it simple.
+
+Actually, I realize I could also just keep `r` in `%r11` since we don't call any function — but `%r11` will be clobbered by various inner code. Actually let's just store on stack.
+
+Alright, final code:
+
+```asm
+	.text
+	.globl	bicg
+	.type	bicg, @function
+bicg:
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	subq	$8, %rsp
+
+	movq	%rdi, %rbx           /* m */
+	movq	%rsi, %r12           /* n */
+	movq	%rdx, %r13           /* A */
+	movq	%rcx, %r14           /* s */
+	movq	%r8,  %r15           /* q */
+	movq	%r9,  %rbp           /* p */
+
+	/* zero s[0..m-1] */
+	vxorpd	%ymm0, %ymm0, %ymm0
+	movq	%r14, %rdi
+	movq	%rbx, %rcx
+	movq	%rcx, %rax
+	shrq	$2, %rax
+	jz	.Lz_tail
+.Lz_vec:
+	vmovapd	%ymm0, (%rdi)
+	addq	$32, %rdi
+	decq	%rax
+	jnz	.Lz_vec
+.Lz_tail:
+	andq	$3, %rcx
+	jz	.Lz_done
+.Lz_scal:
+	vmovsd	%xmm0, (%rdi)
+	addq	$8, %rdi
+	decq	%rcx
+	jnz	.Lz_scal
+.Lz_done:
+
+	/* main loop over i */
+	xorq	%rax, %rax             /* i = 0 */
+.Lrow:
+	cmpq	%r12, %rax
+	jge	.Ldone
+
+	/* r[i] */
+	movq	64(%rsp), %rdx
+	vmovsd	(%rdx,%rax,8), %xmm15
+
+	/* Arow = A + i*m*8 */
+	movq	%rax, %rdx
+	imulq	%rbx, %rdx
+	leaq	(%r13,%rdx,8), %r11   /* r11 = &A[i*m] */
+
+	/* accumulators */
+	vxorpd	%ymm12, %ymm12, %ymm12   /* qacc vec */
+	vxorpd	%xmm14, %xmm14, %xmm14   /* qacc scalar */
+
+	/* vector part: j = 0 .. (m&~3)-1 */
+	xorq	%r8, %r8               /* j = 0 */
+	movq	%rbx, %rcx
+	andq	$-4, %rcx              /* m_vec */
+	jz	.Ltail_start
+	vbroadcastsd %xmm15, %ymm13
+.Lvec:
+	vmovapd	(%r11,%r8,8), %ymm0
+	vmovapd	(%r14,%r8,8), %ymm1
+	vfmadd231pd %ymm13, %ymm0, %ymm1   /* ymm1 = ymm0*A * ymm13*r + ymm1*s */
+	vmovapd	%ymm1, (%r14,%r8,8)
+	vmovapd	(%rbp,%r8,8), %ymm2
+	vfmadd231pd %ymm2, %ymm0, %ymm12   /* ymm12 = ymm0*A * ymm2*p + ymm12 */
+	addq	$4, %r8
+	cmpq	%rcx, %r8
+	jb	.Lvec
+
+	/* horizontal reduce ymm12 -> xmm14 */
+	vextractf128 $1, %ymm12, %xmm0
+	vaddpd	%xmm12, %xmm0, %xmm0
+	vhaddpd	%xmm0, %xmm0, %xmm0
+	vaddsd	%xmm0, %xmm14, %xmm14
+
+.Ltail_start:
+	/* scalar tail: j = r8 .. m-1 */
+	cmpq	%rbx, %r8
+	jge	.Linner_done
+.Ltail:
+	vmovsd	(%r11,%r8,8), %xmm0
+	vmovsd	(%r14,%r8,8), %xmm1
+	vmulsd	%xmm15, %xmm0, %xmm2
+	vaddsd	%xmm2, %xmm1, %xmm2
+	vmovsd	%xmm2, (%r14,%r8,8)
+	vmovsd	(%rbp,%r8,8), %xmm2
+	vmulsd	%xmm2, %xmm0, %xmm0
+	vaddsd	%xmm0, %xmm14, %xmm14
+	incq	%r8
+	cmpq	%rbx, %r8
+	jl	.Ltail
+
+.Linner_done:
+	vmovsd	%xmm14, (%r15,%rax,8)   /* q[i] = qacc */
+	incq	%rax
+	jmp	.Lrow
+
+.Ldone:
+	vzeroupper
+	addq	$8, %rsp
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+
+	.size	bicg, .-bicg
+```
+
+Wait — I used `%rdx` inside the loop for `r[i]` and computing `i*m`, but `%rdx` is caller-saved so it's fine within a single function, we just have to be sure we don't need it later. We use `r13` for A base, `r11` for &A[i*m], that's fine.
+
+But careful: when the loop vector check `jz .Ltail_start` happens (m_vec==0), `ymm12` is zero AND `xmm14` is zero. That's fine.
+
+Also need to double-check that if `m < 4`, the vector loop never runs but `vbroadcastsd` isn't executed — fine.
+
+Reverse: the loop `cmpq %rcx, %r8` with `%r8 = j` and `%rcx = m_vec`. `jb .Lvec` (unsigned less) works.
+
+Alignment: `vmovapd (%r11,%r8,8), %ymm0` requires 32-byte alignment of `&A[i*m] + j*8` for j being multiple of 4. But the C code doesn't guarantee A is 32-byte aligned! So `vmovapd` could SIGSEGV on page-crossing or alignment.
+
+We should use `vmovupd` (unaligned) for A, s, p loads/stores since the C spec doesn't guarantee alignment.
+
+Yes! That's likely also a bug in the previous code but often `malloc` returns 16-byte aligned and for small sizes things work out. Let's use `vmovupd`/`vmovsd` to be safe.
+
+Actually `vmovapd` with MOVDQA in SSE has #GP on unaligned. Similarly AVX vmlapd doesn't fault on unaligned in general (AvX instructions use vmovapd which WILL fault on unaligned... let me recall). VMOVAPD mem form with a size 128/256-bit requires alignment or #GP. Yes, must be aligned. So always use VMOVUPD for unaligned.
+
+OK let me use `vmovupd` for all ymm memory accesses.
+
+Also for saving s, `vmovupd %ymm1, (%r14,%r8,8)`.
+
+For zeroing s, `vmovupd %ymm0, (%r14)`? But `vmovapd` would fault if s is only 8-byte aligned. Let's use `vmovupd` there too.
+
+Actually, the initial allocation: user passing an array of doubles. Could be any alignment. So all vector accesses should be `vmovupd`. Let me change.
+
+Let me rewrite with unaligned ops.
+
+Also: I should double check `vfmadd231pd` AT&T operand order: `vfmadd231pd %sr

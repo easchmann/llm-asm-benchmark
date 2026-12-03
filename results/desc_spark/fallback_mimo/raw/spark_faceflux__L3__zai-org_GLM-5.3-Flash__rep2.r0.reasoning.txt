@@ -1,0 +1,4210 @@
+Let me plan this carefully.
+
+We need to implement a fairly complex numerical routine in x86-64 assembly. Let's carefully work through the algorithm.
+
+Data layout:
+- q has n+8 cells, indexed -4..n+3, 7 doubles per cell: [density, ux, uy, uz, pressure, gamma, internal energy per unit volume].
+  q[7*(i+4) + v].
+- shock has n+2 elements: shock[i+1] is 0/1 for cell i (-1 <= i <= n). So shock index for cell i is i+1.
+- flux: 5*(n+1) elements, flux[5*f + v], v = mass, x-mom, y-mom, z-mom, energy.
+- n >= 1.
+
+Steps:
+
+**Step 1: Flattening.** For cell c from -1 to n:
+For j in {c-1, c, c+1}:
+  d = |p_{j+1} - p_{j-1}|
+  beta = d / max(|p_{j+2} - p_{j-2}|, 1e-99)   -- "d divided by the absolute pressure difference between cells j+2 and j-2 (but by no less than 1e-99)". So denominator = max(|p_{j+2}-p_{j-2}|, 1e-99).
+  z = d / (gamma_j * p_j)
+  if u_{j+1} < u_{j-1}:
+     value_j = max( clamp((0.85 - beta)/(0.85-0.75), 0, 1), min((0.75 - z)/(0.75-0.25), 1) )
+     
+     Wait: "the value for j is the larger of (0.85 - beta)/(0.85 - 0.75) clamped to 0..1 and (0.75 - z)/(0.75 - 0.25) capped at 1"
+     
+     First term: (0.85 - beta)/0.10 clamped to [0,1]. "clamped to 0..1" means min/max.
+     Second term: (0.75 - z)/0.50 capped at 1. "capped at 1" means min(x, 1) only (no lower clamp).
+     value_j = max(term1, term2).
+  else:
+     value_j = 1.
+  coefficient of cell c = min over j of value_j.
+
+Note: j ranges c-1..c+1, and j's pressure references go from j-2 to j+2 = c-3 to c+4. q has cells -4..n+3, and c ranges -1..n. So c-3 ranges -4 and c+4 ranges n+3. OK, well within range. Good.
+
+Similarly u_{j+1}, u_{j-1} uses cells c-2..c+2. Fine.
+
+**Step 2: Reconstruction.** For cell c from -1 to n, all 7 variables. Stencil s0..s4 = cells c-2..c+2.
+
+b1 = 13/12 (s0 - 2 s1 + s2)^2 + 1/4 (s0 - 4 s1 + 3 s2)^2
+b2 = 13/12 (s1 - 2 s2 + s3)^2 + 1/4 (s1 - s3)^2
+b3 = 13/12 (s2 - 2 s3 + s4)^2 + 1/4 (3 s2 - 4 s3 + s4)^2
+tau = |b1 - b3|
+c_k = 1 + tau/(b_k + 1e-36)
+
+Right face value candidates:
+ r1 = (2 s0 - 7 s1 + 11 s2)/6
+ r2 = (-s1 + 5 s2 + 2 s3)/6
+ r3 = (2 s2 + 5 s3 - s4)/6
+weights proportional to 0.1 c1, 0.6 c2, 0.3 c3, normalized by their sum.
+right = sum w_k r_k / sum w_k.
+
+Left face candidates:
+ l1 = (-s0 + 5 s1 + 2 s2)/6
+ l2 = (2 s1 + 5 s2 - s3)/6
+ l3 = (11 s2 - 7 s3 + 2 s4)/6
+weights 0.3 c1, 0.6 c2, 0.1 c3 normalized.
+left = sum.
+
+Then mix with cell value s2 = s[c]:
+  value = coefficient * value + (1 - coefficient) * s2.
+both for right and left.
+
+Then if (right - s2)*(s2 - left) is zero or negative (<= 0), both become s2. Then clamp density >= smalldens, pressure >= smallpres (on the two face states of that cell).
+
+So for each cell c, we compute the right-face state (of cell c, i.e., state at face c+1... wait). Hmm — "The right-face value" for cell c is at the right face of cell c. Face f is between cells f-1 and f. So the right face of cell c is face c+1. The left face of cell c is face c. Then step 3: at face f, left state is the right-face state of cell f-1, right state is the left-face state of cell f. Yes, consistent.
+
+So we need to store for each cell c in -1..n: left state (7 doubles) and right state (7 doubles) — that would be 14 doubles per cell. Plus flattening coefficient. That's a lot of stack memory but fine. Actually let's think about how to organize.
+
+Alternative: compute per face. For face f, we need right-face state of cell f-1 and left-face state of cell f. Both involve the stencil of 2 cells each. We could compute reconstruction for cell c and store. Since we loop over c, it's natural to store arrays.
+
+Let me plan: allocate stack arrays:
+- coef array: for c=-1..n: n+2 doubles. Actually could compute on the fly but easier to store.
+- left/right state arrays: 7 doubles each for c = -1..n.
+
+Memory: n+2 cells * 14 doubles = 112(n+2) bytes. For big n this is a large stack allocation. Hmm, could be a problem but typically fine. Alternatively, we can compute face flux directly in the reconstruction loop: process cells in order and when we have both the right state of cell c-1 and the left state of cell c, compute flux at face c. But flatten coefficients are needed... We can compute flattening coefficient on the fly per cell too (it's purely local: pressures and velocities of cells j-2..j+2 for j = c-1,c,c+1 → cells c-3..c+4). So if we loop c and compute coef[c], then we can compute reconstructions... but the reconstruction for cell c-1 requires cell c+1 (stencil c-3..c+1) — that's fine since we loop forward and q is fully available.
+
+Simplest streaming approach: loop c from -1 to n; compute coef(c), then compute right/left states for cell c... but to compute flux at face c we need the states of cell c-1 (which we computed in the previous iteration) and cell c. So we can store just the previous cell's right state (7 doubles) and compute the current cell's left state. But we need both left and right states of cell c, and both need the same b's and weights... Actually left and right weights differ but the c_k and b_k are shared. So compute b1,b2,b3,tau,c1,c2,c3 once per cell per variable, then compute left and right.
+
+Streaming: keep previous cell's right state (7 doubles) in local memory. Then for cell c, compute coef, left state, right state. Then at face c: left = prev_right, right = left_state[c]. Then flux computed. Then prev_right = right state of c. That works with only a few doubles of scratch. But careful: face f ranges 0..n and cell c ranges -1..n. So flux at face 0 uses cell -1's right state and cell 0's left state. Cell -1 state requires q indices -3..1, fine. Let's iterate c from -1 to n: at iteration c, after computing the states of cell c, we can compute flux at face c for c >= 0 using prev right state of cell c-1 and left state of cell c. For c = -1, we just store the right state. Then after c = n, that's the last face n — wait, face n lies between cells n-1 and n. So face n is computed at iteration c = n using cell n-1's right and cell n's left. Good. So faces 0..n are covered at iterations c = 0..n. 
+
+Also for step 4 viscosity and step 3 shock flags we need q cell values of f-1 and f which are directly available.
+
+We need the flattening coefficient for cell c; the flattening at cells c-1, c, c+1 uses j = c-1,c,c+1 each requiring d over j±1 and j±2. Values for j = c-1, c, c+1 requires pressure at cells c-3..c+4 (for j = c+1: j+2 = c+3; and j-2 = c-1). Wait: j = c+1 → j-2 = c-1, j+2 = c+3. j = c-1 → j-2 = c-3, j+2 = c+1. So pressures needed: c-3 .. c+3. velocity: j-1..j+1 → c-2..c+2. So all good. Actually c+3 for c=n gives n+3, within q's -4..n+3. c-3 for c=-1 gives -4. Great.
+
+Hmm wait but careful: The statement says for cell c from -1 to n, and j = c-1, c, c+1. So flatten coefficient for cell c. Good.
+
+Now let's define constants:
+- 1e-99, 1e-36, 0.85, 0.75, 0.25, 13/12 (1.08333...), 1/4, coefficients.
+
+Let me think about implementation strategy in assembly. This is a large function. I'll write scalar SSE2 code mostly with doubles, using careful register allocation, and use stack slots for temporaries. Using scalar SSE (movsd, addsd, mulsd, etc.) is simpler and this is a scalar-ish function. Vectorization isn't required.
+
+Registers: System V: rdi = n, rsi = q, rdx = shock, rcx = hybrid, xmm0 = tiny, xmm1 = smalldens, xmm2 = smallpres, xmm3 = cvisc, r8 = flux.
+
+We should save callee-saved registers we use: rbx, r12-r15, rbp.
+
+Plan for the assembly code:
+
+Prologue:
+```
+spark_faceflux:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  subq $..., %rsp
+```
+We need stack storage. Let's use fixed stack slots (absolute offsets from rbp). Let's define:
+- ivec: prev right state (7 doubles) at some offset.
+- temps for reconstruction.
+
+Also we should store the constants in a constant pool in .rodata and load them. That's easiest: create a section .rodata with aligned doubles, and use rip-relative addressing.
+
+Careful: the constant pool can be referenced with `movsd .LCxxx(%rip), %xmm`.
+
+Let me decide on the number of constants:
+- one, 0.5, 0.1, 0.3, 0.6, 13/12, 0.25, 1e-36, 1e-99, 0.85, 0.75, 0.25, 0.10 (0.85-0.75), 0.50 (0.75-0.25), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 11.0, 6.0 (division by 6 → multiply by 1/6), etc.
+
+Alternatively, use SSE2 integer-to-double conversion to construct small integers? Simpler to have a constant pool.
+
+Let me organize code in several loops:
+1. Main loop over c from -1 to n: compute flatten coef, reconstruct left/right, then compute flux at face c (only for c>=0).
+
+Actually, we can integrate flux computation into the same loop. But the flux computation is big. Maybe cleaner: loop over c and after computing states of cell c (for c>=0) we compute the face flux. Let's do that.
+
+Alternatively: write everything in one loop with local variables; that's the streaming plan.
+
+Let me define register assignments for the main loop:
+- r12 = q base
+- r13 = n
+- r14 = c pointer for q? Let's use index arithmetic.
+- r15 = flux pointer
+- rbx = shock base
+- r10 = c (current cell index), maybe from -1 to n.
+
+For each variable v=0..6 we do reconstruction. That's 7 variables * (b1,b2,b3, tau, c1..c3, left, right). Doing this inline 7 times would be enormous code. Better: write a helper subroutine (internal, not exported) that, given a pointer to 5 doubles (s0..s4) and flatten coefficient, writes left and right values... but "Do not call any other function" — that means don't call external functions. Does it forbid internal subroutines we create ourselves? The requirement "Do not call any other function" probably means no calls to external/library functions (like sqrt). Hmm, sqrt: we need sqrt for sound speed. We must implement sqrt ourselves, or use the `sqrtsd` instruction (SSE2). sqrtsd is an instruction, not a function call. Good, use sqrtsd.
+
+For internal helper calls: risky — the requirement says "Do not call any other function." To be safe, I could avoid `call` entirely and use a macro-based approach: define GAS macros (.macro) for the reconstruction body and instantiate 7 times (once per variable). Or use a loop over variables with data-driven code.
+
+Hmm, macros with .rept? Let's think: defining a macro for reconstruction would produce 7 copies of a sizeable chunk of code. Each chunk maybe ~150 instructions → 1050 instructions. That's acceptable size-wise but tedious to write — but with macros it's just one macro body and 7 instantiations. But the macro needs to reference different stack/array offsets. That's fine with GAS macro parameters.
+
+Actually, maybe simpler: use a loop over v = 0..6 with a table-driven approach: within the loop, load s0..s4 from q[c-2+vtype...]. Since the 7 variables are laid out contiguously within a cell, s_k = q[7*(c-2+k)+v] and consecutive v are consecutive doubles in memory. So we can loop over v from 0 to 6 with a pointer walking through the cell's 7 doubles. Nice: for each variable, s0 is at q + 7*((c-2)+4)*8 + v*8 = base + v*8. So the variable loop can use a pointer incrementing by 8. Similarly, the output left/right states are at left[7*c' + v], right[7*c'+v] where c' = c+1 offset index. Since we store left/right in an array per cell but with 7 consecutive doubles per cell? Let's consider: I could store the reconstructed left/right states in a flat array of 7 doubles per cell: left state of cell c at leftst[7*(c+1) + v]. Then a pointer walk works for output too.
+
+But since we use streaming, the left/right states of a single cell can be stored in a scratch buffer of 7 (left) and 7 (right) doubles, and after reconstructing, we do the flux computation using the scratch left buffer and the saved prev-right buffer. That's clean! So:
+
+scratch arrays on stack:
+- sbuf[5] for s0..s4 (used in the variable loop).
+- leftst[7], rightst[7].
+- prevR[7] (right state of previous cell).
+
+Wait, but the mixing and the clamp require knowing s2 and the coefficient; the reading of s0..s4 can just be from q directly with pointer arithmetic. So the variable loop:
+
+```
+for v in 0..6:
+   p0 = q + 7*(c-2)*8 + v  etc.
+```
+Let's define qptr = &q[7*(c-2+4)] (i.e. pointer to the first variable of cell c-2), and then s0 = *qptr, s1 = *(qptr+7), s2 = *(qptr+14), s3 = *(qptr+21), s4 = *(qptr+28) in units of doubles.
+
+Output: rightst[v] and leftst[v], v walking.
+
+So the variable loop can be:
+```
+  movq qptr, %rax
+  movq $0, %rX   ; v counter
+loop var:
+  load s0 = 8*0(%rax), s1 = 8*7(%rax), etc.
+  ... compute ...
+  store to rightst[v], leftst[v]
+  addq $8, %rax
+  addq $8, out ptrs
+  cmpq $7, counter
+  jl ...
+```
+
+That works and is compact. The body of the loop: compute b1,b2,b3,tau, c1,c2,c3, then the 6 stencils (r1..r3, l1..l3), weights, etc. That's about 100+ instructions, written once. 
+
+Now flatten computation: uses pressures and velocities around cell c. That's a separate small computation done once per c. Let's think about it.
+
+Flatten for cell c: values for j = c-1, c, c+1.
+
+For j:
+  p_{j-2}, p_{j-1}, p_{j+1}, p_{j+2}: indices 7*(j-2+4)+4, etc.
+  d = |p_{j+1} - p_{j-1}|
+  denom = |p_{j+2} - p_{j-2}|  ; beta = d / max(denom, 1e-99)
+
+Hmm: "beta is d divided by the absolute pressure difference between cells j+2 and j-2 (but by no less than 1e-99)". Ambiguous: "the absolute pressure difference ... (but by no less than 1e-99)" — the parenthetical modifies the divisor: d / max(|Δp|, 1e-99). That's my reading. Alternatively d/|Δp| but that quotient... no, "divided by ... (but by no less than 1e-99)" modifies the denominator being at least 1e-99. Yes: denominator max(|Δ|, 1e-99).
+
+  z = d / (gamma_j * p_j)
+  if u_{j+1} < u_{j-1}:
+     t1 = (0.85 - beta) / 0.10, clamp to [0,1] → t1 = min(max(t1,0),1)
+     t2 = (0.75 - z) / 0.50, cap at 1 → t2 = min(t2, 1)
+     val_j = max(t1, t2)
+  else val_j = 1
+coef[c] = min(val_{c-1}, val_c, val_{c+1}).
+
+Clamp to [0,1] of t1: "clamped to 0..1". So max 0 min 1. Use SSE minsd/maxsd. Note minsd/maxsd: minsd returns the second operand if NaN... We assume no NaNs since inputs are positive/finite presumably. Fine.
+
+Note that t2 is capped at 1 but not floored at 0. And then max(t1,t2) — since t1 >= 0, coef >= 0.
+
+Now reconstruct c_k = 1 + tau/(b_k + 1e-36). Here tau = |b1 - b3|.
+
+Requirement: "If (right - s2) times (s2 - left) is zero or negative, both become s2." So if (right-s2)*(s2-left) <= 0 then right = left = s2. Note this is applied per variable to the left/right face values of cell c. Then "Then raise the density of both face states to at least smalldens and their pressure to at least smallpres" — this applies to the whole state after all 7 variables computed: density is variable index 0 and pressure index 4. So clamp leftst[0], rightst[0] >= smalldens and leftst[4], rightst[4] >= smallpres.
+
+Careful with the mixing order: "Mix each with the cell value: value = coefficient * value + (1 - coefficient) * s2. If (right - s2)*(s2 - left) is zero or negative, both become s2." So mix first, then limiter check.
+
+Now for step 3, Riemann solver at face f (only when c >= 0 in our loop).
+
+Left state L = prevR (right-face state of cell f-1), right state R = leftst (left-face state of cell f).
+Check: "If any of the two densities or two pressures is above 0 but below tiny, the flux is zero." So condition: (0 < rhoL < tiny) or (0 < pL < tiny) or (0 < rhoR < tiny) or (0 < pR < tiny) → flux = 0. What if a density is <= 0? Since we clamped to smalldens>0 and smallpres>0, densities and pressures are positive. But the check is written generally. Let's implement: for each of the four values, if (val > 0 && val < tiny) → zero flux. Since val > 0 always after clamping (smalldens > 0), this reduces to val < tiny in practice. But I'll implement as: `ucomiss`-style... Let's implement: compute mask: (v < tiny) && (v > 0). With doubles: comparisons using `ucomisd`, set flags and branch. Simple approach: 
+
+```
+  ; v in xmm
+  xorpd t1,t1
+  ucomisd zero, v   ; if v <= 0 -> not trigger
+  jbe .notrig
+  ucomisd tiny, v   ; if v >= tiny -> not trig
+  jae .notrig
+  trig = 1
+```
+That's 4 checks → 8 branches. Alternatively use SIMD: pack the 4 values (rhoL, pL, rhoR, pR) into a vector (need AVX2 to compare 4 doubles... we have AVX2 allowed). Let's just use straightforward scalar branches with a flag; code simplicity is better than speed here. Actually maybe simpler: since all values are > 0 after clamping to smalldens/smallpres which are positive, and tiny is positive... but not guaranteed that smalldens < tiny or anything. Still, the check "above 0 but below tiny" with an always-positive value equals "below tiny". To be faithful, I'll include the "> 0" check. But actually, hmm, is it guaranteed that values are > 0? Yes: we clamp density to at least smalldens > 0 and pressure to at least smallpres > 0. So it must be <= tiny check... but wait, the flux being zero: but then in step 4, we still add the viscosity term. Note that "This is added to every face, including faces whose step-3 flux is zero." So if flux is zero from step 3, we still add viscosity. So we must not early-return before doing step 4 (or we do step 4 to a zeroed flux).
+
+Let's structure: compute flux[5] from step 3 (possibly all zeros), then add viscosity, store.
+
+Now the Riemann solver in detail.
+
+Per side (L and R): rho, u, v, w, p, gamma, eint (internal energy per unit volume).
+- sound speed a = sqrt(gamma * p / rho).
+- E = 0.5*rho*(u^2+v^2+w^2) + eint. Note eint is "internal energy per unit volume" so directly added.
+
+Hmm wait: the state is the (reconstructed) primitive state with 7 variables: density, x-vel, y-vel, z-vel, pressure, gamma, internal energy per unit volume. And E = 0.5*rho*|vel|^2 + eint.
+
+- conserved U = (rho, rho u, rho v, rho w, E).
+- flux F = (rho u, rho u u + p, rho u v, rho u w, (E+p) u).
+
+SL = min(uL - aL, uR - aR), SR = max(uL + aL, uR + aR).
+
+Hybrid branch: if hybrid != 0 and (shock[cell f-1] != 0 || shock[cell f] != 0):
+  if SL > 0: flux = FL
+  else if SR < 0: flux = FR
+  else: flux = (SR*FL - SL*FR + SR*SL*(UR - UL)) / (SR - SL)
+
+Else (non-hybrid or no shock):
+  if SL >= 0: use left side with S = SL.
+
+Let me re-read: "Otherwise: the left physical flux if SL >= 0; else the contact speed qs = ... and pressure ps = ...; use the left side with S = SL if qs >= 0, the right side with S = SR if qs < 0 and SR >= 0, and the right physical flux if SR < 0."
+
+Hmm, "use the left side with S = SL if qs >= 0" — but we're in the branch SL < 0, so the star state is used: For the chosen side, with r = (S - u)/(S - qs), the star state is (..., ...) and flux = side flux + S*(star - side conserved).
+
+So the cases:
+- SL >= 0: flux = FL (left physical flux).
+- SL < 0 and qs >= 0: choose left side, S = SL; flux = FL + SL*(UL* - UL).
+- SL < 0 and qs < 0 and SR >= 0: choose right side, S = SR; flux = FR + SR*(UR* - UR).
+- SL < 0 and SR < 0: flux = FR.
+
+Wait, if SR < 0 and qs < 0 we use FR. But what if SR < 0 and qs >= 0? Then per the rules, use left side with S = SL since qs >= 0. Hmm, the conditions as stated are ordered: "use the left side with S = SL if qs >= 0, the right side with S = SR if qs < 0 and SR >= 0, and the right physical flux if SR < 0". The last two overlap: "the right physical flux if SR < 0" — presumably if qs < 0 and SR < 0. Given the ordering, I'd implement:
+  if qs >= 0 → left star with S = SL
+  else if SR >= 0 → right star with S = SR
+  else → FR (right physical flux).
+And if SL >= 0 → FL (before computing qs).
+
+Actually if SL >= 0 we use FL directly. Then else chain as above. Since SL < 0 in that chain. Note if qs >= 0 and SR < 0... weird but use left star. OK.
+
+Now the star state formula:
+r = (S - u)/(S - qs)
+star = (rho r, rho r qs, rho v r, rho w r, E r + (ps qs - p u)/(S - qs))
+
+And flux = F + S*(star - U).
+
+So: flux_mass = rho u + S*(rho r - rho)
+flux_xmom = rho u^2 + p + S*(rho r qs - rho u)
+flux_ymom = rho u v + S*(rho v r - rho v) = rho u v + S rho v (r-1)
+flux_zmom = rho u w + S*(rho w r - rho w)
+flux_energy = (E+p) u + S*(E r + (ps qs - p u)/(S - qs) - E)
+
+Good.
+
+HLLC with Davis speeds. Fine.
+
+Now careful with the edge case SR - SL = 0 in the hybrid HLL formula. If SL = SR (e.g., degenerate), division by zero → inf/nan. Probably inputs avoid; but let's not worry too much — though I could guard: if SR - SL == 0... The spec doesn't mention. Skip.
+
+Also in the non-hybrid case, division by (S - qs): could be zero. Not mentioned. Skip.
+
+qs = (rhoR uR (SR - uR) - rhoL uL (SL - uL) + pL - pR) / (rhoR (SR - uR) - rhoL (SL - uL))
+ps = rhoL (SL - uL)(qs - uL) + pL.
+
+OK.
+
+Step 4: viscosity:
+nu = cvisc * max(uA - uB, 0), where A = cell f-1, B = cell f, u = x-velocity.
+conserved of a cell: (rho, rho u, rho v, rho w, rho(u^2+v^2+w^2)/2 + eint). Note: same as E computed earlier. Yes: density*(u²+v²+w²)/2 + internal energy per volume = 0.5*rho*|v|² + eint. Same as E for the Riemann solver. Good — same formula.
+
+flux += nu * (U_A - U_B).
+
+Note this uses the raw cell values from q (not reconstructed). Good.
+
+Now let's think about the full flux formula ordering and the assumption "flux is output only and its initial contents are undefined" — we write all 5 components every face. Good.
+
+Now let's write the code.
+
+Memory/layout planning. Stack frame (relative to rbp, negative offsets):
+- -8: saved rbp; we push rbp then mov rsp rbp. Let's just use rsp-relative or rbp-relative slots. I'll use rbp-relative with negative offsets; careful with alignment: rsp should be 16-byte aligned at function entry (call instruction pushes return address → rsp ≡ 8 mod 16). After push rbp (rbp = rsp), rsp ≡ 0 mod 16... let's compute: at entry rsp ≡ 8 (mod 16). push rbp → rsp ≡ 0. mov rbp,rsp. Then pushes of rbx, r12..r15 (5 pushes) → rsp ≡ 8 mod 16 (5 pushes * 8 = 40; 0 - 40 = -40 ≡ 8 mod 16). Then sub rsp, N with N ≡ 8 mod 16 to keep 16-alignment. Do we need 16-byte alignment? Only for movaps/aligned loads; I'll use movups/unaligned or scalar loads, so not needed. But let's keep it aligned anyway for safety (we might use vmovupd or sqrtsd which don't need it). I'll just make N a multiple of 8 and not worry.
+
+Actually, I realize I want quite a bit of scratch space. Let's enumerate slots needed per-cell computation and per-face computation. I'll allocate generously, e.g., 512 bytes.
+
+Let me now think about a concrete implementation with careful variable tracking. Because of the complexity, maybe a cleaner approach: use many stack slots as "local variables", and use registers for pointers.
+
+Let me define local storage (offsets from rbp, negative):
+```
+#define OFF(x) -x
+```
+Let's lay out:
+- leftst[7]  : 7 doubles (offsets -56 ... -8)? Let's assign contiguous blocks.
+
+Let me organize:
+Block A: leftst[7] at rbp-0x38..-0x8 (i.e., -56 .. -8). Since the first slot at rbp-8 is leftst[6]. Ok let's just do leftst[0] at rbp-56 through leftst[6] at rbp-8.
+Block B: rightst[7] at rbp-112 .. rbp-64 (rightst[0] = -112, ... rightst[6] = -64).
+Block C: prevR[7] at rbp-168 .. rbp-120.
+Block D: scalars (many): flattened coef, scratch for reconstruction, Riemann quantities.
+
+Let's think about how much scalar scratch is needed.
+
+Reconstruction body per variable needs s0..s4 (5 values). Can hold in xmm0..xmm4? Then b1,b2,b3,tau,c1,c2,c3, plus outputs. That's a lot; better to compute b's and c's in sequence storing to memory? Or use the register file smartly.
+
+We have 16 xmm registers in x86-64, all caller-saved and available. That's plenty for scalar work: xmm0..xmm15. But we need to keep some values across the loop (tiny, smalldens, smallpres, cvisc). Hmm, those can live in memory slots and be reloaded.
+
+Let me think about the overall control flow and which values need to survive across blocks. Actually, an approach that drastically simplifies: keep long-lived values in callee-saved GPRs where possible... but tiny etc. are doubles.
+
+Alternatively: store all parameters in memory slots in the prologue: argn (n) in r13, q in r12, shock in rbx, flux in r15, hybrid in r14d or so. tiny, smalldens, smallpres, cvisc stored in memory slots (or keep in xmm registers, but many other xmm values will clobber them).
+
+Let's store param doubles in memory: slots: tiny, smalldens, smallpres, cvisc.
+
+OK here's my plan for the main loop code:
+
+```
+; r12 = q base pointer (points to q[0], i.e. cell -4's first var)
+; r13 = n
+; rbx = shock base
+; r15 = flux base
+; r14 = hybrid (long)
+; r10 = pointer to q for cell (c-2) first variable  [i.e., &q[7*(c-2+4)]] = r12 + 56*(c+2)
+; r9  = pointer to cell c's first variable = r12 + 56*(c+4)
+; r8  = output pointers...
+```
+
+Main loop over c: c from -1 to n.
+
+Let me set: 
+- `cq` = &q[7*(c+4)] = r12 + 56*(c+4) — pointer to cell c variables.
+- `cq2` = &q[7*(c-2+4)] = cq - 56*6 = cq - 336? Since c-2 vs c: difference of 2 cells = 2*7*8 = 112 bytes. So cq2 = cq - 112. Wait 7 doubles/cell * 8 bytes = 56 bytes/cell. 2 cells = 112 bytes. So and `cq` = &q[7*(c+4)], so `cq2` = &q[7*(c-2+4)] = cq - 112. Right.
+
+For flatten we need pressures at cells c-3..c+3 and velocities at c-2..c+2. Fine with offsets from cq.
+
+Let's compute flatten:
+For j = c-1: cell pointer = cq - 56.
+   p_{j+1} = *(cq - 56 + 56 + 32) = *(cq + 32)  [pressure index 4 → offset 32]
+   p_{j-1} = *(cq - 56 - 56 + 32) = *(cq - 80)
+   p_{j+2} = *(cq + 56 + 32) = *(cq + 88)
+   p_{j-2} = *(cq - 112 + 32) = *(cq - 80)... 
+
+Hmm let me just define P(k) = pressure of cell k = *(r12 + 56*(k+4) + 32). And relative to cq = r12 + 56*(c+4): P(k) = *(cq + 56*(k-c) + 32).
+
+j = c-1: P(j+1)=P(c)= *(cq+32); P(j-1)=P(c-2)=*(cq-80); P(j+2)=P(c+1)=*(cq+88); P(j-2)=P(c-3)=*(cq-136).
+u_{j+1} = u(c) = *(cq+8); u_{j-1} = u(c-2) = *(cq-104).
+gamma_j = gamma(c-1) = *(cq-56+40) = *(cq-16); p_j = P(c-1) = *(cq-24).
+
+j = c: P(c)=*(cq+32); P(c-2)=*(cq-80); P(c+2)=*(cq+144); P(c-4)=*(cq-192)... 
+
+wait, P(j+2) - P(j-2) for j=c: P(c+2) - P(c-4). c-4 for c=-1 is -5, which is out of range! q only holds -4..n+3. Hmm!
+
+Let me recheck: the denominator is |p_{j+2} - p_{j-2}|. For j = c-1, c, c+1 with c from -1 to n: j ranges from -2 to n+1. Then j-2 ranges from -4 to n-1, and j+2 ranges from 0 to n+3. Great — so j-2 ≥ -4 and j+2 ≤ n+3. That's exactly within range. I made an error above: for j = c-1, j-2 = c-3 (min -4 when c=-1) and j+2 = c+1. Let me redo.
+
+j = c-1: j-2 = c-3, j-2+4 index = c+1... In terms of offsets from cq (=cell c):
+ P(c-3) = *(cq + 56*(-3) + 32) = *(cq - 168 + 32) = *(cq - 136). ✓ (as I had)
+ P(j+2) = P(c+1) = *(cq + 56 + 32) = *(cq + 88). ✓
+So for j=c-1: d = |P(c) - P(c-2)| = |*(cq+32) - *(cq-80)|; denom = |P(c+1) - P(c-3)| = |*(cq+88) - *(cq-136)|. Good.
+
+j = c: j-2 = c-2, j+2 = c+2. denom = |P(c+2) - P(c-2)| = |*(cq+144) - *(cq-80)|. j-1 = c-1, j+1 = c+1: d = |P(c+1) - P(c-1)| = |*(cq+88) - *(cq-24)|. u_{j+1} = u(c+1) = *(cq+64); u_{j-1} = u(c-1) = *(cq-48). gamma_j = *(cq+40); p_j = *(cq+32).
+
+j = c+1: j-2 = c-1, j+2 = c+3: denom = |P(c+3)-P(c-1)| = |*(cq+200) - *(cq-24)|. d = |P(c+2) - P(c)| = |*(cq+144) - *(cq+32)|. u_{j+1} = u(c+2) = *(cq+120); u_{j-1} = u(c) = *(cq+8). gamma_j = *(cq+96); p_j = *(cq+88).
+
+Great, all in range: min offset -136 (P(c-3), c=-1 → cell -4 ✓), max offset 200 (P(c+3), c=n → cell n+3 ✓).
+
+So we need cq for cell c and offsets.
+
+Now let's write the flatten code as a macro or just inline 3 times with different offsets (it's ~25 instructions each; 3x = 75). Fine, write a Gas macro:
+
+```
+.macro FLAT jc_off, jl_off, jr_off, jp_off, jpp_off, jmm_off, jgamma_off, jpj_off
+```
+Hmm, better to pass the offsets in bytes for each needed quantity. Let's define a macro with parameters: 
+- off_pjm1 (P of cell j-1) etc. Actually simpler: pass offset of the "j" cell from cq and then compute others as j±k*56. But GAS macro can do arithmetic in parameters. Let's use a macro taking `joff` = offset of cell j from cq in bytes, and compute the rest by arithmetic in the macro:
+  P(j+1) = joff + 56 + 32 = joff + 88
+  P(j-1) = joff - 56 + 32 = joff - 24
+  P(j+2) = joff + 112 + 32 = joff + 144
+  P(j-2) = joff - 112 + 32 = joff - 80
+  u(j+1) = joff + 56 + 8 = joff + 64
+  u(j-1) = joff - 56 + 8 = joff - 48
+  gamma(j) = joff + 40
+  P(j) = joff + 32
+
+Check with j = c-1 → joff = -56: P(j+1) = 32 ✓ (P(c)); P(j-1) = -80 ✓; P(j+2) = 88 ✓; P(j-2) = -136 ✓; u(j+1) = 8 ✓; u(j-1) = -104 ✓; gamma = -16 ✓; P(j) = -24 ✓. 
+
+Macro:
+```
+.macro FLATJ joff, out
+  movsd (\joff+88)(%r9), %xmm0   ; P(j+1)
+  movsd (\joff-24)(%r9), %xmm1   ; P(j-1)
+  subsd %xmm1, %xmm0
+  andpd absmask, %xmm0           ; d
+  movsd (\joff+144)(%r9), %xmm2  ; P(j+2)
+  movsd (\joff-80)(%r9), %xmm3   ; P(j-2)
+  subsd %xmm3, %xmm2
+  andpd absmask, %xmm2           ; denom
+  maxsd eps99, %xmm2             ; max(denom, 1e-99)
+  movapd %xmm0, %xmm4
+  divsd %xmm2, %xmm4             ; beta
+  movsd (\joff+32)(%r9), %xmm5   ; P(j)
+  mulsd (\joff+40)(%r9), %xmm5   ; gamma*P
+  movapd %xmm0, %xmm6
+  divsd %xmm5, %xmm6             ; z
+  ; velocity condition
+  movsd (\joff+64)(%r9), %xmm7   ; u(j+1)
+  ucomisd (\joff-48)(%r9), %xmm7 ; u(j+1) ? u(j-1)
+  jae .Lno\@                     ; if u(j+1) >= u(j-1) -> 1.0
+  ; t1 = (0.85 - beta)/0.1 clamped 0..1
+  movsd c85, %xmm7
+  subsd %xmm4, %xmm7             ; 0.85 - beta
+  divsd c10, %xmm7               ; /0.10
+  maxsd zero, %xmm7
+  minsd one, %xmm7
+  ; t2 = (0.75 - z)/0.5 capped at 1
+  movsd c75, %xmm8
+  subsd %xmm6, %xmm8
+  divsd c50, %xmm8
+  minsd one, %xmm8
+  maxsd %xmm7, %xmm8   ; max(t1, t2)  -> value
+  movsd %xmm8, (\out)  ; or min with current
+  jmp .Ldone\@
+.Lno\@:
+  movsd one, %xmm8
+  ; ... min with current
+.Ldone\@:
+.endm
+```
+Hmm but we need min of three values. Easiest: store the three values into memory slots and then compute min at the end. Or do min directly: keep "current min" in a register or memory; but the macro clobbers registers. Let's store each value into a temp slot and then combine with minsd.
+
+Actually simpler: compute value_j and store into memory temp, then coef = min of the three. Let's have three temp slots t0,t1,t2 and combine.
+
+Hmm, careful about `minsd` with a memory operand: minsd src, dst → dst = min(dst, src). `minsd .LC1(%rip), %xmm1` works (packed? minsd takes a memory operand as packed load then scalar min; fine).
+
+Regarding apsmask: to take absolute value, use `andpd` with a mask 0x7FFFFFFFFFFFFFFF. Then loads: `movapd absmask(%rip), %xmmN` then `andpd %xmmN, %xmm0`. Or use `andpd abs(%rip), %xmm0` directly as a memory operand (andpd accepts memory). Yes, andpd with memory source is fine and doesn't require alignment (the memory operand for andpd doesn't need alignment? Actually ANDPD requires 16-byte alignment for the memory operand! In x86, ANDPD with memory operand requires alignment unless it's VEX-encoded (VANDPD with memory doesn't require alignment). In 64-bit mode with flat model, the assembler might not complain but at runtime a misaligned address causes #GP. Since rip-relative alignment is under our control if the constant is 16-byte aligned in .rodata, it's fine. To be safe, I'll load the mask into a register with `movapd` (which requires alignment too) or use `movsd`+`pinsrq`... Simplest: put the abs mask in a 16-byte aligned .rodata location and use `movapd mask(%rip), %xmm9` and then `andpd %xmm9, %xmm0`. And ensure `.align 16` before it.
+
+Hmm, actually simpler for absolute value: use `andpd` with a register loaded via `movapd` from an aligned pool. Let's do that. Or I could use `vandpd mask(%rip), %xmm0, %xmm0` (AVX VEX form; memory operand need not be aligned). Actually with AVX, VANDPD xmm, xmm, m128 doesn't require alignment. But mixing AVX and legacy SSE without vzeroupper is fine on modern CPUs (though it can cause transition penalties; not a correctness issue). To keep things simple and robust, I'll use legacy SSE with an aligned mask, or... let me just use `andpd abs(%rip), %xmm0` with `.align 16` before the constant. That's simplest. GNU as will encode it as memory operand; if I place the constant at 16-byte alignment in .rodata, it will be aligned in the final image (since section alignment is preserved by the linker). Yes, fine.
+
+Hmm, but caution: multiple constants; I'll align the pool once at the start with `.align 16` and place all 16-byte-sized constants... but doubless at 8-byte spacing can break alignment. I'll just align each 16-byte group. Alternatively, avoid the mask entirely: another way to get |x| is to use `sqrtsd`? No. Use `ucomisd` and negation? Could do: `movapd %xmm0,%xmm1; subsd %xmm0, %xmm1`... no.
+
+Trick: |x| = sqrt(x*x)? Requires sqrtsd and could differ in rounding. Better to use the mask.
+
+Alternative trick without masks: x86 has no fabs in scalar SSE except `andpd`. Fine, use the mask.
+
+I'll define in .rodata:
+```
+.Labs:  .quad 0x7fffffffffffffff, 0x7fffffffffffffff
+```
+and align accordingly. Then use `andpd .Labs(%rip), %xmm0`. All other constants are 8-byte doubles loaded with movsd (no alignment requirement). Good — so only .Labs needs 16-byte alignment.
+
+Now, code structure. Let me write it as follows:
+
+```
+.text
+.globl spark_faceflux
+.type spark_faceflux, @function
+spark_faceflux:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $XXX, %rsp
+    ; save params
+    movq %rdi, %r13        ; n
+    movq %rsi, %r12        ; q
+    movq %rdx, %rbx        ; shock
+    movq %rcx, %r14        ; hybrid
+    movq %r8,  %r15        ; flux
+    movsd %xmm0, tiny(%rbp)
+    movsd %xmm1, smalldens(%rbp)
+    movsd %xmm2, smallpres(%rbp)
+    movsd %xmm3, cvisc(%rbp)
+```
+
+Then the main loop. Let me define pointer registers:
+- r9 = cq = pointer to cell c's variables (pointing at density).
+- Iterate c from -1 to n: cq starts at r12 + 56*(3) = r12+168 (for c=-1: 56*(-1+4)=56*3=168). Then increments by 56 each step. Steps: (n+1)+1 = n+2 iterations.
+- Face index f = c, used when c >= 0.
+
+Loop counter: use rcx or rdx as counter. Let's use r10 = remaining iterations = n+2, and r9 = cq.
+
+Also we need the cell index c for shock lookup: shock index for cell f-1 = (f-1)+1 = f, and for cell f = f+1. Since f = c (when c ≥ 0), shock[c] and shock[c+1]. In terms of byte offsets: shock[c] = *(rbx + 8*c), shock[c+1] = *(rbx + 8*(c+1)). We can track c in a register: c starts at -1 and increments.
+
+Plan register usage in the main loop:
+- r9 = cq (cell c pointer)
+- r10 = c index? Let's compute c from r9: c = (r9 - r12)/56 - 4. Messy. Let's just keep a register for c: r11 = c. Or derive shock pointer: shptr = rbx + 8*(c+1) = rbx + 8*f... For face f: shock indices f and f+1, so shock pointer = rbx + 8*f... Let's use r10 = &shock[f] = rbx + 8*f. Since f = c, and c runs -1..n, shock pointer would be rbx - 8 for c=-1 (unused), then r10 += 8 each iteration. And face flux pointer: r15 + 5*8*f = r15 + 40*f. Let's track: r11 = &flux[5*f] (for f ≥ 0). Initially f=-1, pointer = r15 - 40.
+
+Let me set up:
+```
+    leaq 168(%r12), %r9      ; cq for c = -1
+    leaq -8(%rbx), %r10      ; &shock[f] for f=-1 (unused, will increment at loop start?)
+    leaq -40(%r15), %r11     ; &flux[5*f] for f=-1
+    movq %r13, %rcx          ; counter = n+2 → addq $2, %rcx ; use rcx as counter
+```
+Wait, but I want to keep these pointers and increment at loop top or bottom consistently. Let's do: at the beginning of the loop body, we have r9 = cq for cell c, r10 = &shock[f] = &shock[c], r11 = &flux[5f] = &flux[5c]. Then at the end of body: r9 += 56, r10 += 8, r11 += 40, decrement counter, loop.
+
+Note that r10 and r11 are only valid for c ≥ 0 (holes at c = -1 but we don't use them then). But their addresses are computed but not dereferenced. Fine.
+
+Wait: careful — I use rcx as counter but rcx is caller-saved and I hold it across the loop; that's fine since nothing else clobbers it (no function calls). But easier: use r12? No, r12 = q. Use a dedicated register: we have r12,r13,r14,r15,rbx preserved. That's 5. Plus r8, r9, r10, r11 as scratch. Let's use r8 as the loop counter to keep rcx free... whatever. Let's use r8 = counter.
+
+Actually, I need to write the reconstruction variable loop which uses a walking pointer and counter. Let's plan the inner loop with:
+- r9 = cq (cell c)
+- r4/r5 for the variable loop? Let's do: rax = &q[7*(c-2+4)] = cq - 112 (pointer to s0 of current variable). Then loop v=0..6: load from (rax), 56(rax), 112(rax), 168(rax), 224(rax); store outputs at leftst[v], rightst[v] via pointers rsi and rdi? But rsi,rdi are being used as params already saved... we can use them as scratch now (their values stored to memory). Let's use rsi = pointer to leftst[v], rdi = pointer to rightst[v]; but careful: rdi holds n originally — already saved to r13.
+
+Hmm, but I also plan to use rsi/rdi for other things inside the loop. Let's write it out step by step, being careful.
+
+Let me now write the reconstruction inner loop in detail.
+
+Inputs: cq (r9), coef (in memory slot `coef`).
+
+```
+; rax = cq - 112  (pointer to s0 base)
+; r4 = leftst pointer (address of leftst[0])
+; r5 = rightst pointer
+; rcx = 7 counter  (or r8)
+```
+Wait, we need rax updated each iteration: rax += 8.
+
+Body:
+```
+  movsd 0(rax), %xmm0        ; s0
+  movsd 56(rax), %xmm1       ; s1
+  movsd 112(rax), %xmm2      ; s2
+  movsd 168(rax), %xmm3      ; s3
+  movsd 224(rax), %xmm4      ; s4
+  ; b1 = 13/12*(s0-2s1+s2)^2 + 1/4*(s0-4s1+3s2)^2
+  movsd 13o12(%rip), %xmm5
+  movsd %xmm0, %xmm6
+  subsd %xmm1, %xmm6
+  subsd %xmm1, %xmm6         ; s0 - 2 s1
+  addsd %xmm2, %xmm6         ; t1 = s0 - 2 s1 + s2
+  mulsd %xmm6, %xmm6
+  mulsd %xmm5, %xmm6         ; 13/12 * t1^2
+  ...
+```
+Careful with `subsd %xmm1, %xmm6` twice — that computes s0 - 2*s1 exactly? (s0 - s1) - s1 vs s0 - 2*s1: rounding could differ in principle. The spec computes (s0 - 2 s1 + s2)^2. Should I compute exactly as spec: s0 - 2*s1 + s2 in some order? Any reasonable evaluation order is acceptable presumably; but to be safe, compute 2*s1 explicitly then subtract. Let's compute: t = s0 - 2*s1 + s2 as ((s0 - (2*s1)) + s2). The natural reading. Rounding differences would be tiny; but tests might compare bit-exact? Unlikely to demand bit-exactness but let's follow a natural order: compute 2*s1 = s1+s1 (exact), then s0 - 2s1 (one rounding), then + s2 (one rounding). Or use fma? Not needed.
+
+Hmm, actually there might be an issue: the test might use a tolerance. I'll follow natural reading order.
+
+Let me define the computation sequences precisely:
+
+For b1:
+  a = s0 - 2*s1 + s2
+  b = s0 - 4*s1 + 3*s2
+  b1 = (13/12)*a*a + (1/4)*b*b
+
+For b2:
+  a = s1 - 2*s2 + s3
+  b = s1 - s3
+  b2 = (13/12)*a*a + (1/4)*b*b
+
+For b3:
+  a = s2 - 2*s3 + s4
+  b = 3*s2 - 4*s3 + s4
+  b3 = (13/12)*a*a + (1/4)*b*b
+
+tau = |b1 - b3|
+c_k = 1 + tau/(b_k + 1e-36)
+
+Right candidates:
+  r1 = (2*s0 - 7*s1 + 11*s2)/6
+  r2 = (-s1 + 5*s2 + 2*s3)/6
+  r3 = (2*s2 + 5*s3 - s4)/6
+weights: w1 = 0.1*c1, w2 = 0.6*c2, w3 = 0.3*c3; sum = w1+w2+w3
+right = (w1*r1 + w2*r2 + w3*r3)/sum
+
+Left candidates:
+  l1 = (-s0 + 5*s1 + 2*s2)/6
+  l2 = (2*s1 + 5*s2 - s3)/6
+  l3 = (11*s2 - 7*s3 + 2*s4)/6
+weights: w1' = 0.3*c1, w2' = 0.6*c2, w3' = 0.1*c3
+left = (w1'*l1 + w2'*l2 + w3'*l3)/sum'
+
+Mix:
+  right = coef*right + (1-coef)*s2
+  left = coef*left + (1-coef)*s2
+Limiter:
+  if (right - s2)*(s2 - left) <= 0: right = left = s2.
+
+Store right, left.
+
+Note: all this per variable - it's around 60-70 SSE instructions. Plus loop overhead. Manageable.
+
+Register allocation in this inner loop: s0..s4 in xmm0..xmm4. Then:
+- xmm5: 13/12 constant (loaded once outside loop? It's used 3 times; keep in xmm5 across the whole inner loop? The inner loop is over v and itself uses all these registers. We can load constants from memory each time — fine.)
+
+Let's write it using scratch xmm5..xmm12.
+
+Plan for the inner body (registers):
+xmm0..xmm4 = s0..s4
+xmm5 = temp for b1
+xmm6 = temp
+xmm7 = temp
+xmm8 = b1, xmm9 = b2, xmm10 = b3 → then tau, c1,c2,c3 in xmm8,9,10? Let's do:
+- Compute b1 → store to memory slot b1? Memory access might be simpler to track. But register-based is fine. Let me map:
+
+```
+ ; b1
+ movapd %xmm0,%xmm5 ; s0
+ subsd %xmm1,%xmm5 ;
+ subsd %xmm1,%xmm5 ; s0-2s1  -- Hmm rounding, do s1+s1 first.
+ 
+```
+Let's carefully do: 
+```
+ movapd %xmm1, %xmm5
+ addsd %xmm1, %xmm5      ; 2 s1
+ movapd %xmm0, %xmm6
+ subsd %xmm5, %xmm6      ; s0 - 2 s1
+ addsd %xmm2, %xmm6      ; a1
+ mulsd %xmm6, %xmm6      ; a1^2
+ ; b-part
+ movapd %xmm1, %xmm5
+ mulsd four? ...
+```
+Hmm, to compute s0 - 4 s1 + 3 s2: equivalent to (s0 - 2 s1 + s2) - 2*(s1 - ... let's not; just compute directly:
+ t = 4*s1 (= s1*4 or s1+s1+s1+s1; multiplication by 4 is exact except overflow). Use movapd %xmm1,%xmm5; addsd %xmm5,%xmm5 twice → exact. Or mulsd by constant 4 (exact). Use mulsd const4(%rip).
+ t = 3*s2: movapd %xmm2,%xmm7; addsd %xmm2,%xmm7 → 2 s2; addsd %xmm2,%xmm7 → 3 s2 (exact).
+ then xmm7 = 3s2 - 4s1 (one rounding); then + s0.
+
+Any association is fine. I'll use a straightforward chain with multiplication by small integer constants loaded from the constant pool to write clear code and reduce instruction count: constants 2,3,4,5,7,11,6(1/6),13/12,0.25,0.1,0.3,0.6,1e-36, etc.
+
+OK.
+
+Now, ordering matters for exact results but tolerance is presumably fine.
+
+Let me write out the inner loop body formally:
+
+```
+# rax = coef? no, coef is constant per cell: keep in a register e.g. xmm15? 
+```
+coef needs to persist through the inner loop: keep it in memory slot and reload, or in xmm14 (we control all registers). Let's keep coef in xmm14 across the inner loop — safe since nothing else uses it there. But careful: inner loop body must not clobber xmm14. OK.
+
+Also, 1 - coef: compute in xmm15 at the same time. Hmm, or just compute each time: subsd. Fine.
+
+Inner loop layout:
+
+```
+  leaq -112(%r9), %rax      ; s0 base
+  leaq leftst(%rbp), %rsi   ; left output ptr
+  leaq rightst(%rbp), %rdi  ; right output ptr
+  movq $7, %rcx
+.Lvar:
+  movsd (%rax), %xmm0
+  movsd 56(%rax), %xmm1
+  movsd 112(%rax), %xmm2
+  movsd 168(%rax), %xmm3
+  movsd 224(%rax), %xmm4
+  ; ---- b1
+  movsd two(%rip), %xmm5
+  movapd %xmm1, %xmm6
+  mulsd %xmm5, %xmm6        ; 2 s1
+  movapd %xmm0, %xmm7
+  subsd %xmm6, %xmm7
+  addsd %xmm2, %xmm7        ; a1
+  mulsd %xmm7, %xmm7        ; a1^2
+  movsd four(%rip), %xmm6
+  movapd %xmm1, %xmm8
+  mulsd %xmm6, %xmm8        ; 4 s1
+  movsd three(%rip), %xmm6
+  movapd %xmm2, %xmm9
+  mulsd %xmm6, %xmm9        ; 3 s2
+  subsd %xmm8, %xmm9        ; 3 s2 - 4 s1
+  addsd %xmm0, %xmm9        ; + s0
+  mulsd %xmm9, %xmm9        ; ^2
+  movsd c13_12(%rip), %xmm10
+  mulsd %xmm10, %xmm7       ; 13/12 a1^2
+  movsd c025(%rip), %xmm10
+  mulsd %xmm10, %xmm9       ; 1/4 * ...
+  addsd %xmm9, %xmm7        ; xmm7 = b1
+  ; ---- b2
+  movsd two(%rip), %xmm5
+  movapd %xmm2, %xmm6
+  mulsd %xmm5, %xmm6        ; 2 s2
+  movapd %xmm1, %xmm8
+  subsd %xmm6, %xmm8
+  addsd %xmm3, %xmm8        ; a2
+  mulsd %xmm8, %xmm8
+  movapd %xmm1, %xmm9
+  subsd %xmm3, %xmm9        ; s1 - s3
+  mulsd %xmm9, %xmm9
+  movsd c13_12(%rip), %xmm10
+  mulsd %xmm10, %xmm8
+  movsd c025(%rip), %xmm10
+  mulsd %xmm10, %xmm9
+  addsd %xmm9, %xmm8        ; xmm8 = b2
+  ; ---- b3
+  ...
+  ; xmm9 = b3
+  ; tau = |b1 - b3| : movapd %xmm7,%xmm10; subsd %xmm9,%xmm10; andpd abs,%xmm10
+  ; c1 = 1 + tau/(b1 + 1e-36): 
+  movapd %xmm7, %xmm11
+  addsd eps36(%rip), %xmm11
+  movapd %xmm10, %xmm12
+  divsd %xmm11, %xmm12
+  addsd one(%rip), %xmm12     ; xmm12 = c1
+  ; c2
+  movapd %xmm8, %xmm11
+  addsd eps36(%rip), %xmm11
+  movapd %xmm10, %xmm13
+  divsd %xmm11, %xmm13
+  addsd one(%rip), %xmm13     ; c2
+  ; c3
+  movapd %xmm9, %xmm11
+  addsd eps36(%rip), %xmm11
+  divsd %xmm11, %xmm10
+  addsd one(%rip), %xmm10     ; c3
+```
+Careful: xmm14 = coef, xmm15 = 1-coef must not be clobbered.
+
+Now candidates. Let's compute r1, r2, r3, l1, l2, l3 first (6 values), then weights and combine. We can reduce register pressure by computing weighted sums incrementally.
+
+Compute:
+```
+  ; helper: /6 → mulsd c1_6
+  ; r1 = (2 s0 - 7 s1 + 11 s2)/6
+  movsd seven, xmm7 ; but xmm7 currently holds b1 - we've used it for c1!
+```
+We need to reorder: after computing c1, c2, c3 in xmm12, xmm13, xmm10 and keeping b's freed, we need registers for the 6 stencil values. Let's compute each candidate and accumulate with weights:- w1 = 0.1*c1 (right) and w1' = 0.3*c1 (left); w2 = 0.6*c2 = w2'; w3 = 0.3*c3 (right) and w3' = 0.1*c3 (left).
+
+Plan:
+```
+  ; precompute weights:
+  ;   p1 = 0.1*c1  ; m1 = 0.3*c1
+  ;   p2 = 0.6*c2  ; m2 = 0.6*c2 (same)
+  ;   p3 = 0.3*c3  ; m3 = 0.1*c3
+  ; Keep c1 in xmm12, c2 in xmm13, c3 in xmm10.
+  
+  ; right sum = p1*r1 + p2*r2 + p3*r3, sumw = p1+p2+p3
+  ; left  sum = m1*l1 + m2*l2 + m3*l3, sumw = m1+m2+m3
+```
+We can compute the right side first, then the left.
+
+Registers during right computation: c1,c2,c3 in xmm12,13,10; we can recompute weights from c's on the fly.
+
+Right side:
+```
+  ; r1 = (2 s0 - 7 s1 + 11 s2)/6
+  movsd two(%rip), %xmm5
+  movapd %xmm0, %xmm6
+  mulsd %xmm5, %xmm6        ; 2 s0
+  movsd seven(%rip), %xmm5
+  movapd %xmm1, %xmm7
+  mulsd %xmm5, %xmm7        ; 7 s1
+  subsd %xmm7, %xmm6        ; 2 s0 - 7 s1
+  movsd eleven(%rip), %xmm5
+  movapd %xmm2, %xmm7
+  mulsd %xmm5, %xmm7        ; 11 s2
+  addsd %xmm7, %xmm6
+  mulsd c1_6(%rip), %xmm6   ; r1
+  ; weight
+  movsd c01(%rip), %xmm5
+  mulsd %xmm12, %xmm5       ; p1
+  mulsd %xmm5, %xmm6        ; p1*r1  → accumulate
+  movapd %xmm5, %xmm11      ; sumw = p1
+```
+etc. Let's just structure it: accumulator xmm11 (right weighted sum), xmm2... careful not to clobber s0..s4 (xmm0..xmm4) and c1,c2,c3 (xmm12,13,10) until all computed. So the free registers: xmm5,6,7,8,9,11. That's 6 free — enough.
+
+Body for r1:
+```
+  ; xmm6 = r1 (candidate)
+  ; xmm5 = weight
+  ; xmm11 = accumulator (right), xmm8 = accumulator (left)? 
+```
+But we also need left accumulator and the sum of weights. Let's compute the right side first completely, then the left.
+Right:
+ - xmm11 = weighted sum
+ - xmm9 = sum of weights
+Then right = xmm11 / xmm9 (store to rightout).
+Left:
+ - compute l1, l2, l3 weighted with 0.3, 0.6, 0.1, accumulate.
+
+Free regs for right: xmm5 (temp), xmm6 (candidate), xmm7 (temp), xmm8 (temp), xmm9 (sumw), xmm11 (acc). Yes fine.
+
+But careful, xmm10 = c3 must be preserved; also xmm12=c1, xmm13=c2 (I should double check no conflicts... but also note I used xmm13 — that's fine, SSE registers are all available).
+
+Hmm, we are out of free registers only if we need more than that. Let's carefully list used registers after c1,c2,c3 computed:
+xmm0..xmm4 = s0..s4
+xmm10 = c3, xmm12 = c1, xmm13 = c2
+xmm14 = coef, xmm15 = 1-coef
+Free: xmm5, xmm6, xmm7, xmm8, xmm9, xmm11. Exactly 6. 
+
+For right computation, we need temp for computing the lines. Let's see: 
+```
+  movsd two, %xmm5          ; 2
+  movapd %xmm0, %xmm6 
+  mulsd %xmm5, %xmm6        ; 2 s0   (xmm6 = temp)
+  movsd seven, %xmm7
+  movapd %xmm1, %xmm8
+  mulsd %xmm7, %xmm8        ; 7 s1   (xmm8)
+  subsd %xmm8, %xmm6        ; 2s0-7s1
+  movsd eleven, %xmm7
+  movapd %xmm2, %xmm8
+  mulsd %xmm7, %xmm8        ; 11 s2
+  addsd %xmm8, %xmm6        
+  mulsd c1_6, %xmm6         ; r1
+  movsd c01, %xmm5
+  mulsd %xmm12, %xmm5       ; p1 = 0.1 c1
+  mulsd %xmm5, %xmm6        ; p1 r1
+  movapd %xmm6, %xmm11      ; acc
+  movapd %xmm5, %xmm9       ; sumw
+```
+Second: r2 = (-s1 + 5 s2 + 2 s3)/6
+```
+  movsd c06, %xmm5
+  mulsd %xmm13, %xmm5       ; p2 = 0.6 c2
+  ; candidate
+  movsd five, %xmm7
+  movapd %xmm2, %xmm6
+  mulsd %xmm7, %xmm6        ; 5 s2
+  movsd two, %xmm7
+  movapd %xmm3, %xmm8
+  mulsd %xmm7, %xmm8        ; 2 s3
+  addsd %xmm8, %xmm6
+  movapd %xmm1, %xmm8
+  ; -s1 + ...
+  subsd? ; we need xmm6 - s1: subsd %xmm1, %xmm6  → this gives (5 s2 + 2 s3) - s1 which is right.
+```
+Careful with rounding order: (-s1 + 5 s2 + 2 s3)/6. Different order of additions may give slightly different results. Not critical. I'll do ((-s1 + 5 s2) + 2 s3)/6 or something natural. Let's just write natural:
+```
+  ; r2 = (-s1 + 5 s2 + 2 s3) / 6
+  movsd five, %xmm7
+  movapd %xmm2, %xmm6
+  mulsd %xmm7, %xmm6        ; 5 s2
+  subsd %xmm1, %xmm6        ; -s1 + 5 s2
+  movsd two, %xmm7
+  movapd %xmm3, %xmm8
+  mulsd %xmm7, %xmm8        ; 2 s3
+  addsd %xmm8, %xmm6        ; numerator
+  mulsd c1_6, %xmm6
+  mulsd %xmm5, %xmm6        ; p2 * r2
+  addsd %xmm6, %xmm11
+  addsd %xmm5, %xmm9
+```
+Third: r3 = (2 s2 + 5 s3 - s4)/6
+similar.
+
+Then right = xmm11/xmm9.
+
+Then left:
+l1 = (-s0 + 5 s1 + 2 s2)/6 with weight 0.3*c1
+l2 = (2 s1 + 5 s2 - s3)/6 with weight 0.6*c2
+l3 = (11 s2 - 7 s3 + 2 s4)/6 with weight 0.1*c3
+
+Note l3 = r1 with s4↔s0, s3↔s1 (symmetric). Anyway.
+
+Then mixing:
+```
+  ; right: xmm11 = result
+  ; multiply by coef, add (1-coef)*s2
+  mulsd %xmm14, %xmm11        ; coef * right
+  movapd %xmm2, %xmm6  ; s2  -- careful: s2 is xmm2
+  mulsd %xmm15, %xmm6  ; (1-coef)*s2
+  addsd %xmm6, %xmm11 ; right mixed
+```
+Wait: careful. `multsd %xmm14, %xmm11` where xmm14 = coef. OK.
+
+Then the limiter check:
+```
+  ; check (right - s2)*(s2 - left) <= 0 → both = s2
+  movapd %xmm11, %xmm6   ; right
+  subsd %xmm2, %xmm6     ; right - s2
+  movapd %xmm2, %xmm7
+  subsd %xmmleft, %xmm7  ; s2 - left
+  mulsd %xmm7, %xmm6     ; product
+  ; test sign: if product <= 0 (including zero, negatives) → replace
+  ucomisd zero, %xmm6    ; cmp 0 ? product.  Actually: ucomisd src,dst compares dst with src: sets flags for dst cmp src. So `ucomisd zero(%rip), %xmm6` compares xmm6 ? 0.
+  ja .Lok      ; if product > 0 keep
+  ; else set both to s2
+  movapd %xmm2, %xmm11
+  movapd %xmm2, leftst
+.Lok:
+```
+Note NaN cases: ucomisd with NaN sets CF=ZF=PF=1 → `ja` (CF=0 and ZF=0) not taken → replace. Fine.
+
+Then store: rightst[v] = xmm11, leftst[v] = leftreg.
+
+Then clamp density and pressure at the end (after the variable loop): if leftst[0] < smalldens → smalldens, similarly rightst[0], leftst[4], rightst[4] with smallpres. Use maxsd.
+
+Great. Then face flux computation for c ≥ 0.
+
+Now the flux computation. Let's lay out the state values. The left state (L) is prevR (7 doubles on stack), the right state (R) is leftst (7 doubles on stack).
+
+We need for each side:
+- rho, u, v, w, p, gamma, eint
+- a = sqrt(gamma*p/rho)
+- E = 0.5*rho*(u²+v²+w²) + eint
+- U (5), F (5)
+
+Let's compute for L and R and store to memory: e.g., UL[5], UR[5], FL[5], FR[5]. And SL, SR.
+
+Then cases.
+
+I'll store things in memory arrays to simplify: 
+- u_L, aL, etc. in scalars.
+
+Let's define memory slots (I'll name them):
+```
+Lst[7]  = prevR (the saved right-face state of cell c-1)
+Rst[7]  = leftst
+```
+Actually we can also just use the arrays directly with offsets.
+
+Plan the code:
+
+```
+.Lface:  ; c >= 0
+  ; --- compute per side
+  ; L side: base pointer in rsi (prevR), R side base in rdi (leftst)
+  ; We'll compute:
+  ;   uL = prevR[1], aL, EL, FL[5], UL[5]
+  ;   similarly R.
+```
+
+Let me define a macro SIDE(baseptr) that computes and stores to designated memory arrays. But macros with different output offsets...
+
+Maybe simpler: write the code twice (once for L, once for R) using pointers and temporary arrays. Since the state bases are in memory (prevR and leftst arrays) we could do it in a small loop over 2 sides! With side index 0/1, base pointer advancing from prevR to leftst... but prevR and leftst are adjacent stack blocks — if I place leftst immediately after prevR, then the two sides are contiguous 7-double blocks! prevR[7] then leftst[7]. Then a loop over 2 sides with base = &prevR + 14*8*side... wait 7 doubles = 56 bytes per side; contiguous: prevR at offset -168..-113, leftst at -112..-57. Then side loop iterates twice with base += 56.
+
+But note: the reconstruction loop also writes to leftst — which would need to be at the same place. That's fine.
+
+Similarly, we can compute and store outputs per side into arrays: e.g., sideA results (u, a, E, U[5], F[5]) into blocks. Let's allocate: for each side: a-block of [u, a, E] 3 doubles and U[5], F[5] 5 doubles each = 13 doubles. Two sides contiguous = 26 doubles = 208 bytes.
+
+Alternatively, for each side store 5 conserved + 5 flux + u + a = 12 doubles; lskip.
+
+Let's think: maybe I don't need a loop; just write it inline twice using different memory blocks and different temp register usage. It's more code but simpler to reason about. But error-prone for consistency.
+
+Let me use a macro `.macro SIDE sl_off`. Hmm. Alternatively write a loop:
+
+```
+  leaq sidebuf(%rbp), %r8   ; output block pointer
+  leaq prevR(%rbp), %rax    ; input state pointer
+  movq $2, %rcx
+.Lsides:
+  ; compute from (%rax): rho, u, v, w, p, gamma, eint
+  movsd 0(%rax), %xmm0      ; rho
+  movsd 8(%rax), %xmm1      ; u
+  movsd 16(%rax), %xmm2     ; v
+  movsd 24(%rax), %xmm3     ; w
+  movsd 32(%rax), %xmm4     ; p
+  movsd 40(%rax), %xmm5     ; gamma
+  movsd 48(%rax), %xmm6     ; eint
+  ; a = sqrt(gamma*p/rho)
+  mulsd %xmm4, %xmm5        ; gamma*p
+  divsd %xmm0, %xmm5        ; gamma p / rho
+  sqrtsd %xmm5, %xmm5       ; a
+  ; E = 0.5*rho*(u^2+v^2+w^2) + eint
+  movapd %xmm1, %xmm7
+  mulsd %xmm7, %xmm7        ; u^2
+  movapd %xmm2, %xmm8
+  mulsd %xmm8, %xmm8        ; v^2
+  addsd %xmm8, %xmm7
+  movapd %xmm3, %xmm8
+  mulsd %xmm8, %xmm8        ; w^2
+  addsd %xmm8, %xmm7        ; sum
+  mulsd %xmm0, %xmm7        ; rho*sum
+  mulsd half, %xmm7
+  addsd %xmm6, %xmm7        ; E
+  ; U = (rho, rho u, rho v, rho w, E)
+  movsd %xmm0, 0(%r8)       ; U0 = rho [wait, store U into U array]
+  ...
+```
+Let me define the side output block layout (13 doubles):
+  +0 u
+  +8 a
+  +16 E
+  +24 U0
+  +32 U1
+  +40 U2
+  +48 U3
+  +56 U4
+  +64 F0
+  +72 F1
+  +80 F2
+  +88 F3
+  +96 F4
+Total 13*8 = 104 bytes per side; two sides = 208 bytes.
+
+So side0 (L) at sidebuf, side1 (R) at sidebuf+104. We can also store rho, p, u for later use. Actually we need per side: rho, u, p, eint? For the Riemann solver we need rho, u, v, w, p per side for the star state computation. We can get them from the original state arrays (prevR and leftst) which remain intact. Good — let's keep pointers or recompute indices.
+
+Since the two state arrays are contiguous at prevR (left) and prevR+56 (right), and side output blocks are contiguous at sidebuf (left) and sidebuf+104 (right). Then in the solver we can access with offsets.
+
+For the solver, we need (per side): rho, u, v, w, p, a, E, U[5], F[5]. All accessible: rho = state[0], u = state[1], etc.
+
+Let's now write the solver.
+
+Compute:
+ SL = min(uL - aL, uR - aR)
+ SR = max(uL + aL, uR + aR)
+
+Check the tiny condition first (before computing? order doesn't matter as flux is zero regardless of the rest — but wait, if the zero condition holds, the flux is zero but we still add viscosity. And we don't want to divide by zero or produce NaN in the process... but we might compute sqrt etc. before deciding. Since this would only produce garbage in unused values, but if any produces a NaN in a value used later for the flux (which would be zeroed anyway) — we set flux to zero explicitly so no issue. But careful: if we zero the flux before computing, and then hand-craft. Let's handle the zero case early: check for tiny in the second stage of computing all the raw values but you can also do it at the beginning.
+
+Hmm, but a subtle point: if the check triggers, flux = 0 (all five components), and we skip all the Riemann computation. So: do the state computations first (safe: divisions are by densities ≥ smalldens > 0), check tiny condition and branch to set flux zero.
+
+But careful: the Riemann computation may involve division by 0 or produce NaNs but the results unused (NaN may be produced). Since we explicitly store zeros, that's fine. But NaN would also then be in scratch memory only. Fine.
+
+Let me now write the flux part:
+
+```
+  ; L = stateL = prevR(%rbp);  R = prevR+56
+  ; compute uL, aL, uR, aR, SL, SR
+  movsd L_u, %xmm? 
+```
+After the SIDE loop, the blocks contain u, a, E, U, F for each side.
+
+Let me assign registers in the solver:
+- L_u = sidebuf+0, L_a = sidebuf+8, L_E = sidebuf+16, LU0..4 = sidebuf+24..56, LF0..4 = sidebuf+64..96.
+- R_u = sidebuf+104+0 = +104, R_a = +112, R_E = +120, RU0..= +128..160, RF0.. = +168..200.
+
+Solver plan:
+
+```
+  movsd 0(sideL), %xmm0    ; uL
+  movsd 8(sideL), %xmm1    ; aL
+  movsd 104(sideL), %xmm2  ; uR
+  movsd 112(sideL), %xmm3  ; aR
+  movapd %xmm0, %xmm4
+  subsd %xmm1, %xmm4       ; uL - aL
+  movapd %xmm2, %xmm5
+  subsd %xmm3, %xmm5       ; uR - aR
+  minsd %xmm5, %xmm4       ; SL
+  movapd %xmm0, %xmm6
+  addsd %xmm1, %xmm6       ; uL + aL
+  movapd %xmm2, %xmm7
+  addsd %xmm3, %xmm7       ; uR + aR
+  maxsd %xmm7, %xmm6       ; SR
+```
+Store SL, SR to memory: sl, sr.
+
+Then check the tiny condition first (before computing? order doesn't matter as flux is zero regardless of the rest — but wait, if the zero condition holds, the flux is zero but we still add viscosity. And we don't want to divide by zero or produce NaN in the process... but we might compute sqrt etc. before deciding. Since this would only produce garbage in unused values, but if any produces a NaN in a value used later for the flux (which would be zeroed anyway) — we set flux to zero explicitly so no issue. But careful: if we zero the flux before computing, and then hand-craft. Let's handle the zero case early: check for tiny in the second stage of computing all the raw values but you can also do it at the beginning.
+
+Hmm, but a subtle point: if the check triggers, flux = 0 (all five components), and we skip all the Riemann computation. So: do the state computations first (safe: divisions are by densities ≥ smalldens > 0), check tiny condition and branch to set flux zero.
+
+But careful: the Riemann computation may involve division by 0 or produce NaNs but the results unused. Since we explicitly store zeros, that's fine. NaN would also then be in scratch memory only. Fine.
+
+Let me now write the flux part:
+
+```
+  ; L = stateL = prevR(%rbp);  R = prevR+56
+  ; compute uL, aL, uR, aR, SL, SR
+```
+
+Structure:
+```
+.Lcompute:
+  ; ... tiny check ...
+  je .Lzero_flux
+  ; compute SL, SR
+  ; hybrid branch
+  ; ...
+.Lzero_flux:
+  ; store zeros to flux components (they're stored anyway at the end from computed values, so instead set the 5 accumulator slots to zero)
+```
+
+Better: use 5 accumulator memory slots (fx[5]) to accumulate the flux; at the end, we add viscosity and write to the output. So in all branches, we set fx (5 doubles) to the appropriate values.
+
+Let me define the algorithm with accumulators fx0..fx4 (slots).
+Branches:
+1. tiny condition → fx = 0.
+2. hybrid && (shock flag): HLL(HLLC-free):
+   - SL > 0 → fx = FL
+   - SR < 0 → fx = FR
+   - else → (SR*FL - SL*FR + SR*SL*(UR-UL))/(SR-SL)
+3. else:
+   - SL >= 0 → fx = FL
+   - else compute qs, ps:
+     - qs >= 0 → left star with S=SL
+     - else if SR >= 0 → right star with S=SR
+     - else fx = FR
+
+We can accumulate fx in registers or memory. Memory slots are simplest (already defined). At the end, viscosity:
+
+```
+  ; nu = cvisc * max(uA - uB, 0), uA = u of cell f-1 = q pointer cell c-1, uB = cell c
+```
+u for cell c-1 = *(cq - 56 + 8) = *(cq - 48); u for cell c = *(cq + 8).
+nu = cvisc * max(uA - uB, 0).
+
+Conserved vector of cell A (cell f-1 = c-1): rho = *(cq-56), u = *(cq-48), v = *(cq-40), w = *(cq-32), p = *(cq-24), gamma = *(cq-16), eint = *(cq-8).
+Conserved: (rho, rho u, rho v, rho w, 0.5*rho*(u²+v²+w²) + eint).
+
+Note: I said earlier that's identical to E. Yes, same formula.
+
+For cell B (cell c) similar with base cq.
+
+Then flux += nu*(UA - UB).
+
+Then store 5 components to output (r11 = &flux[5f]).
+
+Also need to handle shock flags: shock[f] and shock[f+1] where f = c. r10 = &shock[c] = shock base + 8*c. So shock[f] = *(r10), shock[f+1] = *(8(%r10)).
+
+Now let's write all of this concretely. I'll write the code in a linear fashion with labels.
+
+Let me now carefully define the stack slots (rbp-relative, negative):
+
+```
+leftst    = -0x58   ... -0x08   (7 doubles: leftst[0] = -0x58, leftst[6] = -0x08)
+```
+Let me use variable names and compute offsets manually. I'll define symbolically in the source using a `.set` or just use macros. In GAS, I can write `movsd -168(%rbp), %xmm0`. Or use named constants via `.set`:
+
+Actually in GAS, you can do:
+```
+.set prevR, -168
+```
+Hmm, but then expressions like `movsd prevR(%rbp), %xmm0` work if `prevR` is a symbol/absolute constant. `.set name, value` creates an absolute symbol. Then `name(%rbp)` → the assembler resolves `name` as an absolute value... In GAS, `-168(%rbp)` works; and `(prevR)(%rbp)`? Let me test mentally: `movsd prevR(%rbp), %xmm0` where prevR = -168: the assembler tries to parse `prevR(%rbp)` as a memory operand with symbol displacement `prevR` and base register rbp. Since prevR is an absolute symbol, this should work, generating disp = -168. I believe this works in GAS (it's commonly used: `.set BUF, -64` then `mov BUF(%rbp), %rax`). Hmm — I'm not 100% certain but I think it works with `.equ`. To be safest, I'll just use numeric literals with comments. That's verbose but reliable. Alternatively define the constants via macros: `.macro movsd_off name, reg`. Simpler: numeric literals + comments.
+
+Actually, a cleaner approach: use `rsp`-relative addressing with a fixed stack area and numeric offsets. But `rbp`-relative is nicer. Let me just use numbers with comments.
+
+Let me now define the stack layout concretely (offsets from rbp, all negative):
+
+Save regs: push rbp (rbp), push rbx, r12, r13, r14, r15. Then sub rsp, N.
+
+Slots (going up from -1 toward more negative):
+- 8(%rbp) = return address region; -8 is first slot.
+
+Let me allocate:
+```
+; state of previous cell's right-face state: prevR[7]
+prevR0 = -168 ; prevR[i] = -168 + 8*i ; prevR6 = -120
+; left state of current cell: leftst[7]
+leftst0 = -112 ; leftst[i] = -112+8i ; leftst6 = -64
+; right state of current cell: rightst[7]
+rightst0 = -56 ; rightst6 = -8
+```
+Wait, but I wanted prevR and leftst to be contiguous so a 2-side loop can walk from prevR to leftst. prevR[7] then leftst[7]: prevR at -168..-120, leftst at -112..-64. Contiguous! Because -168 + 7*8 = -168+56 = -112 = leftst0. ✓. And rightst at -56..-8. Not contiguous with leftst, but that's fine — the side loop uses prevR|leftst.
+
+Then further slots (more negative):
+```
+-176: coef
+-184: 1-coef
+-192: tmp0 (flatten temps...)
+-200: tmp1
+-208: tmp2
+-216: tmp3
+...
+```
+Hmm, also for the flatten we need three temp values then min. I'll use: f0 = -192, f1 = -200, f2 = -208.
+
+Then side buffers:
+sideL at -312 (13 doubles: -312..-209)? Let's compute: side block 13 doubles = 104 bytes. sideL: -312 .. -209 (offsets -312, -304, ..., -216? careful: -312 + 8*12 = -312+96 = -216; so sideL occupies -312..-209 (byte range -312 to -209). Then sideR at -208..-105? -208 + 96 = -112 → occupies -208..-105. But that clashes with leftst at -112..-64! Conflict.
+
+Let me redo the layout carefully from scratch, listing all blocks with sizes.
+
+Blocks:
+1. prevR[7] : 7 doubles = 56 bytes
+2. leftst[7]: 56 bytes
+3. rightst[7]: 56 bytes
+4. sideL: 13 doubles = 104 bytes
+5. sideR: 13 doubles = 104 bytes
+6. fx[5] accumulators: 5 doubles = 40 bytes
+7. scalars: coef, 1-coef, SL, SR, qs, ps, nu, plus a few temps: say 8 doubles = 64 bytes.
+
+Total: 56*3 + 104*2 + 40 + 64 = 168 + 208 + 40 + 64 = 480 bytes.
+
+Let's lay out from -8 downward:
+- rightst: -56 .. -8     (rightst[0]=-56, ..., rightst[6]=-8)  [56 bytes]
+- leftst: -112 .. -64    (leftst[0]=-112, ..., leftst[6]=-64)
+- prevR: -168 .. -120    (prevR[0]=-168, ..., prevR[6]=-120)
+
+Then prevR|leftst contiguous block of 14 doubles from -168 to -64. ✓ (as intended)
+
+- sideL block starting at -272: 13 doubles: -272 .. -176? -272 + 8*12 = -272+96 = -176. So occupies -272..-169. That conflicts with prevR at -168..-120? No conflict (byte range -272..-169 ends at -169 < -168). ✓ Good.
+
+So sideL: base -272, size 104 → range [-272, -168). ✓
+- sideR: base -376 → range [-376, -272). ✓ (13 doubles: -376..-280; range [-376,-272))
+
+- fx[5]: base -416 → [-416, -376). fx[i] = -416+8i.
+- scalars: -472 .. -416: that's 7 doubles: -472,-464,-456,-448,-440,-432,-424. Let's say:
+  coef = -472, onemu = -464, SL = -456, SR = -448, qs = -440, ps = -432, nu = -424. (7)
+
+Total from -8 to -472 = 464 bytes + one more slot maybe. Use `subq $480, %rsp` and ensure alignment.
+
+Let's compute alignment: after the prologue: entry rsp ≡ 8 mod 16. push rbp → rsp ≡ 0. Then mov rbp, rsp. Then 5 pushes (rbx, r12, r13, r14, r15) → rsp = rbp - 40 ≡ 8 mod 16. Then sub rsp, X: we want rsp aligned to 16 for good measure; X ≡ 8 (mod 16). If X = 472: 472 mod 16 = 472 - 464 = 8 ✓. So `subq $472, %rsp`? Hmm, we need the stack to at least cover down to -472 which is rbp-472. rsp after sub = rbp-40-472 = rbp-512. That covers -472 easily. Actually let's just do subq $480 where the slots are within rbp-40-X..rbp-40. Since rsp = rbp - 40 - X, and our deepest slot is -472, we need 40 + X ≥ 472 → X ≥ 432. Take X = 472 (≡ 8 mod 16) or 440? Let's just use X = 480 and not care about exact alignment (SSE ops with memory operands: movsd doesn't require alignment; andpd we said requires 16-byte alignment of the absolute constant, which is in .rodata, not the stack). So alignment of rsp is not important. Use `subq $480, %rsp`.
+
+Hmm, but wait: do I use any instruction requiring aligned stack memory? I'll avoid movaps to stack; use movsd/movupd/movups/unpcklpd style. `unpcklpd` with memory also requires alignment! Avoid. `movapd` from a register to a register is fine. For stack I'll use `movsd` and `movq` — but note: `movq %xmm0, mem` and `movq mem, %xmm0` are fine (no alignment).
+
+Careful: `movapd %xmm1, %xmm2` reg-reg is fine.
+
+OK so avoid movaps/movapd/movupd with memory operands to stack; only use register forms. In .rodata, keep the mask 16-byte aligned.
+
+Now, let's also handle: the loop over variables in the reconstruction uses rax as walking pointer into q and rsi/rdi as output walking pointers. Let me double check: rsi/rdi are free (params saved). Also we use rcx as loop counter or r8. Let's use rcx (preserved for nothing else across this).
+
+Wait — in the main loop I use r10 and r11 as face pointers; those are preserved across the inner loops since the inner code doesn't use them. And r8 = main loop counter. Let's set that up.
+
+Main loop registers:
+- r12 = q base (callee-saved)
+- r13 = n (callee-saved)
+- r14 = hybrid (callee-saved)
+- r15 = flux base (callee-saved)
+- rbx = shock base (callee-saved)
+- r8 = remaining iterations counter (main loop) — caller-saved but preserved inside.
+- r9 = cq (pointer to cell c variables) — caller-saved.
+- r10 = &shock[c]  (pointer)
+- r11 = &flux[5c]  (pointer)
+
+Let's write the code now in full detail.
+
+### Prologue
+
+```
+    .text
+    .globl spark_faceflux
+    .type spark_faceflux, @function
+spark_faceflux:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $480, %rsp
+
+    movq %rdi, %r13          ; n
+    movq %rsi, %r12          ; q
+    movq %rdx, %rbx          ; shock
+    movq %rcx, %r14          ; hybrid
+    movq %r8, %r15           ; flux
+    movsd %xmm0, -472(%rbp)  ; tiny
+    movsd %xmm1, -464(%rbp)  ; smalldens
+    movsd %xmm2, -456(%rbp)  ; smallpres
+    movsd %xmm3, -448(%rbp)  ; cvisc
+```
+Hmm, I earlier assigned: coef=-472, onemu=-464, SL=-456, SR=-448, qs=-440, ps=-432, nu=-424. Let me re-assign slot names to include the params:
+
+New scalar slot list (7 params + working):
+- tiny = -416? Let's lay out the scalars region from -424 up to -496 if needed. Let's take: scalars at [-520, -416) = 13 doubles (104 bytes):
+  -520: tiny
+  -512: smalldens
+  -504: smallpres
+  -496: cvisc
+  -488: coef
+  -480: onemu (1-coef)
+  -472: SL
+  -464: SR
+  -456: qs
+  -448: ps
+  -440: nu
+  -432: spare (sA? uA?) 
+  -424: spare
+
+And fx[5] at [-416, -376): fx0=-416, fx1=-408, fx2=-400, fx3=-392, fx4=-384.
+
+Then sideL at -272, sideR at -376. Wait, sideR base -376 conflicts with fx4 = -384..-377, ok: fx block is [-416,-376) and sideR base -376 → [-376, -272) ✓ no overlap.
+
+Deepest slot -520. So rsp must be ≤ rbp-520. rsp = rbp - 40 - X → need X ≥ 480. Take X = 488 (≡ 8 mod 16: 488 = 30*16+8 ✓). Or X = 480 gives rsp = rbp-520 exactly = the deep slot start. The slot [rbp-520, rbp-512) is within [rsp, rbp). rsp = rbp-520 means the region from rsp to rbp is 520 bytes; the slot at rbp-520 is exactly at rsp, which is fine. But then another interrupt pushing below rsp is fine.
+
+Let's take X = 504 to be safe (504 mod 16 = 8 ✓; 504 = 31*16 + 8). rsp = rbp - 544. Fine. Let's use `subq $504, %rsp`.
+
+Actually, careful about one thing: `-520(%rbp)` etc. are negative offsets, which the assembler encodes as 32-bit displacements — fine.
+
+### Main loop setup
+
+```
+    ; c starts at -1: cq = r12 + 56*(c+4) = r12 + 56*3 = r12 + 168
+    leaq 168(%r12), %r9
+    ; r10 = &shock[c] = rbx + 8*c = rbx - 8 (for c=-1)
+    leaq -8(%rbx), %r10
+    ; r11 = &flux[5c] = r15 + 40*c = r15 - 40
+    leaq -40(%r15), %r11
+    movq %r13, %r8
+    addq $2, %r8             ; iterations = n+2
+```
+
+Loop:
+```
+.Lcell:  
+   ; (r9 = &q cell c, r10 = &shock[c], r11 = &flux[5c])
+   ; --- flatten coefficient of cell c (requirements: pressures c-3..c+3)
+   ...
+   ; --- reconstruction: writes leftst[7], rightst[7]
+   ...
+   ; --- if c >= 0: face flux
+   cmpl $0, %r9? 
+```
+Hmm we need to know c >= 0. Track a flag/counter in a register. Options: use a separate register for c. Let's use rdx as c: starts at -1 and increments. rdx is free.
+
+Actually we can just derive from r10: c >= 0 iff r10 >= rbx. Use `cmpq %rbx, %r10; jl .Lskipface`. Since r10 = rbx + 8c. That works: c ≥ 0 iff r10 ≥ rbx. Use `cmpq %rbx, %r10; jge .Lface`. Nice trick but adds confusion. Let's just keep a counter: rdx = c (from -1 to n). Fine, but the main loop counter r8 must be preserved in the inner loops too. OK.
+
+Actually simpler: make the main loop counter r8 = remaining cells and note that c ≥ 0 for all but the first iteration, so we could handle cell c = -1 outside the loop... Not simpler — we'd duplicate the code. Use the r10 comparison trick: `cmpq %rbx, %r10; jb .Lskip` (if r10 < rbx → c<0 skip). Since both are pointers into the shock array, unsigned comparison works.
+
+Hmm, careful: for c = -1, r10 = rbx - 8 < rbx ✓ skip; for c = 0, r10 = rbx → not below → do face 0 ✓. Good.
+
+### Flattening code
+
+```
+   ; coefficient for cell c: min over j = c-1, c, c+1
+   ; write to -488(%rbp) as coef
+   ; use macro FLATJ joff with joff = -56, 0, +56
+```
+
+Macro definition. Let me write the macro carefully:
+
+```
+.macro FLATJ jdisp, outdisp
+    movsd (\jdisp+88)(%r9), %xmm0      ; P(j+1)
+    movsd (\jdisp-24)(%r9), %xmm1      ; P(j-1)
+    subsd %xmm1, %xmm0                 ; P(j+1)-P(j-1)
+    andpd .Labs(%rip), %xmm0           ; d
+    movsd (\jdisp+144)(%r9), %xmm2     ; P(j+2)
+    movsd (\jdisp-80)(%r9), %xmm3      ; P(j-2)
+    subsd %xmm3, %xmm2
+    andpd .Labs(%rip), %xmm2           ; |P(j+2)-P(j-2)|
+    maxsd .Leps99(%rip), %xmm2         ; denominator
+    divsd %xmm2, %xmm0                 ; beta   (xmm0 = beta)
+    movsd (\jdisp+32)(%r9), %xmm4      ; P(j)
+    mulsd (\jdisp+40)(%r9), %xmm4      ; gamma_j * P(j)
+    divsd %xmm4, %xmm0                 ; z   ... careful: need both beta and z.
+```
+Hmm, beta and z: z = d/(gamma*P), beta = d/denom. Compute d in xmm0, then:
+```
+    movapd %xmm0, %xmm3
+    divsd %xmm2, %xmm3       ; beta
+    divsd %xmm4, %xmm0       ; z
+```
+Then:
+```
+    movsd (\jdisp+64)(%r9), %xmm5     ; u(j+1)
+    ucomisd (\jdisp-48)(%r9), %xmm5   ; u(j+1) ? u(j-1)
+    jae .Lnocol\@                     ; if u(j+1) >= u(j-1) → 1.0  (use unsigned? no, use jae for >= with ucomisd: ucomisd sets flags like unsigned comparison of the bits... for normal numbers jae means >= works; NaN → CF=ZF=PF=1 → jae (CF=0 false? jae = jump if CF=0). With NaN, CF = 1 → not taken → goes to the "value <" branch. Hmm. Negligible.)
+    
+    ; t1 = clamp((0.85 - beta)/0.10, 0, 1)
+    movsd .L85(%rip), %xmm5
+    subsd %xmm3, %xmm5
+    divsd .L10(%rip), %xmm5
+    maxsd .Lzero(%rip), %xmm5
+    minsd .Lone(%rip), %xmm5
+    ; t2 = min((0.75 - z)/0.50, 1)
+    movsd .L75(%rip), %xmm6
+    subsd %xmm0, %xmm6
+    divsd .L50(%rip), %xmm6
+    minsd .Lone(%rip), %xmm6
+    maxsd %xmm5, %xmm6         ; max(t1, t2)
+    movsd %xmm6, (\outdisp)(%rbp)
+    jmp .Lflatend\@
+.Lnocol\@:
+    movsd .Lone(%rip), %xmm5
+    movsd %xmm5, (\outdisp)(%rbp)
+.Lflatend\@:
+.endm
+```
+Note: with GAS macros, `\@` gives a unique counter per macro expansion → unique labels. Good. Also `\jdisp` will be a number like -56; writing `(\jdisp+88)` requires parentheses; GAS accepts `(-56+88)(%r9)` = `32(%r9)`. Should be fine. To be safe use explicit numeric arithmetic: GAS evaluates constant expressions in operands. Yes.
+
+Hmm, `\outdisp` — \outdisp(%rbp) like -528(%rbp).
+
+We need three temp slots for the values: let's add slots: fv0, fv1, fv2. Adjust the scalar region: make it 16 doubles maybe. Let's allocate:
+- fv0 = -528, fv1 = -536, fv2 = -544. Then deepest = -544. Then rsp = rbp - 40 - X ≤ -544 → X ≥ 504. X = 504 works exactly. Let's use X = 520 (520 mod 16 = 8 ✓; 520 = 32*16+8). rsp = rbp-560 ✓.
+
+So final scalar region:
+-544 fv2
+-536 fv1
+-528 fv0
+-520 tiny
+-512 smalldens
+-504 smallpres
+-496 cvisc
+-488 coef
+-480 onemu
+-472 SL
+-464 SR
+-456 qs
+-448 ps
+-440 nu
+-432 spare1
+-424 spare2
+
+Good.
+
+After the three FLATJ calls:
+```
+    movsd -536(%rbp), %xmm0   ; fv1
+    minsd -528(%rbp), %xmm0   ; min(fv1, fv0)
+    minsd -544(%rbp), %xmm0   ; min(..., fv2)
+    movsd %xmm0, -488(%rbp)   ; coef
+    movsd .Lone(%rip), %xmm1
+    subsd %xmm0, %xmm1
+    movsd %xmm1, -480(%rbp)   ; 1 - coef
+```
+
+### Reconstruction
+
+```
+    leaq -112(%r9), %rax       ; pointer to s0 (cell c-2)
+    leaq -112(%rbp), %rsi      ; leftst walking output pointer
+    leaq -56(%rbp), %rdi       ; rightst walking output pointer
+    movq $7, %rcx
+.Lvar:
+    movsd (%rax), %xmm0
+    movsd 56(%rax), %xmm1
+    movsd 112(%rax), %xmm2
+    movsd 168(%rax), %xmm3
+    movsd 224(%rax), %xmm4
+    ... (compute) ...
+    movsd %xmm11, (%rdi)       ; rightst[v]
+    movsd <left>, (%rsi)       ; leftst[v]
+    addq $8, %rax
+    addq $8, %rsi
+    addq $8, %rdi
+    decq %rcx
+    jnz .Lvar
+```
+Wait: careful. rax points to cell (c-2)'s variable v: &q[7*((c-2)+4) + v] = cq - 112 + 8*v. For v=0: rax = cq-112 → s0. Then s1 = rax+56 (that's q[7*((c-1)+4)+v]) = cq - 56 + 8v. Since rax = cq-112+8v, rax+56 = cq-56+8v ✓. s4 = rax + 224 = cq + 112 + 8v ✓ (cell c+2). 
+
+Now, the full variable-loop body. Let me write it with careful register allocation:
+
+Registers:
+xmm0 = s0, xmm1 = s1, xmm2 = s2, xmm3 = s3, xmm4 = s4
+xmm14 = coef, xmm15 = 1-coef (loaded before each iteration? They stay across the inner loop since the body doesn't modify them.)
+
+Body:
+
+```
+    ; ---------- b1
+    movapd %xmm1, %xmm5
+    addsd %xmm1, %xmm5            ; 2 s1
+    movapd %xmm0, %xmm6
+    subsd %xmm5, %xmm6            ; s0 - 2 s1
+    addsd %xmm2, %xmm6            ; a1 = s0 - 2 s1 + s2
+    mulsd %xmm6, %xmm6            ; a1^2
+    movapd %xmm2, %xmm5
+    addsd %xmm2, %xmm5            ; 2 s2
+    addsd %xmm2, %xmm5            ; 3 s2
+    movapd %xmm5, %xmm7
+    subsd %xmm1, %xmm7            ; 3 s2 - s1
+    subsd %xmm1, %xmm7            ; 3 s2 - 2 s1
+    subsd %xmm1, %xmm7            ; 3 s2 - 3 s1
+    subsd %xmm1, %xmm7            ; 3 s2 - 4 s1
+    addsd %xmm0, %xmm7            ; + s0   -> b1 second term input
+    mulsd %xmm7, %xmm7
+```
+Hmm, repeated subtraction introduces rounding differences vs. explicit 4*s1. Let's use multiplications with explicit constants to mirror the mathematical expressions (single rounding each):
+```
+    ; xmm7 = 3*s2 - 4*s1 + s0
+    movapd %xmm2, %xmm7
+    mulsd .L3(%rip), %xmm7       ; 3 s2
+    movapd %xmm1, %xmm8
+    mulsd .L4(%rip), %xmm8       ; 4 s1
+    subsd %xmm8, %xmm7           ; 3 s2 - 4 s1
+    addsd %xmm0, %xmm7           ; + s0
+    mulsd %xmm7, %xmm7
+```
+Multiplication by an integer constant like 3.0 is exact (product of two doubles 3 and s2 is exactly representable? Not always exact — e.g. 3*s2 rounds once. But 3*s2 where s2 is a double: the product is exactly representable in double precision only if s2 has limited mantissa... e.g. s2 = 1/3; 3*(1/3) = 1 exactly? 1/3 in double is 0.333...binary; multiplied by 3 gives exactly 1.0? The exact product of the double 1/3 (a 53-bit number) and 3 is exactly representable since multiplying by 3 can increase the mantissa by 2 bits, possibly requiring rounding. So a single rounding occurs. Whereas s2+s2+s2 (two roundings). The spec's exact evaluation isn't specified anyway. I'll use mulsd with constants - it's clean and matches "3 s2" literally.
+
+I'll use explicit constants: 2,3,4,5,7,11.
+
+OK here's the plan for the body with register use:
+- xmm5, xmm6, xmm7, xmm8, xmm9, xmm11 free.
+- Need also c1,c2,c3 in xmm12, xmm13, xmm10 (and later free them).
+
+Sequence:
+
+```
+# b1
+    movapd %xmm1, %xmm5
+    addsd %xmm1, %xmm5          ; 2 s1  (or mulsd .L2)
+    movapd %xmm0, %xmm6
+    subsd %xmm5, %xmm6
+    addsd %xmm2, %xmm6          ; t1a
+    mulsd %xmm6, %xmm6          ; t1a^2
+    
+    movapd %xmm2, %xmm5
+    mulsd .L3(%rip), %xmm5      ; 3 s2
+    movapd %xmm1, %xmm7
+    mulsd .L4(%rip), %xmm7      ; 4 s1
+    subsd %xmm7, %xmm5          ; 3 s2 - 4 s1
+    addsd %xmm0, %xmm5          ; t1b
+    mulsd %xmm5, %xmm5
+    
+    movsd .L13_12(%rip), %xmm7
+    mulsd %xmm7, %xmm6          ; 13/12 t1a^2
+    movsd .L025(%rip), %xmm7
+    mulsd %xmm7, %xmm5          ; 1/4 t1b^2
+    addsd %xmm5, %xmm6          ; b1 in xmm6
+
+# b2
+    movapd %xmm2, %xmm5
+    addsd %xmm2, %xmm5          ; 2 s2
+    movapd %xmm1, %xmm7
+    subsd %xmm5, %xmm7          ; s1 - 2 s2
+    addsd %xmm3, %xmm7          ; t2a
+    mulsd %xmm7, %xmm7
+    
+    movapd %xmm1, %xmm5
+    subsd %xmm3, %xmm5          ; s1 - s3
+    mulsd %xmm5, %xmm5          ; t2b^2
+    
+    movsd .L13_12(%rip), %xmm8
+    mulsd %xmm8, %xmm7
+    movsd .L025(%rip), %xmm8
+    mulsd %xmm8, %xmm5
+    addsd %xmm5, %xmm7          ; b2 in xmm7
+
+# b3
+    movapd %xmm3, %xmm5
+    addsd %xmm3, %xmm5          ; 2 s3
+    movapd %xmm2, %xmm8
+    subsd %xmm5, %xmm8          ; s2 - 2 s3
+    addsd %xmm4, %xmm8          ; t3a
+    mulsd %xmm8, %xmm8
+    
+    movapd %xmm2, %xmm5
+    mulsd .L3(%rip), %xmm5      ; 3 s2
+    movapd %xmm3, %xmm9
+    mulsd .L4(%rip), %xmm9      ; 4 s3
+    subsd %xmm9, %xmm5          ; 3 s2 - 4 s3
+    addsd %xmm4, %xmm5          ; t3b
+    mulsd %xmm5, %xmm5
+    
+    movsd .L13_12(%rip), %xmm9
+    mulsd %xmm9, %xmm8
+    movsd .L025(%rip), %xmm9
+    mulsd %xmm9, %xmm5
+    addsd %xmm5, %xmm8          ; b3 in xmm8
+```
+Now b1 in xmm6, b2 in xmm7, b3 in xmm8. tau = |b1 - b3|:
+```
+    movapd %xmm6, %xmm9
+    subsd %xmm8, %xmm9      ; b1 - b3
+    andpd .Labs(%rip), %xmm9 ; tau
+```
+c1 = 1 + tau/(b1+1e-36):
+```
+    movapd %xmm6, %xmm11
+    addsd .Leps36(%rip), %xmm11
+    movapd %xmm9, %xmm12
+    divsd %xmm11, %xmm12
+    addsd .Lone(%rip), %xmm12   ; c1
+    movapd %xmm7, %xmm11
+    addsd .Leps36(%rip), %xmm11
+    movapd %xmm9, %xmm13
+    divsd %xmm11, %xmm13
+    addsd .Lone(%rip), %xmm13   ; c2
+    movapd %xmm8, %xmm11
+    addsd .Leps36(%rip), %xmm11
+    divsd %xmm11, %xmm9
+    addsd .Lone(%rip), %xmm9    ; c3  (in xmm9)
+```
+Hmm, I earlier planned c3 in xmm10. Let's use xmm10 = c3 to keep the pattern: Actually let me use xmm12 = c1, xmm13 = c2, xmm10 = c3. Add a `movapd %xmm9, %xmm10` or just leave c3 in xmm9 and use registers accordingly: c3 in xmm9. But then during candidate computation I use xmm9 as temp... let me keep c3 in xmm10 for clarity: after computing c3 in xmm9, `movapd %xmm9, %xmm10`. Actually let me just compute directly into xmm10:
+```
+    movapd %xmm8, %xmm11
+    addsd .Leps36(%rip), %xmm11
+    movapd %xmm9, %xmm10
+    divsd %xmm11, %xmm10
+    addsd .Lone(%rip), %xmm10   ; c3
+```
+Now: xmm0..4 = s0..4, xmm12 = c1, xmm13 = c2, xmm10 = c3, xmm14 = coef, xmm15 = 1-coef. Free: xmm5,6,7,8,9,11.
+
+Right candidates & weights:
+```
+    ; r1 = (2 s0 - 7 s1 + 11 s2)/6
+    movapd %xmm0, %xmm5
+    mulsd .L2(%rip), %xmm5      ; 2 s0
+    movapd %xmm1, %xmm6
+    mulsd .L7(%rip), %xmm6      ; 7 s1
+    subsd %xmm6, %xmm5          ; 2 s0 - 7 s1
+    movapd %xmm2, %xmm6
+    mulsd .L11(%rip), %xmm6     ; 11 s2
+    addsd %xmm6, %xmm5
+    mulsd .L1o6(%rip), %xmm5    ; r1
+    ; weight p1 = 0.1 * c1
+    movsd .L01(%rip), %xmm6
+    mulsd %xmm12, %xmm6         ; p1
+    mulsd %xmm6, %xmm5          ; p1 r1
+    movapd %xmm5, %xmm11        ; acc = p1 r1
+    movapd %xmm6, %xmm9         ; sumw = p1
+
+    ; r2 = (-s1 + 5 s2 + 2 s3)/6
+    movapd %xmm2, %xmm5
+    mulsd .L5(%rip), %xmm5      ; 5 s2
+    subsd %xmm1, %xmm5          ; -s1 + 5 s2
+    movapd %xmm3, %xmm6
+    mulsd .L2(%rip), %xmm6      ; 2 s3
+    addsd %xmm6, %xmm5
+    mulsd .L1o6(%rip), %xmm5    ; r2
+    ; weight p2 = 0.6 c2
+    movsd .L06(%rip), %xmm6
+    mulsd %xmm13, %xmm6
+    mulsd %xmm6, %xmm5
+    addsd %xmm5, %xmm11
+    addsd %xmm6, %xmm9
+
+    ; r3 = (2 s2 + 5 s3 - s4)/6
+    movapd %xmm2, %xmm5
+    mulsd .L2(%rip), %xmm5      ; 2 s2
+    movapd %xmm3, %xmm6
+    mulsd .L5(%rip), %xmm6      ; 5 s3
+    addsd %xmm6, %xmm5
+    subsd %xmm4, %xmm5          ; - s4
+    mulsd .L1o6(%rip), %xmm5    ; r3
+    ; weight p3 = 0.3 c3
+    movsd .L03(%rip), %xmm6
+    mulsd %xmm10, %xmm6
+    mulsd %xmm6, %xmm5
+    addsd %xmm5, %xmm11
+    addsd %xmm6, %xmm9
+
+    ; right = acc / sumw
+    divsd %xmm9, %xmm11         ; right (unmixed)
+    ; mix: right = coef*right + (1-coef)*s2
+    mulsd %xmm14, %xmm11        ; coef*right
+    movapd %xmm2, %xmm5
+    mulsd %xmm15, %xmm5         ; (1-coef)*s2
+    addsd %xmm5, %xmm11         ; right mixed  (xmm11 = right)
+```
+Careful: after this, note that the left computation also needs s0..s4 (xmm0..4 intact ✓) and c1,c2,c3 (xmm12,13,10 intact ✓) and coef/1-coef (xmm14,15 ✓).
+
+Now we need to store `right` temporarily while computing left (since the limiter check needs both), or compute left first. Since the limiter check uses both, let's store the mixed right value in a scratch memory slot (-432 or -424 spare1/spare2). Or reorder: compute left first (unmixed) then mix both at the end. Hmm, after computing the left accumulator we get `left` in xmm11; then we need `right` again → store right in memory. Let's use spare1 (-432) for the mixed right value.
+
+Actually alternative: do all the candidate computations first into memory? Let's just store mixed right at -432(%rbp).
+
+```
+    movsd %xmm11, -432(%rbp)    ; save mixed right
+```
+Then left:
+```
+    ; l1 = (-s0 + 5 s1 + 2 s2)/6
+    movapd %xmm1, %xmm5
+    mulsd .L5(%rip), %xmm5      ; 5 s1
+    subsd %xmm0, %xmm5          ; -s0 + 5 s1
+    movapd %xmm2, %xmm6
+    mulsd .L2(%rip), %xmm6      ; 2 s2
+    addsd %xmm6, %xmm5
+    mulsd .L1o6(%rip), %xmm5    ; l1
+    movsd .L03(%rip), %xmm6
+    mulsd %xmm12, %xmm6         ; w = 0.3 c1
+    mulsd %xmm6, %xmm5
+    movapd %xmm5, %xmm11        ; acc
+    movapd %xmm6, %xmm9         ; sumw
+
+    ; l2 = (2 s1 + 5 s2 - s3)/6
+    movapd %xmm1, %xmm5
+    mulsd .L2(%rip), %xmm5
+    movapd %xmm2, %xmm6
+    mulsd .L5(%rip), %xmm6
+    addsd %xmm6, %xmm5
+    subsd %xmm3, %xmm5
+    mulsd .L1o6(%rip), %xmm5
+    movsd .L06(%rip), %xmm6
+    mulsd %xmm13, %xmm6
+    mulsd %xmm6, %xmm5
+    addsd %xmm5, %xmm11
+    addsd %xmm6, %xmm9
+
+    ; l3 = (11 s2 - 7 s3 + 2 s4)/6
+    movapd %xmm2, %xmm5
+    mulsd .L11(%rip), %xmm5
+    movapd %xmm3, %xmm6
+    mulsd .L7(%rip), %xmm6
+    subsd %xmm6, %xmm5          ; 11 s2 - 7 s3
+    movapd %xmm4, %xmm6
+    mulsd .L2(%rip), %xmm6
+    addsd %xmm6, %xmm5
+    mulsd .L1o6(%rip), %xmm5
+    movsd .L01(%rip), %xmm6
+    mulsd %xmm10, %xmm6
+    mulsd %xmm6, %xmm5
+    addsd %xmm5, %xmm11
+    addsd %xmm6, %xmm9
+
+    divsd %xmm9, %xmm11         ; left (unmixed)
+    mulsd %xmm14, %xmm11
+    movapd %xmm2, %xmm5
+    mulsd %xmm15, %xmm5
+    addsd %xmm5, %xmm11         ; mixed left (xmm11)
+```
+Now limiter: right in memory (-432), left in xmm11, s2 in xmm2.
+```
+    movsd -432(%rbp), %xmm5     ; right
+    movapd %xmm5, %xmm6
+    subsd %xmm2, %xmm6          ; right - s2
+    movapd %xmm2, %xmm7
+    subsd %xmm11, %xmm7         ; s2 - left
+    mulsd %xmm7, %xmm6          ; product
+    ucomisd .Lzero(%rip), %xmm6 ; compare 0 ? product:  flags for product cmp 0
+    ja .Lkeep
+    movapd %xmm2, %xmm5         ; right = s2
+    movapd %xmm2, %xmm11        ; left = s2
+.Lkeep:
+    movsd %xmm5, (%rdi)         ; rightst[v]
+    movsd %xmm11, (%rsi)        ; leftst[v]
+```
+Careful: `ucomisd .Lzero(%rip), %xmm6` — this is `ucomisd src, dst` where dst=xmm6, src=0: compares dst ? src i.e. product vs 0. `ja` jumps if CF=0 and ZF=0 → product > 0 → keep. If product <= 0 → replace. If NaN → replace (spec: "zero or negative"; NaN unclear, replacing is a safe choice). Good.
+
+Hmm, one nuance: the spec says "(right - s2) times (s2 - left) is zero or negative". So condition for replacement: product <= 0 ✓.
+
+After the loop closes, clamp density/pressure:
+```
+    ; max with smalldens / smallpres
+    movsd -512(%rbp), %xmm0     ; smalldens
+    maxsd %xmm0, -112(%rbp)     ; leftst[0]
+    maxsd %xmm0, -56(%rbp)      ; rightst[0]
+    movsd -504(%rbp), %xmm1     ; smallpres
+    maxsd %xmm1, -80(%rbp)      ; leftst[4] = -112+32 = -80
+    maxsd %xmm1, -24(%rbp)      ; rightst[4] = -56+32 = -24
+```
+`maxsd` with a memory destination — is that allowed? Yes: maxsd xmm, m64 → but the destination must be a register (M64 -> XMM for source and destination XMM register). Instruction format: `MAXSD xmm1, xmm2/m64` — destination is xmm1 register only. So memory destination is not allowed. I must load, max, store:
+```
+    movsd -112(%rbp), %xmm0
+    maxsd %xmm2, %xmm0  ...
+```
+Fine, do 4 loads/stores.
+
+### Face flux (c ≥ 0)
+
+Now moving to the flux computation. First, the side loop computing the 2 sides.
+
+```
+    ; sideL base = -272(%rbp), sideR base = -376(%rbp)
+    ; input states: prevR (-168) and leftst (-112)
+```
+Let me define the side block layout (13 doubles):
++0 u, +8 a, +16 E, +24 U0, +32 U1, +40 U2, +48 U3, +56 U4, +64 F0, +72 F1, +80 F2, +88 F3, +96 F4.
+
+Loop over 2 sides:
+```
+    leaq -168(%rbp), %rax     ; input state pointer (walks 56)
+    leaq -376(%rbp), %rsi     ; output block pointer (walks 104) -- sideR first then sideL? 
+```
+Hmm ordering: sideL block at -272 and sideR at -376. If I iterate side 0 = L, then the output pointer starts at -272 and increments by 104 → -368. But sideR is at -376, not -368. Let me instead place sideL at -280 and sideR at -376? Let's recompute: I want two contiguous 13-double blocks. Let's put the pair at base -480? Conflicts with scalars.
+
+New approach: let me redo the stack layout to have a contiguous 26-double region for side blocks:
+
+Region S: base -376, 26 doubles (208 bytes) → [-376, -168). ✓ (That's exactly the region I allocated: sideR [-376,-272) and sideL [-272,-168)). So they ARE contiguous! sideL = -272 = -376 + 104 ✓, and sideR = -376. So the block at -376 is side... r (left, i.e., sideR) and -272 is sideL. But the input states are prevR (left) at -168 and leftst (right) at -112. Walking from -168 forward by 56 gives the right state at -112; so the input walk goes left then right.
+
+For output blocks, walking forward from sideR (-376) then sideL (-272) would be right then left; mismatch with the input walk order (left then right). But that just means we can order the loop as: first iteration: input at -168 (left), output at -272 (sideL); second: input at -112 (right) +56, output at -376 (sideR)? That's a decrement of 104. Alternatively swap: make the first iteration (left state) write to -376 and the second (right) to -272. Then the naming is off but consistent if I define the block at -376 as "side 0" = left and block at -272 as "side 1" = right. So base of the pair = -376 with side0 = left. Then the walk: input starts at -168 and increments by 56; output starts at -376 and increments by 104. Both order L then R. 
+
+But then sideL is at -376 and sideR at -272. Fine, just naming. Let me define:
+- sB (block base) = -376: side0 (left): u=-376, a=-368, E=-360, U0=-352, U1=-344, U2=-336, U3=-328, U4=-320, F0=-312, F1=-304, F2=-296, F3=-288, F4=-280.
+- side1 (right) at -272: u=-272, a=-264, E=-256, U0=-248, U1=-240, U2=-232, U3=-224, U4=-216, F0=-208, F1=-200, F2=-192, F3=-184, F4=-176.
+
+Check: side1 ends at -176+8 = -168 → exactly where prevR starts ✓. 
+
+Great: contiguous layout from -376 to -168 covering 26 doubles.
+
+And there are scalars at [-544, -424] and fx at [-416,-376) and side blocks [-376,-168) and prevR/leftst/rightst [-168,-8). Nice and contiguous. Total from -544 to -8 = 536 bytes of locals. Plus 40 bytes of saved registers. rsp = rbp - 40 - X where X ≥ 494... we chose X = 520 → rsp = rbp-560 ✓.
+
+Now the side loop:
+
+```
+    leaq -168(%rbp), %rax    ; input state base (left state = prevR)
+    leaq -376(%rbp), %rsi    ; output block base (side 0 = left)
+    movq $2, %rcx
+.Lsides:
+    movsd (%rax), %xmm0      ; rho
+    movsd 8(%rax), %xmm1     ; u
+    movsd 16(%rax), %xmm2    ; v
+    movsd 24(%rax), %xmm3    ; w
+    movsd 32(%rax), %xmm4    ; p
+    movsd 40(%rax), %xmm5    ; gamma
+    movsd 48(%rax), %xmm6    ; eint
+    ; a = sqrt(gamma*p/rho)
+    mulsd %xmm4, %xmm5       ; gamma p
+    divsd %xmm0, %xmm5       ; /rho
+    sqrtsd %xmm5, %xmm5      ; a
+    ; E = 0.5 rho (u^2+v^2+w^2) + eint
+    movapd %xmm1, %xmm7
+    mulsd %xmm7, %xmm7       ; u^2
+    movapd %xmm2, %xmm8
+    mulsd %xmm8, %xmm8
+    addsd %xmm8, %xmm7       ; u2+v2
+    movapd %xmm3, %xmm8
+    mulsd %xmm8, %xmm8
+    addsd %xmm8, %xmm7       ; sum
+    mulsd %xmm0, %xmm7       ; rho sum
+    mulsd .L05(%rip), %xmm7
+    addsd %xmm6, %xmm7       ; E
+    ; store u, a, E
+    movsd %xmm1, (%rsi)      ; u
+    movsd %xmm5, 8(%rsi)     ; a
+    movsd %xmm7, 16(%rsi)    ; E
+    ; U = (rho, rho u, rho v, rho w, E)
+    movsd %xmm0, 24(%rsi)
+    movapd %xmm1, %xmm8
+    mulsd %xmm0, %xmm8
+    movsd %xmm8, 32(%rsi)    ; rho u
+    movapd %xmm2, %xmm8
+    mulsd %xmm0, %xmm8
+    movsd %xmm8, 40(%rsi)    ; rho v
+    movapd %xmm3, %xmm8
+    mulsd %xmm0, %xmm8
+    movsd %xmm8, 48(%rsi)    ; rho w
+    movsd %xmm7, 56(%rsi)    ; E
+    ; F = (rho u, rho u u + p, rho u v, rho u w, (E+p) u)
+    movsd %xmm8?, ...
+```
+Careful with register usage: xmm8 was overwritten. Let's recompute:
+```
+    ; F0 = rho u
+    movapd %xmm1, %xmm8
+    mulsd %xmm0, %xmm8       ; rho u
+    movsd %xmm8, 64(%rsi)
+    ; F1 = rho u u + p = (rho u)*u + p
+    movapd %xmm8, %xmm9
+    mulsd %xmm1, %xmm9
+    addsd %xmm4, %xmm9
+    movsd %xmm9, 72(%rsi)
+    ; F2 = rho u v = (rho u) * v
+    movapd %xmm8, %xmm9
+    mulsd %xmm2, %xmm9
+    movsd %xmm9, 80(%rsi)
+    ; F3 = rho u w
+    movapd %xmm8, %xmm9
+    mulsd %xmm3, %xmm9
+    movsd %xmm9, 88(%rsi)
+    ; F4 = (E + p) u
+    movapd %xmm7, %xmm9
+    addsd %xmm4, %xmm9
+    mulsd %xmm1, %xmm9
+    movsd %xmm9, 96(%rsi)
+    ; U0..: I stored 24..56 above but used xmm8 in between - check U3.
+```
+Let me redo the U stores with correct registers:
+```
+    ; U0 = rho   → 24
+    ; U1 = rho u → 32
+    ; U2 = rho v → 40
+    ; U3 = rho w → 48
+    ; U4 = E     → 56
+```
+I'll write them carefully using fresh temps.
+
+Also note: U1 = F0 = rho u. Can store the same value twice.
+
+Since there are 2 values for U4=F... U4 = E and F4 = (E+p)u differ, fine.
+
+Let me write:
+```
+    movsd %xmm0, 24(%rsi)          ; U0
+    movsd %xmm8, 32(%rsi)          ; U1 = rho u   (xmm8 = rho u)
+    ; rho v:
+    movapd %xmm0, %xmm9
+    mulsd %xmm2, %xmm9
+    movsd %xmm9, 40(%rsi)          ; U2
+    ; rho w:
+    movapd %xmm0, %xmm9
+    mulsd %xmm3, %xmm9
+    movsd %xmm9, 48(%rsi)          ; U3
+    movsd %xmm7, 56(%rsi)          ; U4 = E
+    movsd %xmm8, 64(%rsi)          ; F0 = rho u
+    ...
+```
+Careful: after `movsd %xmm8, 32`, I need rho u for F0 and for F1 computation. Keep xmm8 = rho u. OK.
+
+Then:
+```
+    movapd %xmm8, %xmm9
+    mulsd %xmm1, %xmm9
+    addsd %xmm4, %xmm9
+    movsd %xmm9, 72(%rsi)          ; F1
+    movapd %xmm8, %xmm9
+    mulsd %xmm2, %xmm9
+    movsd %xmm9, 80(%rsi)          ; F2
+    movapd %xmm8, %xmm9
+    mulsd %xmm3, %xmm9
+    movsd %xmm9, 88(%rsi)          ; F3
+    movapd %xmm7, %xmm9
+    addsd %xmm4, %xmm9
+    mulsd %xmm1, %xmm9
+    movsd %xmm9, 96(%rsi)          ; F4
+    addq $56, %rax
+    addq $104, %rsi
+    decq %rcx
+    jnz .Lsides
+```
+
+Then the solver. Now:
+- left block base = -376, right block base = -272.
+- L: u=-376, a=-368, E=-360, U0..U4=-352..-320, F0..F4=-312..-280.
+- R: u=-272, a=-264, E=-256, U0..U4=-248..-216, F0..F4=-208..-176.
+
+- L state = prevR: rho=-168, u=-160, v=-152, w=-144, p=-136, gamma=-128, eint=-120.
+- R state = leftst: rho=-112, u=-104, v=-96, w=-88, p=-80, gamma=-72, eint=-64.
+
+Solver code:
+
+```
+    ; SL = min(uL - aL, uR - aR); SR = max(uL + aL, uR + aR)
+    movsd -376(%rbp), %xmm0   ; uL
+    movsd -368(%rbp), %xmm1   ; aL
+    movsd -272(%rbp), %xmm2   ; uR
+    movsd -264(%rbp), %xmm3   ; aR
+    movapd %xmm0, %xmm4
+    subsd %xmm1, %xmm4        ; uL - aL
+    movapd %xmm2, %xmm5
+    subsd %xmm3, %xmm5        ; uR - aR
+    minsd %xmm5, %xmm4        ; SL
+    movsd %xmm4, -472(%rbp)   ; SL
+    movapd %xmm0, %xmm6
+    addsd %xmm1, %xmm6        ; uL + aL
+    movapd %xmm2, %xmm7
+    addsd %xmm3, %xmm7        ; uR + aR
+    maxsd %xmm7, %xmm6        ; SR
+    movsd %xmm6, -464(%rbp)   ; SR
+```
+
+Now the tiny check:
+```
+    ; tiny check: values rhoL, pL, rhoR, pR
+    ; rhoL = prevR[0] = -168; pL = prevR[4] = -136; rhoR = leftst[0] = -112; pR = leftst[4] = -80
+    movsd -520(%rbp), %xmm8   ; tiny
+    ; helper macro CHECKTINY slot
+```
+I'll write a macro:
+```
+.macro CHKTINY slot
+    movsd (\slot)(%rbp), %xmm9
+    ucomisd .Lzero(%rip), %xmm9   ; if xmm9 <= 0 → skip (not "above 0")
+    jbe .Lnt\@
+    ucomisd %xmm8, %xmm9          ; compare tiny ? val ... careful order
+    ...
+```
+Let's think: want "val > 0 && val < tiny". 
+```
+    movsd slot, %xmm9
+    ucomisd .Lzero(%rip), %xmm9    ; flags for (val cmp 0)
+    jbe .Lnt                       ; if val <= 0 → not trigger
+    ; now val > 0 (or NaN, but ucomisd NaN sets CF=1,ZF=1 → jbe taken → not trigger; good)
+    ucomisd %xmm8, %xmm9           ; flags for (val cmp tiny): note ucomisd src,dst compares dst? 
+```
+Careful: `ucomisd src, dst`: "Compares the low double-precision floating-point operand in the source and destination and sets flags": EFLAGS are set for dst ? src, i.e., compares dst (xmm9=val) with src (xmm8=tiny). So `jbe` here jumps if val <= tiny; `jb` jumps if val < tiny. We want val < tiny → trigger. So `jae .Lnt` (val >= tiny → not trigger), and then trigger.
+
+```
+    ucomisd %xmm8, %xmm9    ; val ? tiny
+    jae .Lnt\@              ; if val >= tiny → not trigger
+    movq $1, <triggerflag>   ; trigger!
+.Lnt\@:
+```
+Trigger flag: use a GPR, e.g., set rdx = 1 (rdx is free in the face part). Then later `testq %rdx,%rdx; jnz .Lzero_flux`.
+
+Alternatively compute the OR directly with branch: `jne .Lzero_flux` immediately with the tiny check (i.e., branch right to the zero-flux path). That's cleaner! The zero-flux path then stores 5 zeros into the fx accumulators and skips to viscosity.
+
+But careful: the zero path still needs to add viscosity to the flux and store. So structure:
+
+```
+    ; tiny checks ...
+    je/ja ... → .Lzero_flux
+    ; ...normal riemann...
+    jmp .Lvisc
+.Lzero_flux:
+    xorpd %xmm0, %xmm0
+    movsd %xmm0, -416(%rbp)  ; fx0 = 0
+    ... etc
+.Lvisc:
+    ; viscosity and store
+```
+
+Good.
+
+Now the hybrid branch. Condition: hybrid != 0 && (shock[f] || shock[f+1]).
+```
+    testq %r14, %r14
+    jz .Lnohyb
+    movq (%r10), %rax
+    orq 8(%r10), %rax
+    jnz .Lhybrid
+.Lnohyb:
+    ; standard HLLC
+    ...
+```
+Let me write the zero check before or after. Order doesn't matter much. Let's put the tiny check first.
+
+Now the hybrid path:
+```
+.Lhybrid:
+    ; if SL > 0 → FL
+    movsd -472(%rbp), %xmm0    ; SL
+    ucomisd .Lzero(%rip), %xmm0
+    ja .LuseFL                 ; SL > 0
+    movsd -464(%rbp), %xmm1    ; SR
+    ucomisd .Lzero(%rip), %xmm1
+    jb .LuseFR                 ; SR < 0
+    ; HLL: fx = (SR*FL - SL*FR + SR*SL*(UR - UL)) / (SR - SL)
+```
+Careful with "SL > 0" and "SR < 0" checks: `ucomisd .Lzero, %xmm0` compares xmm0 ? 0 → `ja` if xmm0 > 0 ✓ (CF=0,ZF=0). For SR < 0: `jb` if xmm0 < 0 ✓.
+
+HLL formula:
+fx_k = (SR*F_L_k - SL*F_R_k + SR*SL*(U_R_k - U_L_k)) / (SR - SL).
+Loop over k=0..4 (small loop over 5 components using pointers):
+```
+    movsd -472(%rbp), %xmm0   ; SL
+    movsd -464(%rbp), %xmm1   ; SR
+    movapd %xmm1, %xmm2
+    subsd %xmm0, %xmm2        ; SR - SL
+    movapd %xmm1, %xmm3
+    mulsd %xmm0, %xmm3        ; SR*SL
+    ; loop k
+    leaq -312(%rbp), %rax     ; &F_L[0]
+    leaq -208(%rbp), %rsi     ; &F_R[0]
+    leaq -352(%rbp), %rdi     ; &U_L[0]
+    leaq -248(%rbp), %rcx     ; &U_R[0]
+    leaq -416(%rbp), %r8      ; &fx[0]
+    movq $5, %rdx             ; counter
+.Lhll:
+    movsd (%rax), %xmm4       ; FL
+    mulsd %xmm1, %xmm4        ; SR*FL
+    movsd (%rsi), %xmm5       ; FR
+    mulsd %xmm0, %xmm5        ; SL*FR
+    subsd %xmm5, %xmm4        ; SR FL - SL FR
+    movsd (%rcx), %xmm5
+    subss?? 
+```
+Let's write: 
+```
+    movsd (%rcx), %xmm5       ; UR
+    subsd (%rdi), %xmm5       ; UR - UL
+    mulsd %xmm3, %xmm5
+    addsd %xmm5, %xmm4
+    divsd %xmm2, %xmm4
+    movsd %xmm4, (%r8)
+    addq $8, %rax
+    addq $8, %rsi
+    addq $8, %rdi
+    addq $8, %rcx
+    addq $8, %r8
+    decq %rdx
+    jnz .Lhll
+```
+Careful: rdx used as counter but I also planned to use rdx... it's fine.
+
+Then `jmp .Lvisc`.
+
+`.LuseFL`: copy F_L[5] (at -312..-280) into fx[5] (at -416..-384). Loop or 5 direct move pairs.
+
+`.LuseFR`: copy F_R[5] (at -208..-176) into fx.
+
+Alternatively, at the end where the flux is stored to output, we could read from a designated "result" block: i.e., always write the result to fx slots (already the plan).
+
+Now the non-hybrid path (HLLC):
+
+```
+.Lnohyb:   ; (label naming: standard solver)
+    movsd -472(%rbp), %xmm0   ; SL
+    ucomisd .Lzero(%rip), %xmm0
+    jae .LuseFL               ; SL >= 0 → left flux
+    ; compute qs
+```
+qs = (rhoR uR (SR - uR) - rhoL uL (SL - uL) + pL - pR) / (rhoR (SR - uR) - rhoL (SL - uL))
+
+Let me define:
+ AL = rhoL*(SL - uL); AR = rhoR*(SR - uR)
+ hmm: numerator = rhoR*uR*(SR-uR) - rhoL*uL*(SL-uL) + pL - pR
+         = uR*AR - uL*AL + pL - pR
+ denominator = AR - AL
+where AL = rhoL*(SL - uL), AR = rhoR*(SR - uR). 
+So qs = (uR*AR - uL*AL + pL - pR)/(AR - AL).
+And ps = rhoL*(SL - uL)*(qs - uL) + pL = AL*(qs - uL) + pL.
+
+Values needed: rhoL (prevR[0]=-168), uL (prevR[1]=-160), pL (prevR[4]=-136), rhoR (leftst[0]=-112), uR (leftst[1]=-104), pR (leftst[4]=-80).
+
+Code:
+```
+    movsd -472(%rbp), %xmm0   ; SL
+    movsd -464(%rbp), %xmm2   ; SR
+    movsd -168(%rbp), %xmm4   ; rhoL
+    movsd -160(%rbp), %xmm5   ; uL
+    movsd -112(%rbp), %xmm6   ; rhoR
+    movsd -104(%rbp), %xmm7   ; uR
+    movapd %xmm0, %xmm8
+    subsd %xmm5, %xmm8        ; SL - uL
+    mulsd %xmm4, %xmm8        ; AL = rhoL (SL-uL)
+    movapd %xmm2, %xmm9
+    subsd %xmm7, %xmm9        ; SR - uR
+    mulsd %xmm6, %xmm9        ; AR = rhoR (SR-uR)
+    ; numerator = uR*AR - uL*AL + pL - pR
+    movapd %xmm9, %xmm10
+    mulsd %xmm7, %xmm10       ; uR AR
+    movapd %xmm8, %xmm11
+    mulsd %xmm5, %xmm11       ; uL AL
+    subsd %xmm11, %xmm10      ; uR AR - uL AL
+    movsd -136(%rbp), %xmm11  ; pL
+    addsd %xmm11, %xmm10
+    movsd -80(%rbp), %xmm11   ; pR
+    subsd %xmm11, %xmm10      ; numerator
+    movapd %xmm9, %xmm12
+    subsd %xmm8, %xmm12       ; AR - AL (denominator)
+    divsd %xmm12, %xmm10      ; qs
+    movsd %xmm10, -456(%rbp)  ; store qs
+    ; ps = AL*(qs - uL) + pL
+    movapd %xmm10, %xmm12
+    subsd %xmm5, %xmm12       ; qs - uL
+    mulsd %xmm8, %xmm12       ; AL*(qs-uL)
+    addsd -136(%rbp), %xmm12  ; + pL → ps
+    movsd %xmm12, -448(%rbp)  ; store ps
+```
+Note: `addsd -136(%rbp), %xmm12` — memory source ok.
+
+Then choose:
+```
+    ucomisd .Lzero(%rip), %xmm10   ; qs ? 0
+    jae .LstarL                    ; qs >= 0 → left star, S = SL
+    movsd -464(%rbp), %xmm2        ; SR
+    ucomisd .Lzero(%rip), %xmm2
+    jae .LstarR                    ; SR >= 0 → right star, S = SR
+    jmp .LuseFR                    ; else right flux
+```
+
+`.LstarL`: use left side, S = SL. Compute star state of left side and flux = FL + S*(star - UL).
+`.LstarR`: use right side, S = SR, star from right side.
+
+Star state computation for a side (given side's rho, u, v, w, p, E, U, F, and S, qs, ps):
+r = (S - u)/(S - qs)
+star[0] = rho*r
+star[1] = rho*r*qs        (= star0*qs)
+star[2] = rho*v*r
+star[3] = rho*w*r
+star[4] = E*r + (ps*qs - p*u)/(S - qs)
+flux = F + S*(star - U).
+
+Let's write a macro for this, instantiated twice. Since the two sides differ in offsets (state base -168 vs -112; block base -376 vs -272), the macro can take base offsets as parameters.
+
+Macro `.macro STAR stoff, bsoff`:
+params: stoff = offset (from rbp) of the side's primitive state (rho at stoff+0), bsoff = offset of the side's block (u at bsoff+0). Assume S is already in a register, e.g., xmm0? Let's pass S as a memory slot: SL (-472) or SR (-464). Simpler: before the macro call, load S into a register or store to a "Sslot". Let's pass the slot offset as a parameter too: `Soff`.
+
+Macro body:
+```
+.macro STAR stoff, bsoff, Soff
+    movsd (\Soff)(%rbp), %xmm0    ; S
+    movsd ((\stoff)+8)(%rbp), %xmm1   ; u
+    movsd -456(%rbp), %xmm2       ; qs
+    movapd %xmm0, %xmm3
+    subsd %xmm1, %xmm3            ; S - u
+    movapd %xmm0, %xmm4
+    subsd %xmm2, %xmm4            ; S - qs
+    divsd %xmm4, %xmm3            ; r
+    ; star0 = rho r
+    movsd (\stoff)(%rbp), %xmm5   ; rho
+    mulsd %xmm3, %xmm5            ; rho r
+    ; star1 = rho r qs
+    movapd %xmm5, %xmm6
+    mulsd %xmm2, %xmm6
+    ; star2 = rho v r
+    movsd (stoff+16)(%rbp), %xmm7
+    mulsd %xmm5, %xmm7            ; rho r v ... careful: rho*r*v = star0*v ✓
+    ; star3 = rho w r
+    movsd (stoff+24)(%rbp), %xmm8
+    mulsd %xmm5, %xmm8
+    ; star4 = E r + (ps qs - p u)/(S - qs)
+    movsd (bsoff+16)(%rbp), %xmm9   ; E
+    mulsd %xmm3, %xmm9              ; E r
+    movsd -448(%rbp), %xmm10        ; ps
+    mulsd %xmm2, %xmm10             ; ps qs
+    movsd (stoff+32)(%rbp), %xmm11  ; p
+    mulsd %xmm1, %xmm11             ; p u
+    subsd %xmm11, %xmm10            ; ps qs - p u
+    divsd %xmm4, %xmm10
+    addsd %xmm10, %xmm9             ; star4
+    ; flux_k = F_k + S*(star_k - U_k)
+```
+Then the 5 flux values: F at bsoff+64..96, U at bsoff+24..56.
+
+But we have to avoid clobbering the values: star0 in xmm5, star1 in xmm6, star2 in xmm7, star3 in xmm8, star4 in xmm9, S in xmm0. Fine, we have xmm10, xmm11 free for temporaries.
+
+```
+    ; k=0
+    movsd ((\bsoff)+64)(%rbp), %xmm10  ; F0
+    subsd ((\bsoff)+24)(%rbp), %xmm5   ; star0 - U0  (clobbers star0, ok)
+    mulsd %xmm0, %xmm5
+    addsd %xmm5, %xmm10
+    movsd %xmm10, -416(%rbp)   ; fx0
+    ; k=1
+    movsd ((\bsoff)+72)(%rbp), %xmm10
+    subsd ((\bsoff)+32)(%rbp), %xmm6
+    mulsd %xmm0, %xmm6
+    addsd %xmm6, %xmm10
+    movsd %xmm10, -408(%rbp)
+    ; k=2
+    ...
+    movsd %xmm10, -400(%rbp)
+    ; k=3 → -392
+    ; k=4 → -384
+```
+Good.
+
+Note: careful with `subsd mem, reg` — allowed (subsd xmm2/m64, xmm1). Yes.
+
+Now, after computing the flux, jump to .Lvisc.
+
+#### .Lvisc
+
+```
+.Lvisc:
+    ; nu = cvisc * max(uA - uB, 0),  uA = cell c-1 u = *(cq - 48), uB = *(cq + 8)
+    movsd -48(%r9), %xmm0
+    subsd 8(%r9), %xmm0          ; uA - uB
+    maxsd .Lzero(%rip), %xmm0    ; max(..., 0)
+    mulsd -496(%rbp), %xmm0      ; * cvisc
+    ; conserved vectors
+    ; A: base cell c-1 = r9 - 56 ; B: r9
+    ; U = (rho, rho u, rho v, rho w, 0.5 rho (u²+v²+w²) + eint)
+```
+Compute UA - UB, multiply by nu, add to fx[5], store to output r11.
+
+Since we need 5 components: 
+U0 = rho → diff = rhoA - rhoB
+U1 = rho u → rhoA*uA - rhoB*uB
+U2 = rho v
+U3 = rho w
+U4 = 0.5*rho*(u²+v²+w²) + eint
+
+Let's compute with a small loop over the two cells: compute UA[5], UB[5] into snake? Or compute the difference directly.
+
+Simplest: compute both conserved vectors and store to memory? We have no free 5-double blocks... We have the fx block (being written) and the side blocks (free now!). After the Riemann solver, we could overwrite the side blocks with the conserved vectors A and B. Or just compute directly component-by-component with registers.
+
+Let's compute component-wise:
+
+```
+    movsd -56(%r9), %xmm1      ; rhoA (cell c-1 base = r9-56)
+    movsd (%r9), %xmm2         ; rhoB
+    movsd -48(%r9), %xmm3      ; uA
+    movsd 8(%r9), %xmm4        ; uB
+    ; U0 = rhoA - rhoB
+    movapd %xmm1, %xmm5
+    subsd %xmm2, %xmm5
+    ; U1 = rhoA uA - rhoB uB
+    movapd %xmm1, %xmm6
+    mulsd %xmm3, %xmm6
+    movapd %xmm2, %xmm7
+    mulsd %xmm4, %xmm7
+    subsd %xmm7, %xmm6
+    ; U2 = rhoA vA - rhoB vB
+    ...
+    ; U4 = EA - EB
+```
+Then flux[k] = fx[k] + nu*Udiff[k], stored to r11.
+
+Let me write it straightforwardly, computing 5 diffs in xmm5..xmm9 (say), then for each k: 
+```
+    movsd -416(%rbp), %xmm10
+    movapd %xmm5, %xmm11
+    mulsd %xmm0, %xmm11        ; nu * dU0
+    addsd %xmm11, %xmm10
+    movsd %xmm10, (%r11)
+```
+That's 5x ~4 instructions. Fine.
+
+Careful: xmm0 holds nu throughout. Keep it.
+
+Compute U2, U3: rhoA vA - rhoB vB where vA = cell c-1 y-velocity = offset 16 from base (r9-56+16 = r9-40); vB = r9+16. Similarly w: r9-32 and r9+24. eint: r9-8 and r9+48. gamma: r9-16 and r9+40 (not needed).
+
+E = 0.5*rho*(u²+v²+w²) + eint.
+
+Let's write:
+```
+    ; E_A
+    movsd -40(%r9), %xmm6      ; vA
+    movsd -32(%r9), %xmm7      ; wA
+    movapd %xmm3, %xmm8        ; uA
+    mulsd %xmm8, %xmm8
+    movapd %xmm6, %xmm9
+    mulsd %xmm9, %xmm9
+    addsd %xmm9, %xmm8
+    movapd %xmm7, %xmm9
+    mulsd %xmm9, %xmm9
+    addsd %xmm9, %xmm8         ; sumA
+    mulsd %xmm1, %xmm8         ; rhoA * sum
+    mulsd .L05(%rip), %xmm8
+    movsd -8(%r9), %xmm9       ; eintA
+    addsd %xmm9, %xmm8         ; EA
+```
+Hmm wait, xmm3 was uA and I do `movapd %xmm3,%xmm8; mulsd %xmm8,%xmm8` — that leaves xmm3 = uA untouched ✓ but I need uA later for U1... I computed U1 above. Let me order the computation to avoid register conflicts. Alternatively, compute the whole thing with the two conserved vectors in memory by reusing the side blocks! Let's do that: overwrite the side block area with UA (5 doubles) and UB (5 doubles) computed into sideL区 and sideR区... Actually simpler: just carefully use registers.
+
+Registers in viscosity part: xmm0 = nu, then xmm1..xmm9, xmm10..xmm15 available (14 free). We need for the diff computation: rhoA, rhoB, uA, uB, vA, vB, wA, wB, eintA, eintB → 10 values, plus intermediates. Tight but doable. Let's just write it in sequence, using repeated loads to minimize register pressure.
+
+Plan:
+```
+    ; --- U0 = rhoA - rhoB
+    movsd -56(%r9), %xmm1     ; rhoA
+    movsd (%r9), %xmm2        ; rhoB
+    movapd %xmm1, %xmm5
+    subsd %xmm2, %xmm5        ; dU0
+    ; --- U1 = rhoA*uA - rhoB*uB
+    movsd -48(%r9), %xmm3     ; uA
+    movsd 8(%r9), %xmm4       ; uB
+    movapd %xmm1, %xmm6
+    mulsd %xmm3, %xmm6        ; rhoA uA
+    movapd %xmm2, %xmm7
+    mulsd %xmm4, %xmm7        ; rhoB uB
+    subsd %xmm7, %xmm6        ; dU1
+    ; --- U2 = rhoA*vA - rhoB*vB
+    movsd -40(%r9), %xmm7     ; vA
+    movsd 16(%r9), %xmm8      ; vB
+    movapd %xmm1, %xmm9
+    mulsd %xmm7, %xmm9        ; rhoA vA
+    movapd %xmm2, %xmm10
+    mulsd %xmm8, %xmm10       ; rhoB vB
+    subsd %xmm10, %xmm9       ; dU2
+    ; --- U3 = rhoA*wA - rhoB*wB
+    movsd -32(%r9), %xmm10    ; wA
+    movsd 24(%r9), %xmm11     ; wB
+    movapd %xmm1, %xmm12
+    mulsd %xmm10, %xmm12      ; rhoA wA
+    movapd %xmm2, %xmm13
+    mulsd %xmm11, %xmm13      ; rhoB wB
+    subsd %xmm13, %xmm12      ; dU3
+    ; --- U4 = EA - EB
+    ; EA = 0.5*rhoA*(uA²+vA²+wA²) + eintA
+    movapd %xmm3, %xmm13
+    mulsd %xmm13, %xmm13      ; uA²
+    movapd %xmm7, %xmm14
+    mulsd %xmm14, %xmm14      ; vA²
+    addsd %xmm14, %xmm13
+    movapd %xmm10, %xmm14
+    mulsd %xmm14, %xmm14      ; wA²
+    addsd %xmm14, %xmm13      ; sumA
+    mulsd %xmm1, %xmm13
+    mulsd .L05(%rip), %xmm13
+    movsd -8(%r9), %xmm14     ; eintA
+    addsd %xmm14, %xmm13      ; EA
+    ; EB
+    movapd %xmm4, %xmm14
+    mulsd %xmm14, %xmm14      ; uB²
+    movapd %xmm8, %xmm15
+    mulsd %xmm15, %xmm15      ; vB²
+    addsd %xmm15, %xmm14
+    movapd %xmm11, %xmm15
+    mulsd %xmm15, %xmm15      ; wB²
+    addsd %xmm15, %xmm14      ; sumB
+    mulsd %xmm2, %xmm14
+    mulsd .L05(%rip), %xmm14
+    movsd 48(%r9), %xmm15     ; eintB
+    addsd %xmm15, %xmm14      ; EB
+    subsd %xmm14, %xmm13      ; dU4
+```
+Wait: careful with sumB: vB is xmm8 and wB is xmm11 — after `movapd %xmm8, %xmm15; mulsd %xmm15,%xmm15` we clobber xmm15 but xmm8 remains ✓. And xmm11 = wB remains ✓ (we copied to xmm15). Then rhoB = xmm2 ✓.
+
+Now we need to accumulate: fx[k] + nu*dUk. xmm0 = nu. But careful: did any of the above clobber xmm0? No ✓.
+
+```
+    ; fx0
+    movsd -416(%rbp), %xmm14
+    movapd %xmm5, %xmm15
+    mulsd %xmm0, %xmm15
+    addsd %xmm15, %xmm14
+    movsd %xmm14, (%r11)
+    ; fx1
+    movsd -408(%rbp), %xmm14
+    movapd %xmm6, %xmm15
+    mulsd %xmm0, %xmm15
+    addsd %xmm15, %xmm14
+    movsd %xmm14, 8(%r11)
+    ; fx2 (dU2 in xmm9)
+    movsd -400(%rbp), %xmm14
+    movapd %xmm9, %xmm15
+    mulsd %xmm0, %xmm15
+    addsd %xmm15, %xmm14
+    movsd %xmm14, 16(%r11)
+    ; fx3 (dU3 in xmm12)
+    movsd -392(%rbp), %xmm14
+    movapd %xmm12, %xmm15
+    mulsd %xmm0, %xmm15
+    addsd %xmm15, %xmm14
+    movsd %xmm14, 24(%r11)
+    ; fx4 (dU4 in xmm13)
+    movsd -384(%rbp), %xmm14
+    mulsd %xmm0, %xmm13
+    addsd %xmm13, %xmm14
+    movsd %xmm14, 32(%r11)
+```
+
+Then update for next iteration:
+```
+    ; save rightst as prevR for next face: we need the right state of cell c as prevR for the next face (face c+1 = next f).
+    ; Copy rightst[7] (at -56..-8) to prevR (-168..-120).
+```
+Wait — is this right? In the next iteration, c' = c+1, and its left state is leftst of cell c+1 (computed fresh), and the "previous right state" must be the right state of cell c. But careful with the naming we used: at face f = c, L = prevR = right state of cell c-1, R = leftst = left state of cell c. So for the next face f = c+1, prevR should be the right state of cell c = rightst. So yes: copy rightst → prevR at the end of each face computation. Alternatively we could swap pointers but with the fixed stack layout we copy 7 doubles (cheap enough).
+
+Actually, better: do the copy right after the reconstruction (before the flux computation) so that the face computation always uses "prevR" = right state of cell c-1 and "leftst" = left state of cell c... 
+
+Hmm, careful! There's an ordering subtlety: the reconstruction writes leftst (left face state of cell c) and rightst (right face state of cell c). For face f = c, L = right state of cell c-1 (the previous cell's rightst) and R = left state of cell c (just computed). So at the top of the iteration for cell c (after reconstruction), we need prevR to still hold the previous cell's right state. So the copy must happen AFTER the face computation (or face computation reads prevR first). So: at the end of the face computation, copy rightst → prevR. For c = -1, after reconstruction, we should copy rightst → prevR too (to prepare face 0). So put the copy at the very end of the loop body (after the face code, or in the skip path too).
+
+Structure:
+```
+.Lcell:
+   flatten; recon; clamp
+   ; copy rightst -> prevR? but face calc needs prevR from previous iteration! 
+```
+Right: we must move the copy to after the face calculation. So:
+
+```
+.Lcell:
+   [flatten]
+   [recon]
+   [clamp]
+   cmpq %rbx, %r10
+   jb  .Lskipface          ; c < 0
+   [face computation & store]
+.Lafterface:
+   [copy rightst -> prevR]
+   ; next iteration
+   addq $56, %r9
+   addq $8, %r10
+   addq $40, %r11
+   decq %r8
+   jnz .Lcell
+   ; done → epilogue
+```
+And `.Lskipface: jmp .Lafterface` (or arrange fallthrough). Let's arrange: `jge .Lface` and have .Lskip path jump over. I'll use:
+
+```
+   cmpq %rbx, %r10
+   jge .Lface
+   ; c = -1: skip face, but still copy rightst -> prevR
+   jmp .Lafterface       ; (or put the copy in .Lafterface)
+.Lface:
+   ...
+.Lafterface:
+   copy...
+```
+Good.
+
+Actually, we could avoid the copy by using two buffers alternated... but simplest is a 7-double copy (unrolled). Fine.
+
+Alternatively, we can move rightst computation output directly to prevR... but then the face R state (leftst) is separate; we don't need rightst elsewhere. 
+
+But wait: careful — copying rightst into prevR after the face calc would destroy the prevR used... no, we're done with prevR after the face calc ✓.
+
+Actually wait, does the face calculation use rightst at all? No — it uses prevR (left state) and leftst (right state). Rightst is only used to seed the next iteration. ✓.
+
+Great.
+
+Now, the reconstruction clamp also needs to happen before the face computation ✓.
+
+Let me now double check the flatten for cell c requires cell c's data with offsets up to +200 from cq = cell c base. Wait, I need P(c+3) = *(cq + 56*3 + 32) = *(cq + 200) ✓ within q (c+3 ≤ n+3 ✓).
+
+And the reconstruction needs cells c-2..c+2 ✓ (c-2 ≥ -3 for c=-1, so fine; c+2 ≤ n+2 ✓).
+
+Now, one important check: the reconstruction of cell c uses cells c-2..c+2 = for c = n: cells n-2..n+2 ✓ all within q ✓.
+
+Everything is in range.
+
+### The tiny check details
+
+Check values: rhoL = prevR[0], pL = prevR[4], rhoR = leftst[0], pR = leftst[4].
+
+I'll write this without a macro (4x repeated blocks or use a small loop):
+```
+    movsd -520(%rbp), %xmm8   ; tiny
+    ; helper macro CHECKTINY slot
+```
+I'll write a macro:
+```
+.macro CZ slot
+    movsd (\slot)(%rbp), %xmm9
+    ucomisd .Lzero(%rip), %xmm9     ; val vs 0
+    jbe .Lnt\@
+    ucomisd %xmm8, %xmm9            ; val vs tiny
+    jae .Lnt\@
+    jmp .Lzero_flux
+.Lnt\@:
+.endm
+```
+Careful with the flags semantics again: `ucomisd src, dst` → compares dst with src. So `ucomisd .Lzero(%rip), %xmm9` compares xmm9 (dst) vs 0 (src) → `jbe` jumps if CF=1 or ZF=1 → val < 0 or val == 0 or unordered → not trigger ✓ (val not above zero).
+Then `ucomisd %xmm8, %xmm9` compares xmm9 (val) vs xmm8 (tiny): `jae` jumps if val >= tiny → not trigger ✓; else val < tiny → trigger ✓. But what about the case where tiny is NaN... forget it.
+
+Lzero must be exactly 0.0. Define `.Lzero: .double 0.0` (or just use xorpd and ucomisd with a register). Use memory constant.
+
+### The zero-flux path
+
+```
+.Lzero_flux:
+    xorpd %xmm0, %xmm0
+    movsd %xmm0, -416(%rbp)
+    movsd %xmm0, -408(%rbp)
+    movsd %xmm0, -400(%rbp)
+    movsd %xmm0, -392(%rbp)
+    movsd %xmm0, -384(%rbp)
+    jmp .Lvisc
+```
+xorpd reg, reg: fine.
+
+### Copy FL/FR to fx
+
+```
+.LuseFL:
+    movsd -312(%rbp), %xmm0
+    movsd %xmm0, -416(%rbp)
+    movsd -304(%rbp), %xmm0
+    movsd %xmm0, -408(%rbp)
+    movsd -296(%rbp), %xmm0
+    movsd %xmm0, -400(%rbp)
+    movsd -288(%rbp), %xmm0
+    movsd %xmm0, -392(%rbp)
+    movsd -280(%rbp), %xmm0
+    movsd %xmm0, -384(%rbp)
+    jmp .Lvisc
+.LuseFR:
+    ... (-208, -200, -192, -184, -176)
+    jmp .Lvisc
+```
+
+Since .LuseFL is used by both paths (hybrid SL>0 and standard SL>=0) ✓.
+
+### Order of the checks summary in face code:
+
+1. Compute SL, SR (after side loop).
+2. Tiny checks → .Lzero_flux.
+3. hybrid tests:
+   - testq %r14,%r14; jz .Lstd
+   - load shock flags: `movq (%r10), %rax; orq 8(%r10), %rax; jz .Lstd`
+   - (hybrid path) SL > 0 → .LuseFL; SR < 0 → .LuseFR; else HLL loop → .Lvisc
+4. .Lstd: SL >= 0 → .LuseFL; else compute qs, ps; qs >= 0 → .LstarL; else SR >= 0 → .LstarR; else → .LuseFR.
+
+Now, one more check on the spec for the standard path: "the left physical flux if SL >= 0" ✓. Then "else the contact speed qs = ... and pressure ps = ...; use the left side with S = SL if qs >= 0, the right side with S = SR if qs < 0 and SR >= 0, and the right physical flux if SR < 0."
+
+Good, matches.
+
+### Details of the STAR macro
+
+Let me write it fully. Parameters: `stoff` (primitive state base offset), `bsoff` (block base offset), `Soff` (slot with S).
+
+Wait, careful: for the left star we use S = SL and the left side's values. For the right star, S = SR and the right side's values.
+
+But the flux output uses the side F and U at bsoff. ✓.
+
+One important consideration in the star formula: 
+star4 = E*r + (ps*qs - p*u)/(S - qs).
+Note p = side pressure (state[4] = stoff+32), u = state[1] = stoff+8. E = block E (bsoff+16). ✓
+
+Let me also double check the star[1] = rho r qs: yes (rho r * qs). And star[2] = rho v r, star[3] = rho w r.
+
+Register usage inside the macro:
+xmm0 = S
+xmm1 = u
+xmm2 = qs
+xmm3 = r
+xmm4 = S - qs
+xmm5 = star0
+xmm6 = star1
+xmm7 = star2
+xmm8 = star3
+xmm9 = star4
+xmm10, xmm11 = temps
+✓ (need no others).
+
+Full macro body:
+
+```
+.macro STAR stoff, bsoff, Soff
+    movsd (\Soff)(%rbp), %xmm0
+    movsd (\stoff+8)(%rbp), %xmm1
+    movsd -456(%rbp), %xmm2        ; qs
+    movapd %xmm0, %xmm3
+    subsd %xmm1, %xmm3             ; S - u
+    movapd %xmm0, %xmm4
+    subsd %xmm2, %xmm4             ; S - qs
+    divsd %xmm4, %xmm3             ; r = (S-u)/(S-qs)
+    movsd (\stoff)(%rbp), %xmm5    ; rho
+    mulsd %xmm3, %xmm5             ; rho r
+    movapd %xmm5, %xmm6
+    mulsd %xmm2, %xmm6             ; rho r qs
+    movsd (\stoff+16)(%rbp), %xmm7
+    mulsd %xmm5, %xmm7             ; rho r v
+    movsd (\stoff+24)(%rbp), %xmm8
+    mulsd %xmm5, %xmm8             ; rho r w
+    movsd (\bsoff+16)(%rbp), %xmm9
+    mulsd %xmm3, %xmm9             ; E r
+    movsd -448(%rbp), %xmm10       ; ps
+    mulsd %xmm2, %xmm10            ; ps qs
+    movsd (\stoff+32)(%rbp), %xmm11 ; p
+    mulsd %xmm1, %xmm11            ; p u
+    subsd %xmm11, %xmm10
+    divsd %xmm4, %xmm10
+    addsd %xmm10, %xmm9            ; star4
+    ; k=0
+    movsd (\bsoff+64)(%rbp), %xmm10
+    subsd (\bsoff+24)(%rbp), %xmm5
+    mulsd %xmm0, %xmm5
+    addsd %xmm5, %xmm10
+    movsd %xmm10, -416(%rbp)
+    ; k=1
+    movsd (\bsoff+72)(%rbp), %xmm10
+    subsd (\bsoff+32)(%rbp), %xmm6
+    mulsd %xmm0, %xmm6
+    addsd %xmm6, %xmm10
+    movsd %xmm10, -408(%rbp)
+    ; k=2
+    movsd (\bsoff+80)(%rbp), %xmm10
+    subsd (\bsoff+40)(%rbp), %xmm7
+    mulsd %xmm0, %xmm7
+    addsd %xmm7, %xmm10
+    movsd %xmm10, -400(%rbp)
+    ; k=3
+    movsd (\bsoff+88)(%rbp), %xmm10
+    subsd (\bsoff+48)(%rbp), %xmm8
+    mulsd %xmm0, %xmm8
+    addsd %xmm8, %xmm10
+    movsd %xmm10, -392(%rbp)
+    ; k=4
+    movsd (\bsoff+96)(%rbp), %xmm10
+    subsd (\bsoff+56)(%rbp), %xmm9
+    mulsd %xmm0, %xmm9
+    addsd %xmm9, %xmm10
+    movsd %xmm10, -384(%rbp)
+.endm
+```
+Note: `(\stoff+8)` — GAS macro parameter substitution then the assembler parses `(-168+8)(%rbp)` = `-160(%rbp)` ✓. But careful: GAS substitutes `\stoff` with `-168`; then `(-168+8)` is parsed as an expression ✓.
+
+Hmm, but note `movsd (\stoff)(%rbp), %xmm5` for stoff = -168 → `(-168)(%rbp)` → hmm, is `(-168)(%rbp)` valid syntax? Parentheses around a displacement expression: `(-168)(%rbp)`. I believe GAS accepts parenthesized expressions there. Yes, `(-168)(%rbp)` should work but safer: `(\stoff+0)(%rbp)`? Or just pass numbers and write `\stoff+0`. Let's write `movsd (\stoff)(%rbp)`. I think it's fine, but to be extra safe, I'll write `movsd \stoff(%rbp), %xmm5` — for a parameter that is just a number, `\-168(%rbp)`... risky with the minus sign parsing? GAS handles `-168(%rbp)` fine as displacement. The macro substitution replaces `\stoff` with `-168` giving `-168(%rbp)` ✓ which is standard. But if I write `\stoff+8(%rbp)` → `-168+8(%rbp)`, GAS parses `-168 + 8(%rbp)`?? The parser reads a displacement expression then `(%rbp)`; `+8(%rbp)` — hmm, GAS's expression parser for memory operands reads the whole expression before the parenthesized register. `-168+8(%rbp)` should parse as expression `-168+8` followed by `(%rbp)`. I believe GNU as handles this (it parses a full expression at the token start). But to be unambiguous, I'll use parentheses: `(\stoff+8)(%rbp)`. Let me verify GAS accepts `(expr)(%reg)`: e.g. `movq (4+8)(%rax), %rbx`. I'm fairly confident yes — GAS's `expression` can appear in parens as displacement. Hmm, but there's a subtlety: GAS may complain "junk `(%rbp)' after expression"? Given the memory operand grammar is `[symbol][+disp]?(%reg, %reg, scale)?` or `expr(%reg)`, an expression in parentheses should be OK. Actually there's a known GAS issue where `(%rax)` alone works but `(4)(%rax)` gives "junk". Let me think...
+
+The GAS parser for x86 memory operands has special handling: if the expression starts with `(`, it tries to parse it as `(base, index, scale)` form after the expression. Given an operand like `(4+8)(%rbp)`, GAS's manual states: "The usual syntax... displacement... parenthesized expression". I recall people writing `(-16)($rsp)`... Hmm.
+
+Let me avoid the ambiguity by not using parens and instead passing precomputed numbers for each offset. Alternative: use GAS `.set` constants with explicit names (e.g., `.set Loff_rho, -168`, then `movsd Loff_rho(%rbp), %xmm0`). Hmm, that has the same question: does `Loff_rho(%rbp)` work where Loff_rho is an absolute symbol? I'm quite sure that works (common pattern: `.set` local variable offsets then `movq var(%rbp), %rax`). Hmm, but with a negative absolute symbol, GAS might complain? Common practice in generated code: `.equ buf, -64` then `movq buf(%rbp), %rax`. I believe it works.
+
+Safest approach of all: just write raw numbers directly in the instructions with comments. It's more verbose but 100% syntax-safe. For macros with parameters, I'll pass the full displacement as a plain number parameter and use `\param(%rbp)`. Substituted to `-168(%rbp)` ✓ which is definitely valid.
+
+But then macro arithmetic like `\stoff+8` is problematic. Solution: pass the number of the offset and use `8+\stoff(%rbp)`? Same parsing question.
+
+Solution: pass all needed offsets as separate parameters. That's 10+ parameters per macro — verbose but safe. Or: use a different trick: in the macro, copy the needed values to registers first using separate parameterized loads.
+
+Alternatively, define macros with numeric offsets that I compute myself in the source. E.g. for STAR, instead of a macro, write it twice with explicit numbers. That doubles the code (~60 lines twice) but is clear and safe. Actually let me reconsider: maybe use GAS macros with multiple numeric parameters, each a literal displacement. Let's count parameters for STAR: runtime offsets needed: rho, u, v, w, p (state) = 5 offsets; E, F0..F4, U0..U4 (block) = 1 + 5 + 5 = 11 offsets. Total 16 params. Ugly but workable... 
+
+Alternative approach: use a register as a base for the state and block with the loads written as `8(%rax)` — i.e., inside the macro, load the base addresses into registers. E.g., before the macro: `leaq -168(%rbp), %rax` (state base), `leaq -376(%rbp), %rsi` (block base). Then the macro body uses `(%rax)`, `8(%rax)`, `16(%rax)`, `(%rsi)`, `16(%rsi)`, `24(%rsi)`, etc. with no parameterized displacements! The macro becomes parameter-free (but uses fixed registers). 
+
+So: for the left star: rax = &prevR (=-168(%rbp)), rsi = &sideL block (=-376(%rbp)). For the right star: rax = &leftst (=-112(%rbp)), rsi = &sideR block (=-272(%rbp)). The macro uses (%rax), 8(%rax)... and (%rsi), 16(%rsi), 24(%rsi) ... and fixed memory slots for qs (-456), ps (-448), SL/SR. For S, we need SL or SR — that's a parameterized load into a register before the macro: `movsd -472(%rbp), %xmm0` then the macro uses xmm0 as S. So:
+
+```
+.LstarL:
+    leaq -168(%rbp), %rax
+    leaq -376(%rbp), %rsi
+    movsd -472(%rbp), %xmm0    ; S = SL  (wait, the macro computes S itself... let's keep S in xmm0 and let the macro start with xmm0 = S, not clobbering before use)
+    STAR
+    jmp .Lvisc
+.LstarR:
+    leaq -112(%rbp), %rax
+    leaq -272(%rbp), %rsi
+    movsd -464(%rbp), %xmm0    ; S = SR
+    STAR
+    jmp .Lvisc
+```
+And the macro body starts with xmm0 = S and uses `movsd (%rax),...` etc. 
+
+Similarly for the side loop and other macros I can use register-based addressing. Let's adopt this pattern generally: use macros that rely on fixed registers. For the FLATJ macro with joff — same problem. Solution: set up rax = pointer to cell j's base, then the macro uses `88(%rax)`? Wait, offsets relative to the j cell: P(j+1) = 88(%rax) where rax = base of cell j (since density at 0, u at 8, v 16, w 24, p 32, gamma 40, eint 48, and cell j+1 base = +56 → P(j+1) = 56+32 = 88 ✓). P(j-1) = -24(%rax) ✓ (=-56+32). P(j+2) = 112+32 = 144 ✓. P(j-2) = -80 ✓. u(j+1) = 64 ✓, u(j-1) = -48 ✓, gamma(j) = 40 ✓, P(j) = 32 ✓.
+
+So the FLATJ macro needs: rax = pointer to cell j base, and output pointer... the output slot (fv0/fv1/fv2). Use a register for the output pointer: e.g., rdi = output pointer, set before each macro call. So:
+
+```
+.macro FLATJ
+    movsd 88(%rax), %xmm0
+    ...
+    movsd %xmm6, (%rdi)     ; or %xmm5
+.endm
+```
+And replicate 3 times with rax = r9-56, r9, r9+56 and rdi = -528(%rbp), -536(%rbp), -544(%rbp). But careful: the label names inside the macro use `\@` which is unique per expansion ✓ (GAS's \@ counter). Actually, GAS has `\@` meaning the macro invocation count — but is it valid in a macro in GAS? In GNU as, `\@` is not a documented macro parameter... Let me recall: In GNU assembler, macros are expanded with `.macro`/`.endm`, and `\@` is "a unique number for each macro call" — hmm. Actually, the GAS docs mention that the symbol `\@` gives the macro call counter... Hmm, I recall the cygnus `\@` extension: "In some assemblers `\@` is the macro invocation counter." Let me check: GNU as docs (Macro directives?) mention "\@" is not standard. Hmm.
+
+The well-known GAS idiom is to use `\@` in labels inside macros to make them unique:
+```
+.macro foo
+1:
+  jmp 1b
+.endm
+```
+Actually, local labels (numeric labels like `1:`, `1f`, `1b`) are the standard recommended way to avoid clashes in GAS macros. So use numeric local labels inside macros: `1:` `1f` references. That works well with macro expansion since numeric labels can be repeated and referenced with f/b.
+
+I'll use numeric labels (1:, 2:, etc.) inside macros and `j` / `j` with `f`/`b` suffix. E.g.:
+
+```
+.macro FLATJ
+    ...
+    jae 1f
+    ...
+    jmp 2f
+1:  movsd .Lone(%rip), %xmm5
+    movsd %xmm5, (%rdi)
+    jmp 3f? 
+2: ...
+```
+Let's structure with `1:`,`2:`,`3:` local labels (they can be reused in the same function multiple times; references use `1f`/`1b`).
+
+Alternatively, avoid branching in the FLATJ macro entirely: we can compute the "if" using arithmetic:
+ value = (u_{j+1} < u_{j-1}) ? max(t1,t2) : 1.
+Could use a branchless mask with SSE compare: `cmpltsd` etc. But the clamping with min/max is easier with the branch. Let's just use numeric local labels — they're standard and work in macro expansion.
+
+Alright. Note about GAS macro parameter counting: parameters separated by commas; fine.
+
+Now let me also handle the reconstruction loop without a macro (loop over 7 variables) ✓ no macro needed.
+
+Now, let me re-examine: is `maxsd` with a memory operand OK? Yes: `MAXSD xmm1, xmm2/m64` — the destination must be a register; the source can be memory. So `maxsd .Lzero(%rip), %xmm0` ✓ (source memory).
+
+`minsd .Lone(%rip), %xmm5` ✓.
+
+Now let's write the whole file.
+
+Also: should I add `.section .note.GNU-stack`? Not necessary.
+
+One more consideration: the function must be re-entrant etc. Fine.
+
+Let me write the constant pool:
+
+```
+    .section .rodata
+    .align 16
+.Labs:
+    .quad 0x7fffffffffffffff
+    .quad 0x7fffffffffffffff
+    .double 0.0        ; .Lzero  (+16)
+    .double 1.0        ; .Lone   (+24)
+    .double 2.0
+    .double 3.0
+    .double 4.0
+    .double 5.0
+    .double 7.0
+    .double 11.0
+    .double 0.1
+    .double 0.3
+    .double 0.6
+    .double 0.85
+    .double 0.75
+    .double 0.10
+    .double 0.50
+    .double 0.25
+    .double 0.5
+    .double 0.0833333333333333333333333333333333  ; 1/6
+    .double 1.08333333333333333333333333333333     ; 13/12
+    .double 1e-99
+    .double 1e-36
+```
+These are accessed with rip-relative labels: `.Labs(%rip)`, `.Lone(%rip)`, etc. Since the labels are in .rodata and the code in .text, `movsd .Lone(%rip), %xmm0` — RIP-relative works across sections in a PIE/absolute executable as long as the assembler knows the label and the relocation is resolved at link time ✓ (R_RELATIVE / R_X86_64_PC32 relocation — for ELF with different sections this requires R_X86_64_PC32 against .rodata symbol which works in both non-PIE and PIE as the link resolves the section offsets; yes this works — standard practice).
+
+Careful in GAS: local labels starting with `.L` are not exported. Fine.
+
+Note: `.double 1e-99` — GAS accepts that as an immediate double? `.double` accepts floating-point constants in various formats; `1e-99` should work. To be safe, use `.double 1e-99` ✓ (GAS supports scientific notation with `e`).
+
+Now let me be careful about the tricky instruction: `sqrtsd %xmm5, %xmm5` ✓ (SSE2).
+
+Also, `andpd .Labs(%rip), %xmm0` requires 16-byte alignment of the memory operand for legacy ANDPD. Since .Labs is `.align 16` at the start of .rodata and it's the first thing there ✓. But the linker may place .rodata with arbitrary alignment? `.align 16` sets the section alignment requirement, and the linker honors it ✓.
+
+Alternatively, use `movapd .Labs(%rip), %xmm10` (requires alignment too) then `andpd %xmm10, %xmm0` (reg-reg, no alignment issue). Even safer. Let's load the mask into a register first? But the mask is used in the flatten macro and the recon loop. I could again just use `andpd .Labs(%rip), %xmm0` and rely on the 16-byte alignment ✓. I'll do both: use andpd directly with memory (aligned by construction). Fine. Hmm, but what if the assembler/linker offsets it? `.align 16` in .rodata: the section's alignment becomes 16 and the offset within the section is aligned to 16, so the runtime address is 16-aligned ✓ guaranteed.
+
+Hmm, one caveat: some assemblers don't warn if a memory operand to ANDPD is misaligned; runtime #GP if misaligned. We're fine.
+
+Let me write the final code now.
+
+Also handle: what about n=1 minimum; loop works.
+
+Let me now write everything out carefully.
+
+```asm
+    .text
+    .globl spark_faceflux
+    .type spark_faceflux, @function
+spark_faceflux:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $520, %rsp
+
+    movq    %rdi, %r13                  /* n */
+    movq    %rsi, %r12                  /* q */
+    movq    %rdx, %rbx                  /* shock */
+    movq    %rcx, %r14                  /* hybrid */
+    movq    %r8,  %r15                  /* flux */
+    movsd   %xmm0, -520(%rbp)           /* tiny */
+    movsd   %xmm1, -512(%rbp)           /* smalldens */
+    movsd   %xmm2, -504(%rbp)           /* smallpres */
+    movsd   %xmm3, -496(%rbp)           /* cvisc */
+
+    leaq    168(%r12), %r9              /* &q[7*(c+4)] for c = -1 */
+    leaq    -8(%rbx), %r10              /* &shock[c] for c = -1 */
+    leaq    -40(%r15), %r11             /* &flux[5*c] for c = -1 */
+    movq    %r13, %r8
+    addq    $2, %r8                     /* loop count = n + 2 */
+```
+
+Wait: subq $520 with rsp alignment: rsp = rbp - 40 - 520 = rbp - 560 ✓ covers -544 ✓.
+
+Main loop:
+
+```asm
+.Lcell:
+    /* ---------- 1. flattening coefficient ---------- */
+    leaq    -56(%r9), %rax              /* cell j = c-1 */
+    leaq    -528(%rbp), %rdi            /* output */
+    FLATJ
+    movq    %r9, %rax
+    leaq    -536(%rbp), %rdi
+    FLATJ
+    leaq    56(%r9), %rax               /* cell j = c+1 */
+    leaq    -544(%rbp), %rdi
+    FLATJ
+    movsd   -536(%rbp), %xmm0
+    minsd   -528(%rbp), %xmm0
+    minsd   -544(%rbp), %xmm0
+    movsd   %xmm0, -488(%rbp)           /* coef */
+    movsd   .Lone(%rip), %xmm1
+    subsd   %xmm0, %xmm1
+    movsd   %xmm1, -480(%rbp)           /* 1 - coef */
+```
+
+Then reconstruction:
+
+```asm
+    leaq    -112(%r9), %rax             /* pointer to s0 of variable v */
+    leaq    -112(%rbp), %rsi            /* leftst output */
+    leaq    -56(%rbp), %rdi             /* rightst output */
+    movq    $7, %rcx
+.Lvar:
+    movsd   (%rax), %xmm0
+    movsd   56(%rax), %xmm1
+    movsd   112(%rax), %xmm2
+    movsd   168(%rax), %xmm3
+    movsd   224(%rax), %xmm4
+    movsd   -488(%rbp), %xmm14
+    movsd   -480(%rbp), %xmm15
+    ; ... compute ...
+    movsd   %xmm5, (%rdi)      /* right */
+    movsd   %xmm11, (%rsi)     /* left */
+    addq    $8, %rax
+    addq    $8, %rsi
+    addq    $8, %rdi
+    decq    %rcx
+    jnz     .Lvar
+```
+I load xmm14/xmm15 inside the loop (2 loads; cheap, and avoids clobber concerns) ✓.
+
+Let me now write the whole reconstruction body with all the details, then check register assignments again.
+
+```
+    /* b1 */
+    movapd  %xmm1, %xmm5
+    addsd   %xmm1, %xmm5               /* 2 s1 */
+    movapd  %xmm0, %xmm6
+    subsd   %xmm5, %xmm6
+    addsd   %xmm2, %xmm6               /* t1a */
+    mulsd   %xmm6, %xmm6
+    movapd  %xmm2, %xmm5
+    mulsd   .L3(%rip), %xmm5
+    movapd  %xmm1, %xmm7
+    mulsd   .L4(%rip), %xmm7
+    subsd   %xmm7, %xmm5
+    addsd   %xmm0, %xmm5               /* t1b */
+    mulsd   %xmm5, %xmm5
+    mulsd   .L1312(%rip), %xmm6
+    mulsd   .L025(%rip), %xmm5
+    addsd   %xmm5, %xmm6               /* b1 */
+    /* b2 */
+    movapd  %xmm2, %xmm5
+    addsd   %xmm2, %xmm5               /* 2 s2 */
+    movapd  %xmm1, %xmm7
+    subsd   %xmm5, %xmm7
+    addsd   %xmm3, %xmm7               /* t2a */
+    mulsd   %xmm7, %xmm7
+    movapd  %xmm1, %xmm5
+    subsd   %xmm3, %xmm5               /* s1 - s3 */
+    mulsd   %xmm5, %xmm5
+    mulsd   .L1312(%rip), %xmm7
+    mulsd   .L025(%rip), %xmm5
+    addsd   %xmm5, %xmm7               /* b2 */
+    /* b3 */
+    movapd  %xmm3, %xmm5
+    addsd   %xmm3, %xmm5               /* 2 s3 */
+    movapd  %xmm2, %xmm8
+    subsd   %xmm5, %xmm8
+    addsd   %xmm4, %xmm8               /* t3a */
+    mulsd   %xmm8, %xmm8
+    movapd  %xmm2, %xmm5
+    mulsd   .L3(%rip), %xmm5
+    movapd  %xmm3, %xmm9
+    mulsd   .L4(%rip), %xmm9
+    subsd   %xmm9, %xmm5
+    addsd   %xmm4, %xmm5               /* t3b */
+    mulsd   %xmm5, %xmm5
+    mulsd   .L1312(%rip), %xmm8
+    mulsd   .L025(%rip), %xmm5
+    addsd   %xmm5, %xmm8               /* b3 */
+    /* tau */
+    movapd  %xmm6, %xmm9
+    subsd   %xmm8, %xmm9
+    andpd   .Labs(%rip), %xmm9         /* tau */
+    /* c1, c2, c3 */
+    movapd  %xmm6, %xmm5
+    addsd   .L1e36(%rip), %xmm5
+    movapd  %xmm9, %xmm12
+    divsd   %xmm5, %xmm12
+    addsd   .Lone(%rip), %xmm12        /* c1 */
+    movapd  %xmm7, %xmm5
+    addsd   .L1e36(%rip), %xmm5
+    movapd  %xmm9, %xmm13
+    divsd   %xmm5, %xmm13
+    addsd   .Lone(%rip), %xmm13        /* c2 */
+    movapd  %xmm8, %xmm5
+    addsd   .L1e36(%rip), %xmm5
+    divsd   %xmm5, %xmm9
+    addsd   .Lone(%rip), %xmm9
+    movapd  %xmm9, %xmm10              /* c3 */
+```
+Careful: divsd %xmm5, %xmm9 → xmm9 = xmm9/xmm5 = tau/(b3+eps) ✓. 
+
+Now right candidates (free: xmm5,6,7,8,9,11):
+
+```
+    /* r1 */
+    movapd  %xmm0, %xmm5
+    addsd   %xmm0, %xmm5               /* 2 s0 */
+    movapd  %xmm1, %xmm6
+    mulsd   .L7(%rip), %xmm6
+    subsd   %xmm6, %xmm5               /* 2 s0 - 7 s1 */
+    movapd  %xmm2, %xmm6
+    mulsd   .L11(%rip), %xmm6
+    addsd   %xmm6, %xmm5
+    mulsd   .L1o6(%rip), %xmm5         /* r1 */
+    movsd   .L01(%rip), %xmm6
+    mulsd   %xmm12, %xmm6              /* w1 = 0.1 c1 */
+    mulsd   %xmm6, %xmm5
+    movapd  %xmm5, %xmm11              /* acc */
+    movapd  %xmm6, %xmm9               /* sumw */
+    /* r2 */
+    movapd  %xmm2, %xmm5
+    mulsd   .L5(%rip), %xmm5
+    subsd   %xmm1, %xmm5
+    movapd  %xmm3, %xmm6
+    addsd   %xmm3, %xmm6               /* 2 s3 */
+    addsd   %xmm6, %xmm5
+    mulsd   .L1o6(%rip), %xmm5         /* r2 */
+    movsd   .L06(%rip), %xmm6
+    mulsd   %xmm13, %xmm6              /* w2 = 0.6 c2 */
+    mulsd   %xmm6, %xmm5
+    addsd   %xmm5, %xmm11
+    addsd   %xmm6, %xmm9
+    /* r3 */
+    movapd  %xmm2, %xmm5
+    addsd   %xmm2, %xmm5               /* 2 s2 */
+    movapd  %xmm3, %xmm6
+    mulsd   .L5(%rip), %xmm6
+    addsd   %xmm6, %xmm5
+    subsd   %xmm4, %xmm5
+    mulsd   .L1o6(%rip), %xmm5         /* r3 */
+    movsd   .L03(%rip), %xmm6
+    mulsd   %xmm10, %xmm6              /* w3 = 0.3 c3 */
+    mulsd   %xmm6, %xmm5
+    addsd   %xmm5, %xmm11
+    addsd   %xmm6, %xmm9
+    divsd   %xmm9, %xmm11              /* right */
+    mulsd   %xmm14, %xmm11             /* coef * right */
+    movapd  %xmm2, %xmm5
+    mulsd   %xmm15, %xmm5
+    addsd   %xmm5, %xmm11              /* mixed right */
+    movsd   %xmm11, -432(%rbp)         /* save */
+```
+Then left candidates:
+```
+    /* l1 = (-s0 + 5 s1 + 2 s2)/6 */
+    movapd  %xmm1, %xmm5
+    mulsd   .L5(%rip), %xmm5
+    subsd   %xmm0, %xmm5
+    movapd  %xmm2, %xmm6
+    addsd   %xmm2, %xmm6               /* 2 s2 */
+    addsd   %xmm6, %xmm5
+    mulsd   .L1o6(%rip), %xmm5         /* l1 */
+    movsd   .L03(%rip), %xmm6
+    mulsd   %xmm12, %xmm6              /* w = 0.3 c1 */
+    mulsd   %xmm6, %xmm5
+    movapd  %xmm5, %xmm11
+    movapd  %xmm6, %xmm9
+    /* l2 = (2 s1 + 5 s2 - s3)/6 */
+    movapd  %xmm1, %xmm5
+    addsd   %xmm1, %xmm5               /* 2 s1 */
+    movapd  %xmm2, %xmm6
+    mulsd   .L5(%rip), %xmm6
+    addsd   %xmm6, %xmm5
+    subsd   %xmm3, %xmm5
+    mulsd   .L1o6(%rip), %xmm5
+    movsd   .L06(%rip), %xmm6
+    mulsd   %xmm13, %xmm6
+    mulsd   %xmm6, %xmm5
+    addsd   %xmm5, %xmm11
+    addsd   %xmm6, %xmm9
+    /* l3 = (11 s2 - 7 s3 + 2 s4)/6 */
+    movapd  %xmm2, %xmm5
+    mulsd   .L11(%rip), %xmm5
+    movapd  %xmm3, %xmm6
+    mulsd   .L7(%rip), %xmm6
+    subsd   %xmm6, %xmm5
+    movapd  %xmm4, %xmm6
+    addsd   %xmm4, %xmm6               /* 2 s4 */
+    addsd   %xmm6, %xmm5
+    mulsd   .L1o6(%rip), %xmm5
+    movsd   .L01(%rip), %xmm6
+    mulsd   %xmm10, %xmm6              /* 0.1 c3 */
+    mulsd   %xmm6, %xmm5
+    addsd   %xmm5, %xmm11
+    addsd   %xmm6, %xmm9
+    divsd   %xmm9, %xmm11
+    mulsd   %xmm14, %xmm11
+    movapd  %xmm2, %xmm5
+    mulsd   %xmm15, %xmm5
+    addsd   %xmm5, %xmm11              /* mixed left */
+```
+Then limiter:
+```
+    movsd   -432(%rbp), %xmm5          /* right */
+    movapd  %xmm5, %xmm6
+    subsd   %xmm2, %xmm6               /* right - s2 */
+    movapd  %xmm2, %xmm7
+    subsd   %xmm11, %xmm7              /* s2 - left */
+    mulsd   %xmm7, %xmm6
+    ucomisd .Lzero(%rip), %xmm6
+    ja      1f
+    movapd  %xmm2, %xmm5
+    movapd  %xmm2, %xmm11
+1:
+    movsd   %xmm5, (%rdi)              /* rightst[v] */
+    movsd   %xmm11, (%rsi)             /* leftst[v] */
+```
+Careful: does `ucomisd .Lzero(%rip), %xmm6` compare xmm6 vs zero ✓ (dst=xmm6). `ja` if xmm6 > 0 ✓.
+
+After the variable loop, clamp:
+```
+    movsd   -512(%rbp), %xmm0          /* smalldens */
+    movsd   -112(%rbp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, -112(%rbp)
+    movsd   -56(%rbp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, -56(%rbp)
+    movsd   -504(%rbp), %xmm0          /* smallpres */
+    movsd   -80(%rbp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, -80(%rbp)
+    movsd   -24(%rbp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, -24(%rbp)
+```
+
+Then face test:
+```
+    cmpq    %rbx, %r10
+    jb      .Lafter                     /* c = -1: no face yet */
+```
+Hmm: for c=-1, r10 = rbx - 8 < rbx ✓ (unsigned). Good. But note: r10 continues to increment; also fine.
+
+Then the side loop etc.
+
+Let me write the side loop:
+
+```
+    leaq    -168(%rbp), %rax           /* state pointer (left = prevR) */
+    leaq    -376(%rbp), %rsi           /* block pointer */
+    movq    $2, %rcx
+.Lsides:
+    movsd   (%rax), %xmm0              /* rho */
+    movsd   8(%rax), %xmm1             /* u */
+    movsd   16(%rax), %xmm2            /* v */
+    movsd   24(%rax), %xmm3            /* w */
+    movsd   32(%rax), %xmm4            /* p */
+    movsd   40(%rax), %xmm5            /* gamma */
+    movsd   48(%rax), %xmm6            /* eint */
+    mulsd   %xmm4, %xmm5
+    divsd   %xmm0, %xmm5
+    sqrtsd  %xmm5, %xmm5               /* a */
+    movapd  %xmm1, %xmm7
+    mulsd   %xmm7, %xmm7
+    movapd  %xmm2, %xmm8
+    mulsd   %xmm8, %xmm8
+    addsd   %xmm8, %xmm7
+    movapd  %xmm3, %xmm8
+    mulsd   %xmm8, %xmm8
+    addsd   %xmm8, %xmm7
+    mulsd   %xmm0, %xmm7
+    mulsd   .L05(%rip), %xmm7
+    addsd   %xmm6, %xmm7               /* E */
+    movsd   %xmm1, (%rsi)              /* u */
+    movsd   %xmm5, 8(%rsi)             /* a */
+    movsd   %xmm7, 16(%rsi)            /* E */
+    movsd   %xmm0, 24(%rsi)            /* U0 */
+    mulsd   %xmm1, %xmm0               /* rho u */
+    movsd   %xmm0, 32(%rsi)            /* U1 */
+    movapd  %xmm0, %xmm6
+    mulsd   %xmm2, %xmm6?   hmm
+```
+Careful: U2 = rho*v = (rho)*v: recomputed as xmm0 * v where xmm0 = rho u. Not valid. Let's keep rho in a register and compute:
+```
+    ; rho in xmm0_orig? I overwrote it. Let's restructure:
+    movsd   (%rax), %xmm9              ; rho  (keep)
+    ...
+```
+Better plan: compute rho u, rho v, rho w into xmm5? Let's re-write the tail:
+
+```
+    ; after computing E in xmm7:
+    ; xmm1 = u, xmm2 = v, xmm3 = w, xmm4 = p, xmm0 = rho
+    movsd   %xmm1, (%rsi)              /* u */
+    movsd   %xmm5, 8(%rsi)             /* a */
+    movsd   %xmm7, 16(%rsi)            /* E */
+    movsd   %xmm0, 24(%rsi)            /* U0 = rho */
+    movapd  %xmm0, %xmm6
+    mulsd   %xmm1, %xmm6               /* rho u */
+    movsd   %xmm6, 32(%rsi)            /* U1 */
+    movsd   %xmm6, 64(%rsi)            /* F0 */
+    movapd  %xmm0, %xmm8
+    mulsd   %xmm2, %xmm8               /* rho v */
+    movsd   %xmm8, 40(%rsi)            /* U2 */
+    movapd  %xmm0, %xmm9
+    mulsd   %xmm3, %xmm9               /* rho w */
+    movsd   %xmm9, 48(%rsi)            /* U3 */
+    movsd   %xmm7, 56(%rsi)            /* U4 = E */
+    movapd  %xmm6, %xmm10
+    mulsd   %xmm1, %xmm10              /* rho u u */
+    addsd   %xmm4, %xmm10
+    movsd   %xmm10, 72(%rsi)           /* F1 */
+    movapd  %xmm6, %xmm10
+    mulsd   %xmm2, %xmm10              /* rho u v */
+    movsd   %xmm10, 80(%rsi)           /* F2 */
+    movapd  %xmm6, %xmm10
+    mulsd   %xmm3, %xmm10              /* rho u w */
+    movsd   %xmm10, 88(%rsi)           /* F3 */
+    addsd   %xmm4, %xmm7               /* E + p */
+    mulsd   %xmm1, %xmm7
+    movsd   %xmm7, 96(%rsi)            /* F4 */
+    addq    $56, %rax
+    addq    $104, %rsi
+    decq    %rcx
+    jnz     .Lsides
+```
+✓ (register use: xmm0=rho, xmm1=u, xmm2=v, xmm3=w, xmm4=p, xmm5=a, xmm6=rho u, xmm7=E, xmm8=rho v, xmm9=rho w, xmm10=temp ✓ All fine; the loop preserves rax, rsi, rcx.)
+
+Then:
+```
+    /* SL, SR */
+    movsd   -376(%rbp), %xmm0          /* uL */
+    movsd   -368(%rbp), %xmm1          /* aL */
+    movsd   -272(%rbp), %xmm2          /* uR */
+    movsd   -264(%rbp), %xmm3          /* aR */
+    movapd  %xmm0, %xmm4
+    subsd   %xmm1, %xmm4
+    movapd  %xmm2, %xmm5
+    subsd   %xmm3, %xmm5
+    minsd   %xmm5, %xmm4
+    movsd   %xmm4, -472(%rbp)          /* SL */
+    movapd  %xmm0, %xmm6
+    addsd   %xmm1, %xmm6
+    movapd  %xmm2, %xmm7
+    addsd   %xmm3, %xmm7
+    maxsd   %xmm7, %xmm6
+    movsd   %xmm6, -464(%rbp)          /* SR */
+```
+
+Then the tiny check macro instantiation:
+```
+    movsd   -520(%rbp), %xmm8          /* tiny */
+    TINYCHK -168(%rbp)    ... 
+```
+Again with macro parameter displacement: use register-based? Let's simply write 4 blocks without a macro (it's 4-5 instructions each):
+
+```
+    movsd   -520(%rbp), %xmm8
+    movsd   -168(%rbp), %xmm9
+    ucomisd .Lzero(%rip), %xmm9
+    jbe     1f
+    ucomisd %xmm8, %xmm9
+    jb      .Lzflux
+1:  movsd   -136(%rbp), %xmm9
+    ucomisd .Lzero(%rip), %xmm9
+    jbe     2f
+    ucomisd %xmm8, %xmm9
+    jb      .Lzflux
+2:  movsd   -112(%rbp), %xmm9
+    ucomisd .Lzero(%rip), %xmm9
+    jbe     3f
+    ucomisd %xmm8, %xmm9
+    jb      .Lzflux
+3:  movsd   -80(%rbp), %xmm9
+    ucomisd .Lzero(%rip), %xmm9
+    jbe     4f
+    ucomisd %xmm8, %xmm9
+    jb      .Lzflux
+4:
+```
+✓ Simple enough. But careful: local labels 1,2,3,4 in the body might conflict with the `1:` in the limiter above (that's earlier — using `1f`/`1b` resolves locally ✓ always fine).
+
+Actually careful: local numeric labels can be reused; `1f` means the next `1:` label forward ✓.
+
+Hmm, one thing: label `4:` followed by more code. Fine.
+
+Alternatively use a macro with 1: local labels. I'll write it out.
+
+Hybrid branch:
+
+```
+    testq   %r14, %r14
+    jz      .Lstd
+    movq    (%r10), %rax
+    orq     8(%r10), %rax
+    jz      .Lstd
+    /* hybrid HLL */
+    movsd   -472(%rbp), %xmm0
+    ucomisd .Lzero(%rip), %xmm0
+    ja      .LuseFL
+    movsd   -464(%rbp), %xmm1
+    ucomisd .Lzero(%rip), %xmm1
+    jb      .LuseFR
+    /* HLL average */
+    movsd   -472(%rbp), %xmm0          /* SL */
+    movsd   -464(%rbp), %xmm1          /* SR */
+    movapd  %xmm1, %xmm2
+    subsd   %xmm0, %xmm2               /* SR - SL */
+    movapd  %xmm1, %xmm3
+    mulsd   %xmm0, %xmm3               /* SR SL */
+    leaq    -312(%rbp), %rax           /* F_L */
+    leaq    -208(%rbp), %rsi           /* F_R */
+    leaq    -352(%rbp), %rdi           /* U_L */
+    leaq    -248(%rbp), %rcx           /* U_R */
+    leaq    -416(%rbp), %r8            /* fx */
+    movq    $5, %rdx
+.Lhll:
+    movsd   (%rax), %xmm4
+    mulsd   %xmm1, %xmm4               /* SR FL */
+    movsd   (%rsi), %xmm5
+    mulsd   %xmm0, %xmm5               /* SL FR */
+    subsd   %xmm5, %xmm4
+    movsd   (%rcx), %xmm5
+    subsd   (%rdi), %xmm5              /* UR - UL */
+    mulsd   %xmm3, %xmm5
+    addsd   %xmm5, %xmm4
+    divsd   %xmm2, %xmm4
+    movsd   %xmm4, (%r8)
+    addq    $8, %rax
+    addq    $8, %rsi
+    addq    $8, %rdi
+    addq    $8, %rcx
+    addq    $8, %r8
+    decq    %rdx
+    jnz     .Lhll
+    jmp     .Lvisc
+```
+Note: I reuse r8 as a pointer — but r8 was the main loop counter!! Oops. r8 holds the main loop counter. Must not clobber. Let's reassign: use rdx for the counter and r8... no. Registers in use during the face code: r8 = main loop count, r9 = cq, r10 = shock ptr, r11 = flux ptr, r12-r15, rbx as fixed. Free GPRs: rax, rcx, rdx, rsi, rdi. That's 5 free GPRs. In the HLL loop I need 5 pointers + 1 counter = 6. Conflict!
+
+Options: restructure the HLL loop to use fewer pointers (compute addresses from a single base + offsets, or use rbp-relative fixed offsets with an index). E.g., use rdx as loop index k (0..4) and compute `movsd -312(%rbp, %rdx, 8), %xmm4` — SIB with base rbp, index rdx, scale 8 and displacement -312 ✓ valid addressing: `-312(%rbp,%rdx,8)`. That works! So:
+
+```
+    xorq    %rdx, %rdx
+.Lhll:
+    movsd   -312(%rbp,%rdx,8), %xmm4    /* F_L[k] */
+    mulsd   %xmm1, %xmm4
+    movsd   -208(%rbp,%rdx,8), %xmm5    /* F_R[k] */
+    mulsd   %xmm0, %xmm5
+    subsd   %xmm5, %xmm4
+    movsd   -248(%rbp,%rdx,8), %xmm5    /* U_R[k] */
+    subsd   -352(%rbp,%rdx,8), %xmm5    /* - U_L[k] */
+    mulsd   %xmm3, %xmm5
+    addsd   %xmm5, %xmm4
+    divsd   %xmm2, %xmm4
+    movsd   %xmm4, -416(%rbp,%rdx,8)    /* fx[k] */
+    incq    %rdx
+    cmpq    $5, %rdx
+    jl      .Lhll
+```
+✓ No pointer registers needed. 
+
+Similarly, for the FL/FR copy to fx, just use explicit loads/stores (5 each) ✓.
+
+For the side loop I use rax, rsi, rcx ✓ (3 free GPRs; ok).
+
+For the reconstruction loop: rax, rsi, rdi, rcx ✓ (4 free; ok).
+
+For the HLL loop with the SIB addressing: fine.
+
+Now `.Lstd` (standard HLLC):
+```
+.Lstd:
+    movsd   -472(%rbp), %xmm0          /* SL */
+    ucomisd .Lzero(%rip), %xmm0
+    jae     .LuseFL
+    /* qs, ps */
+    movsd   -472(%rbp), %xmm0
+    movsd   -464(%rbp), %xmm2
+    movsd   -168(%rbp), %xmm4          /* rhoL */
+    movsd   -160(%rbp), %xmm5          /* uL */
+    movsd   -112(%rbp), %xmm6          /* rhoR */
+    movsd   -104(%rbp), %xmm7          /* uR */
+    movapd  %xmm0, %xmm8
+    subsd   %xmm5, %xmm8
+    mulsd   %xmm4, %xmm8               /* AL */
+    movapd  %xmm2, %xmm9
+    subsd   %xmm7, %xmm9
+    mulsd   %xmm6, %xmm9               /* AR */
+    movapd  %xmm9, %xmm10
+    mulsd   %xmm7, %xmm10              /* uR AR */
+    movapd  %xmm8, %xmm11
+    mulsd   %xmm5, %xmm11              /* uL AL */
+    subsd   %xmm11, %xmm10
+    movsd   -136(%rbp), %xmm11         /* pL */
+    addsd   %xmm11, %xmm10
+    movsd   -80(%rbp), %xmm11          /* pR */
+    subsd   %xmm11, %xmm10             /* numerator */
+    movapd  %xmm9, %xmm12
+    subsd   %xmm8, %xmm12              /* AR - AL */
+    divsd   %xmm12, %xmm10             /* qs */
+    movsd   %xmm10, -456(%rbp)
+    movapd  %xmm10, %xmm12
+    subsd   %xmm5, %xmm12              /* qs - uL */
+    mulsd   %xmm8, %xmm12              /* AL (qs - uL) */
+    addsd   -136(%rbp), %xmm12         /* + pL */
+    movsd   %xmm12, -448(%rbp)         /* ps */
+    ; choose
+    ucomisd .Lzero(%rip), %xmm10       /* qs ? 0 */
+    jae     .LstarL
+    movsd   -464(%rbp), %xmm13
+    ucomisd .Lzero(%rip), %xmm13
+    jae     .LstarR
+    jmp     .LuseFR
+```
+Careful: `ucomisd .Lzero(%rip), %xmm10` compares xmm10 (qs) vs 0 → `jae` if qs >= 0 ✓ (CF=0). But what if qs is NaN? Then CF=1,ZF=1 → jae not taken ✓ → falls to the SR check. Acceptable.
+
+```
+.LstarL:
+    leaq    -168(%rbp), %rax
+    leaq    -376(%rbp), %rsi
+    movsd   -472(%rbp), %xmm0
+    STAR
+    jmp     .Lvisc
+.LstarR:
+    leaq    -112(%rbp), %rax
+    leaq    -272(%rbp), %rsi
+    movsd   -464(%rbp), %xmm0
+    STAR
+    jmp     .Lvisc
+```
+STAR macro without parameters ✓ (uses rax, rsi, xmm0 = S).
+
+`.LuseFL` / `.LuseFR` copies.
+
+`.Lvisc` (add viscosity and store).
+
+`.Lafter` (copy rightst → prevR, loop):
+
+Wait — the label ordering: after `.Lvisc` finishes, we jump to `.Lafter`, which does the copy rightst→prevR and the loop increments. And paths that skip the face (`c = -1`) also go to `.Lafter` ✓ (the copy still happens there for c=-1 ✓ — required!).
+
+Let me make the flow: at the top after the recon, `cmpq %rbx, %r10; jb .Lafter`. So `.Lafter` must be after `.Lvisc` (which jumps there) and the `.Lafter` block must fall to the loop increments.
+
+Let me write the full .Lvisc and .Lafter:
+
+```
+.Lvisc:
+    movsd   -48(%r9), %xmm0
+    subsd   8(%r9), %xmm0
+    maxsd   .Lzero(%rip), %xmm0
+    mulsd   -496(%rbp), %xmm0          /* nu */
+    ; dU0
+    movsd   -56(%r9), %xmm1            /* rhoA */
+    movsd   (%r9), %xmm2               /* rhoB */
+    movapd  %xmm1, %xmm5
+    subsd   %xmm2, %xmm5               /* dU0 */
+    movsd   -48(%r9), %xmm3            /* uA */
+    movsd   8(%r9), %xmm4              /* uB */
+    movapd  %xmm1, %xmm6
+    mulsd   %xmm3, %xmm6
+    movapd  %xmm2, %xmm7
+    mulsd   %xmm4, %xmm7
+    subsd   %xmm7, %xmm6               /* dU1 */
+    movsd   -40(%r9), %xmm7            /* vA */
+    movsd   16(%r9), %xmm8             /* vB */
+    movapd  %xmm1, %xmm9
+    mulsd   %xmm7, %xmm9
+    movapd  %xmm2, %xmm10
+    mulsd   %xmm8, %xmm10
+    subsd   %xmm10, %xmm9              /* dU2 */
+    movsd   -32(%r9), %xmm10           /* wA */
+    movsd   24(%r9), %xmm11            /* wB */
+    movapd  %xmm1, %xmm12
+    mulsd   %xmm10, %xmm12
+    movapd  %xmm2, %xmm13
+    mulsd   %xmm11, %xmm13
+    subsd   %xmm13, %xmm12             /* dU3 */
+    /* EA */
+    movapd  %xmm3, %xmm13
+    mulsd   %xmm13, %xmm13
+    movapd  %xmm7, %xmm14
+    mulsd   %xmm14, %xmm14
+    addsd   %xmm14, %xmm13
+    movapd  %xmm10, %xmm14
+    mulsd   %xmm14, %xmm14
+    addsd   %xmm14, %xmm13
+    mulsd   %xmm1, %xmm13
+    mulsd   .L05(%rip), %xmm13
+    movsd   -8(%r9), %xmm14            /* eintA */
+    addsd   %xmm14, %xmm13             /* EA */
+    /* EB */
+    movapd  %xmm4, %xmm14
+    mulsd   %xmm14, %xmm14
+    movapd  %xmm8, %xmm15
+    mulsd   %xmm15, %xmm15
+    addsd   %xmm15, %xmm14
+    movapd  %xmm11, %xmm15
+    mulsd   %xmm15, %xmm15
+    addsd   %xmm15, %xmm14
+    mulsd   %xmm2, %xmm14
+    mulsd   .L05(%rip), %xmm14
+    movsd   48(%r9), %xmm15            /* eintB */
+    addsd   %xmm15, %xmm14
+    subsd   %xmm14, %xmm13             /* dU4 */
+    /* accumulate */
+    movsd   -416(%rbp), %xmm14
+    mulsd   %xmm0, %xmm5
+    addsd   %xmm5, %xmm14
+    movsd   %xmm14, (%r11)
+    movsd   -408(%rbp), %xmm14
+    mulsd   %xmm0, %xmm6
+    addsd   %xmm6, %xmm14
+    movsd   %xmm14, 8(%r11)
+    movsd   -400(%rbp), %xmm14
+    mulsd   %xmm0, %xmm9
+    addsd   %xmm9, %xmm14
+    movsd   %xmm14, 16(%r11)
+    movsd   -392(%rbp), %xmm14
+    mulsd   %xmm0, %xmm12
+    addsd   %xmm12, %xmm14
+    movsd   %xmm14, 24(%r11)
+    movsd   -384(%rbp), %xmm14
+    mulsd   %xmm0, %xmm13
+    addsd   %xmm13, %xmm14
+    movsd   %xmm14, 32(%r11)
+```
+✓ Note: xmm0 = nu is preserved throughout (we don't clobber xmm0 in these sequences ✓).
+
+Then:
+```
+.Lafter:
+    /* copy rightst[7] to prevR[7] */
+    movsd   -56(%rbp), %xmm0
+    movsd   %xmm0, -168(%rbp)
+    movsd   -48(%rbp), %xmm0
+    movsd   %xmm0, -160(%rbp)
+    movsd   -40(%rbp), %xmm0
+    movsd   %xmm0, -152(%rbp)
+    movsd   -32(%rbp), %xmm0
+    movsd   %xmm0, -144(%rbp)
+    movsd   -24(%rbp), %xmm0
+    movsd   %xmm0, -136(%rbp)
+    movsd   -16(%rbp), %xmm0
+    movsd   %xmm0, -128(%rbp)
+    movsd   -8(%rbp), %xmm0
+    movsd   %xmm0, -120(%rbp)
+    addq    $56, %r9
+    addq    $8, %r10
+    addq    $40, %r11
+    decq    %r8
+    jnz     .Lcell
+```
+Then the epilogue:
+```
+    addq    $520, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+    .size spark_faceflux, .-spark_faceflux
+```
+Note: with rbp-based addressing, I could `movq %rbp, %rsp` but I did `subq %rsp`; symmetric `addq` ✓ fine.
+
+Now let me double-check some subtle points.
+
+1. The `q` array index mapping: cell i's first variable is q[7*(i+4)]. For i = -4: index 0 ✓. So cell pointer for c = r12 + 56*(c+4) ✓ (7 doubles = 56 bytes).
+
+2. flatten j = c-1: cell pointer = r12 + 56*(c+3) = r9 - 56 ✓.
+
+3. In FLATJ, the offsets are relative to rax = base of cell j:
+   - P(j) = 32(%rax) ✓
+   - P(j+1) = 88(%rax) ✓
+   - P(j-1) = -24(%rax) ✓
+   - P(j+2) = 144(%rax) ✓
+   - P(j-2) = -80(%rax) ✓
+   - u(j+1) = 64(%rax) ✓
+   - u(j-1) = -48(%rax) ✓
+   - gamma(j) = 40(%rax) ✓
+   
+   For j = c-1 and c = -1: rax = r12 + 56*(c+3) = r12 + 112 (cell -2's base). Then P(j-2) = -80(%rax) = r12 + 32 = cell -4's pressure ✓ (cell -4 base = r12 ✓, +32 = pressure ✓). And P(j+2) = 144(%rax) = r12 + 256 = cell? 256/56 = 4.57... let's check: r12 + 256 = base address + 256 bytes. Cells at 0, 56, 112, 168, 224, 280... 256 = 224 + 32 = cell (index -4 + 4 = 0 → cell 0's base is +224) so 256 = cell 0's pressure ✓. j = c-1 = -2, j+2 = 0 ✓. 
+
+4. The reconstruction: cell c-2 for c=-1 is cell -3 → r12 + 56*(1) = r12+56 ✓ = r9 - 112 where r9 = r12 + 168 ✓.
+
+5. `shock` indices: "shock has n+2 elements: shock[i+1] is 0 or 1 for cell i (-1 <= i <= n)". So shock[i+1] for i = -1..n spans indices 0..n+1 = n+2 ✓. For face f: cells f-1 and f → shock[f] and shock[f+1] ✓ = (%r10) and 8(%r10) where r10 = rbx + 8f ✓ (since r10 = &shock[c] with c = f ✓).
+
+6. flux indices: &flux[5f] = r15 + 40f = r11 ✓.
+
+Now, the spec detail for the tiny check: "If any of the two densities or two pressures is above 0 but below tiny, the flux is zero." ✓ implemented.
+
+One more consideration: the spec says the flux is zero in that case, then viscosity adds. ✓.
+
+Now let's double check the HLL/HLLC hybrid branch semantics: "If hybrid is nonzero and the shock flag of cell f-1 or f is set: ..." ✓.
+
+Fallthrough: `testq %r14,%r14; jz .Lstd` ✓; then `movq (%r10),%rax; orq 8(%r10),%rax; jz .Lstd` ✓. If hybrid != 0 and shock flags set → hybrid path ✓. If hybrid == 0 → .Lstd regardless of shock ✓ (spec: "Otherwise" includes when hybrid is 0 = no shock dependence) ✓.
+
+7. For the standard path: "the left physical flux if SL >= 0" ✓ (LuseFL).
+
+Now, another important check: the definition of "left state is the right-face state of cell f-1" — our prevR holds the rightst of cell (f-1) when we reach face f ✓ because .Lafter copied rightst→prevR at the end of iteration for cell f-1 ✓.
+
+8. The case c = n: rightst of cell n is computed and becomes prevR but never used (loop ends) ✓.
+
+Let me now double check the flattening formula more carefully:
+
+"d is the absolute pressure difference between cells j+1 and j-1; beta is d divided by the absolute pressure difference between cells j+2 and j-2 (but by no less than 1e-99), and z is d divided by gamma times the pressure of cell j."
+
+z = d / (gamma_j * p_j) ✓ as implemented.
+
+"If the x-velocity of cell j+1 is smaller than that of cell j-1, the value for j is the larger of (0.85 - beta)/(0.85 - 0.75) clamped to 0..1 and (0.75 - z)/(0.75 - 0.25) capped at 1; otherwise it is 1."
+
+✓ as implemented: t1 = clamp((0.85-beta)/0.1, 0, 1); t2 = min((0.75-z)/0.5, 1); value = max(t1, t2); else 1.
+
+"The coefficient of cell c is the smallest of the three values." ✓ min over j = c-1, c, c+1 ✓.
+
+9. Reconstruction: "b1 = 13/12 (s0 - 2 s1 + s2)^2 + 1/4 (s0 - 4 s1 + 3 s2)^2" ✓.
+
+Implementing: I computed t1b = 3*s2 - 4*s1 + s0 with a different addition order: ((3 s2 - 4 s1) + s0) vs ((s0 - 4 s1) + 3 s2). Tiny rounding differences possible. Acceptable. Hmm, to be safe against exact-match tests, should I follow the literal order? The tests would need bit-exactness with a reference implementation which I can't know. I'll follow the literal expression order where it's easy: (s0 - 4 s1 + 3 s2) = ((s0 - 4*s1) + 3*s2). Let me do that: 
+```
+    movapd %xmm1, %xmm7
+    mulsd .L4(%rip), %xmm7      ; 4 s1
+    movapd %xmm0, %xmm5
+    subsd %xmm7, %xmm5          ; s0 - 4 s1
+    movapd %xmm2, %xmm7
+    mulsd .L3(%rip), %xmm7      ; 3 s2
+    addsd %xmm7, %xmm5          ; s0 - 4 s1 + 3 s2
+```
+Similarly (3 s2 - 4 s3 + s4) = ((3 s2 - 4 s3) + s4) ✓ as I wrote.
+
+For the candidate polynomials, the literal order:
+r1 = (2 s0 - 7 s1 + 11 s2)/6 → ((2 s0 - 7 s1) + 11 s2) ✓ matches what I wrote.
+r2 = (-s1 + 5 s2 + 2 s3)/6 → ((-s1 + 5 s2) + 2 s3) ✓.
+r3 = (2 s2 + 5 s3 - s4)/6 → ((2 s2 + 5 s3) - s4) ✓.
+l1 = (-s0 + 5 s1 + 2 s2)/6 → ((-s0 + 5 s1) + 2 s2) ✓.
+l2 = (2 s1 + 5 s2 - s3)/6 → ((2 s1 + 5 s2) - s3) ✓.
+l3 = (11 s2 - 7 s3 + 2 s4)/6 → ((11 s2 - 7 s3) + 2 s4) ✓.
+✓ good.
+
+Also "Mix each with the cell value: value = coefficient * value + (1 - coefficient) * s2" → coef*value + (1-coef)*s2 ✓ (I compute that order but addition is commutative up to rounding; fine).
+
+10. The WENO weights: "with weights proportional to 0.1 c1, 0.6 c2, 0.3 c3 normalised to sum 1" ✓.
+
+11. Pressure/density clamps: "Then raise the density of both face states to at least smalldens and their pressure to at least smallpres." ✓.
+
+Now, let me double check the Riemann solver's per-side quantities: "sound speed sqrt(gamma * pressure / density)" ✓; "total energy E = 0.5 * density * (u^2 + v^2 + w^2) + internal energy per volume" ✓; conserved (rho, rho u, rho v, rho w, E) ✓; flux (rho u, rho u u + p, rho u v, rho u w, (E+p) u) ✓.
+
+"SL is the smaller of u - sound speed of both sides, SR the larger of u + sound speed (Davis)" ✓.
+
+Hybrid: "the left physical flux if SL > 0, the right one if SR < 0, else (SR * left flux - SL * right flux + SR * SL * (right conserved - left conserved)) / (SR - SL)" ✓.
+
+Standard: contact speed qs = (rhoR uR (SR - uR) - rhoL uL (SL - uL) + pL - pR) / (rhoR (SR - uR) - rhoL (SL - uL)) ✓.
+ps = rhoL (SL - uL)(qs - uL) + pL ✓.
+
+"for the chosen side, with r = (S - u)/(S - qs), the star state is (density r, density r qs, density v r, density w r, E r + (ps qs - pressure u)/(S - qs)) and the flux is the side's physical flux plus S times (star state - the side's conserved vector)" ✓.
+
+Note star[1] = "density r qs" = rho*r*qs ✓ (consistent with my star1 = star0 * qs where star0 = rho r ✓ — mathematically the same; rounding: (rho*r)*qs vs rho*(r*qs) might differ slightly. Fine).
+
+Actually, to match the spec's literal expression "density r qs" this could be rho*r*qs; ambiguous order; fine.
+
+12. Viscosity: "nu = cvisc times the larger of u_A - u_B and 0. Add nu times (conserved vector of A - conserved vector of B) to the flux, with the conserved vector (density, density u, density v, density w, density (u^2 + v^2 + w^2)/2 + internal energy per volume)" ✓ (identical to E as computed earlier ✓).
+
+Good.
+
+Now, one more check about the `subsd .Lzero` vs `maxsd .Lzero(%rip), %xmm0` for visc: "max of (u_A - u_B) and 0" ✓.
+
+Potential edge: cvisc = 0 → nu = 0 → no change ✓.
+
+Now the final code's consistency in label naming and macro definitions. Let me also verify the order of `.Lzero` comparisons for `maxsd .Lzero(%rip), %xmm0`: maxsd dst, src → dst = max(dst, src) ✓ (maxsd dst=xmm0, src=0 → xmm0 = max(xmm0, 0) ✓). Note: MAXSD returns the second operand (src) if values are equal or if either is NaN... For NaN: "If the source is NaN, the source is returned; if the destination is NaN, the destination is returned." Either way NaN propagates. Fine.
+
+Hmm, one thing to double check: is `maxsd .Lzero(%rip), %xmm0` encoding valid? MAXSD xmm1, xmm2/m64: yes, memory source ✓.
+
+Also `.Labs` for andpd: `andpd .Labs(%rip), %xmm0` → ANDPD xmm1, xmm2/m128 ✓ (requires 16-byte alignment ✓).
+
+Now let me write the FLATJ macro precisely:
+
+```
+.macro FLATJ
+    movsd   88(%rax), %xmm0          /* P(j+1) */
+    movsd   -24(%rax), %xmm1         /* P(j-1) */
+    subsd   %xmm1, %xmm0
+    andpd   .Labs(%rip), %xmm0       /* d */
+    movsd   144(%rax), %xmm2         /* P(j+2) */
+    movsd   -80(%rax), %xmm3         /* P(j-2) */
+    subsd   %xmm3, %xmm2
+    andpd   .Labs(%rip), %xmm2
+    maxsd   .L1e99(%rip), %xmm2
+    movapd  %xmm0, %xmm3
+    divsd   %xmm2, %xmm3             /* beta */
+    movsd   32(%rax), %xmm4          /* P(j) */
+    mulsd   40(%rax), %xmm4          /* gamma_j P(j) */
+    divsd   %xmm4, %xmm0             /* z */
+    movsd   64(%rax), %xmm5          /* u(j+1) */
+    ucomisd -48(%rax), %xmm5         /* u(j+1) ? u(j-1) */
+    jae     1f
+    movsd   .L85(%rip), %xmm5
+    subsd   %xmm3, %xmm5
+    divsd   .L10(%rip), %xmm5
+    maxsd   .Lzero(%rip), %xmm5
+    minsd   .Lone(%rip), %xmm5       /* t1 */
+    movsd   .L75(%rip), %xmm6
+    subsd   %xmm0, %xmm6
+    divsd   .L50(%rip), %xmm6
+    minsd   .Lone(%rip), %xmm6       /* t2 */
+    maxsd   %xmm5, %xmm6
+    movsd   %xmm6, (%rdi)
+    jmp     2f
+1:  movsd   .Lone(%rip), %xmm5
+    movsd   %xmm5, (%rdi)
+2:
+.endm
+```
+Careful: `ucomisd -48(%rax), %xmm5` compares xmm5 (u(j+1)) vs memory (u(j-1))? The instruction is `ucomisd xmm2/m64, xmm1`: src = memory -48(%rax), dst = xmm5 → compares xmm5 vs src ✓. `jae 1f` → jump if xmm5 >= src → u(j+1) >= u(j-1) → value 1 ✓. If u(j+1) < u(j-1) → compute ✓.
+
+Careful with the label `2:` at the end then macro ends — subsequent code continues ✓. And subsequent expansions use `1:`/`2:` again with `1f`/`2f` forward references ✓. Since the references are forward (`1f`, `2f`) within the expansion, no conflict ✓.
+
+Wait, in the second expansion, the `1:` label from the first expansion is behind and `1f` refers to the next forward `1:` ✓ correct.
+
+Now, one subtlety: `divsd .L50(%rip), %xmm6` — the constant 0.50 = 0.5, but I also have `.L05` = 0.5 used for E computations. Same value. Let me name constants as: `.L05` (0.5) and use it for both 0.50 and 0.5. Actually (0.75 - z)/(0.75 - 0.25) = (0.75 - z)/0.5 ✓. So use .L05 ✓. And .L025 = 0.25 for the 1/4 factor ✓ (same as 0.25). Hmm, note 0.25 appears in "1/4 (s0 - 4 s1 + 3 s2)^2" ✓ consistent.
+
+And (0.85 - beta)/(0.85 - 0.75) = (0.85 - beta)/0.10 ✓. And (0.75 - z)/(0.75 - 0.25) = /0.50 ✓.
+
+Now the constants list finalized:
+- .Labs: 2x quad 0x7fffffffffffffff (16 bytes, 16-aligned)
+- .Lzero: 0.0
+- .Lone: 1.0
+- .L05: 0.5
+- .L025: 0.25
+- .L2: 2.0
+- .L3: 3.0
+- .L4: 4.0
+- .L5: 5.0
+- .L7: 7.0
+- .L11: 11.0
+- .L01: 0.1
+- .L03: 0.3
+- .L06: 0.6
+- .L85: 0.85
+- .L75: 0.75
+- .L1o6: 1.0/6.0 = 0.166666666666666666666666666666667
+- .L1312: 13.0/12.0 = 1.08333333333333333333333333333333
+- .L1e99: 1e-99
+- .L1e36: 1e-36
+
+I'd rather write `.double 1.083333333333333259318465024989573657512664794921875`? No — write `.double 1.0833333333333333` hmm; the nearest double to 13/12. The decimal literal `1.0833333333333333` rounds to the nearest double; is that the same as the nearest double to 13/12 = 1.083333333333333333...? The .double literal is correctly rounded by GAS from the decimal → correct ✓. Similarly for 1/6 = 0.166666666666666666... → use `.double 0.16666666666666666` (rounds correctly). To be safest, write exactly `.double 1.08333333333333333333333333333333` and `.double 0.166666666666666666666666666666666` — GAS handles long decimals correctly (rounds to nearest). Hmm, does GAS correctly round arbitrary decimal strings to double? GAS uses strtod I believe ✓ (it has special handling to be exact). Let me just use 17+ digits ✓.
+
+Alternatively use `.double 13.0/12.0`? Not allowed as an expression in `.double`. I can use `.quad` with exact bit patterns:
+- 13/12 nearest double: let me compute the exact bits. 13/12 = 1.083333333333...; the double closest: 13/12 ≈ 1.08333333333333330372738629252607. As a double: mantissa... Hard to compute by hand. I'll trust GAS's decimal parsing ✓. GAS uses its own `atof`-like or calls strtod? The GAS docs say floating-point constants are parsed using the C library's strtod if available, else its own implementation which may lose precision in some weird cases. Standard Debian/Ubuntu GAS uses strtod ✓.
+
+I'll use a long decimal string to be safe ✓.
+
+Now let me also think about whether the reconstruction loop is storing at (%rdi) and (%rsi) correctly: rsi = leftst pointer, rdi = rightst pointer ✓ with leftst[v] = left, rightst[v] = right ✓.
+
+One more: the limiter uses xmm2 = s2 ✓ and stores; then the clamp uses offsets: leftst[0] = -112(%rbp) ✓, leftst[4] = -112 + 32 = -80 ✓, rightst[0] = -56 ✓, rightst[4] = -24 ✓ ✓.
+
+Let me write out the whole source now, ordered:
+1. .text
+2. .globl spark_faceflux
+3. .macro definitions (before use)
+4. main function body
+5. .section .rodata constants
+
+Order in file: macros can be defined anywhere before first use.
+
+One more potential worry: the `.Lxxx` labels are local to the file; `spark_faceflux` is global ✓.
+
+Also, note the `.type spark_faceflux, @function` and `.size`.
+
+Let me now write the final assembly source text. I'll assemble mentally-check syntax.
+
+```asm
+    .text
+    .p2align 4
+    .globl spark_faceflux
+    .type spark_faceflux, @function
+spark_faceflux:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $520, %rsp
+```
+`.p2align 4` = 16-byte align ✓ fine.
+
+Now, about the "$520" and slot usage: deepest = -544. rsp = rbp - 40 - 520 = rbp-560 ✓.
+
+Hmm wait, careful: the stack also has to be 16-aligned at the point of... nothing needs it (no calls). ✓
+
+Now let's double check the biggest worry: is it OK to use `(%r10)` etc.? Yes.
+
+Another consideration: the arguments include `long n`; `n` could be huge but memory allocation is stack-based and bounded by constant ✓ (no dependence on n ✓).
+
+Let me now also handle a subtle problem: the loop counter r8 = n+2. If n is huge that's fine.
+
+Let me write the final code listing now completely, then re-check the transition from .Lvisc to .Lafter (jump).
+
+Structure order in code:
+```
+.Lcell:
+   flatten (3 macro calls + combine)
+   recon loop
+   clamp
+   cmpq %rbx, %r10
+   jb .Lafter
+   side loop
+   SL/SR
+   tiny checks
+   hybrid?
+   ...
+.LuseFL / .LuseFR / .LstarL / .LstarR / .Lzflux / .Lvisc
+.Lafter:
+   copy + loop increments
+   jnz .Lcell
+   epilogue
+```
+But careful: `.LstarL` and `.LstarR` are after `.Lstd` possibly; and `.Lvisc` needs to come after .Lafter? No: `.Lvisc` falls through to `.Lafter` ✓ (no jump needed if ordered Lvisc → Lafter). But I have `jmp .Lvisc` from multiple places, and .Lvisc then flows into .Lafter ✓. Better then to place the code paths before and the final sequence as: `.Lvisc:` ... `jmp .Lafter`? If .Lvisc falls into .Lafter directly, that's fine sequence: .Lvisc code, then .Lafter code, then loop increments, jnz .Lcell, epilogue ✓.
+
+But `.Lstd` and friends must come before or after — they jump around. Let's place:
+
+```
+    ; main flow
+    ...
+    cmpq %rbx, %r10
+    jge .Lface
+    jmp .Lafter          ; skip
+.Lface:
+    [side loop]
+    [SL/SR]
+    [tiny checks]
+    [hybrid branch logic and paths]  → these jmp .Lvisc / .LuseFL / .LuseFR
+    jmp .Lafter  ; (unreachable)
+; then out-of-line blocks:
+.Lstd: ...
+.LstarL: ...
+.LstarR: ...
+.LuseFL: ... jmp .Lvisc
+.LuseFR: ... jmp .Lvisc
+.Lzflux: ... jmp .Lvisc
+.Lvisc: ...
+.Lafter:
+    ...
+```
+Careful with fallthrough: after `.Lzflux` block ends with `jmp .Lvisc`? If .Lzflux is directly followed by .Lvisc, the fall is fine. But let's add explicit jumps for clarity.
+
+One specific ordering worry: the `.Lstd` path ends with jumps into star paths; `.LstarL`/`.LstarR` do STAR then `jmp .Lvisc`... but if `.Lvisc` follows right after, no jump needed. Still, write explicit jumps to be safe.
+
+Let me write the final code.
+
+Also note: I want `.Lzflux` to load zeros: use `xorpd %xmm0,%xmm0` then 5 `movsd` stores ✓.
+
+Now writing the FLATJ and STAR macros — they must be defined before use in the file ✓.
+
+Let me carefully write the STAR macro without parameters:
+
+```
+.macro STAR
+    /* xmm0 = S on entry; rax = state base; rsi = block base */
+    movsd   8(%rax), %xmm1            /* u */
+    movsd   -456(%rbp), %xmm2         /* qs */
+    movapd  %xmm0, %xmm3
+    subsd   %xmm1, %xmm3              /* S - u */
+    movapd  %xmm0, %xmm4
+    subsd   %xmm2, %xmm4              /* S - qs */
+    divsd   %xmm4, %xmm3              /* r */
+    movsd   (%rax), %xmm5
+    mulsd   %xmm3, %xmm5              /* rho r */
+    movsd   16(%rax), %xmm2           /* v */   (careful: clobbers qs; but we need qs later!)
+```
+Oops: need qs for star1 = rho r qs and star4 term ps*qs. Let me not clobber xmm2. Use v in a higher register: since after computing star0..star4 we need to store. Let me restructure:
+
+```
+    movsd   8(%rax), %xmm1            /* u */
+    movsd   -456(%rbp), %xmm2         /* qs */
+    movapd  %xmm0, %xmm3
+    subsd   %xmm1, %xmm3              /* S - u */
+    movapd  %xmm0, %xmm4
+    subsd   %xmm2, %xmm4              /* S - qs */
+    divsd   %xmm4, %xmm3              /* r = (S-u)/(S-qs) */
+    movsd   (%rax), %xmm5
+    mulsd   %xmm3, %xmm5              /* rho r  = star0 */
+    movapd  %xmm5, %xmm6
+    mulsd   %xmm2, %xmm6              /* star1 = rho r qs */
+    movsd   16(%rax), %xmm7
+    mulsd   %xmm5, %xmm7              /* star2 = rho v r */
+    movsd   24(%rax), %xmm8
+    mulsd   %xmm5, %xmm8              /* star3 = rho w r */
+    movsd   16(%rsi), %xmm9           /* E */
+    mulsd   %xmm3, %xmm9              /* E r */
+    movsd   -448(%rbp), %xmm10        /* ps */
+    mulsd   %xmm2, %xmm10             /* ps qs */
+    movsd   32(%rax), %xmm11          /* p */
+    mulsd   %xmm1, %xmm11             /* p u */
+    subsd   %xmm11, %xmm10
+    divsd   %xmm4, %xmm10
+    addsd   %xmm10, %xmm9             /* star4 */
+    /* fluxes */
+    movsd   64(%rsi), %xmm10
+    subsd   24(%rsi), %xmm5           /* star0 - U0 */
+    mulsd   %xmm0, %xmm5
+    addsd   %xmm5, %xmm10
+    movsd   %xmm10, -416(%rbp)
+    movsd   72(%rsi), %xmm10
+    subsd   32(%rsi), %xmm6
+    mulsd   %xmm0, %xmm6
+    addsd   %xmm6, %xmm10
+    movsd   %xmm10, -408(%rbp)
+    movsd   80(%rsi), %xmm10
+    subsd   40(%rsi), %xmm7
+    mulsd   %xmm0, %xmm7
+    addsd   %xmm7, %xmm10
+    movsd   %xmm10, -400(%rbp)
+    movsd   88(%rsi), %xmm10
+    subsd   48(%rsi), %xmm8
+    mulsd   %xmm0, %xmm8
+    addsd   %xmm8, %xmm10
+    movsd   %xmm10, -392(%rbp)
+    movsd   96(%rsi), %xmm10
+    subsd   56(%rsi), %xmm9
+    mulsd   %xmm0, %xmm9
+    addsd   %xmm9, %xmm10
+    movsd   %xmm10, -384(%rbp)
+.endm
+```
+✓ Register use OK (xmm0..xmm11). Note xmm12-xmm15 unused ✓.
+
+Both .LstarL and .LstarR use this macro ✓ no label conflicts (no labels used) ✓.
+
+Now the side loop — note that the input states are the reconstructed leftst with 7 values: density, x-vel, y-vel, z-vel, pressure, gamma, internal energy ✓ matches the ordering used in the SIDE computation ✓.
+
+Careful: the side loop's input base for the left is -168 (prevR) and right is -112 (leftst), which are contiguous ✓ so `addq $56, %rax` walks from left to right ✓. And the output blocks at -376 (side0 = left) and -272 (side1 = right) contiguous with +104 ✓.
+
+Now let me re-verify the block offsets for side0 (base -376):
+- u: -376
+- a: -368
+- E: -360
+- U0: -352
+- U1: -344
+- U2: -336
+- U3: -328
+- U4: -320
+- F0: -312
+- F1: -304
+- F2: -296
+- F3: -288
+- F4: -280
+end: -272 ✓ (side1 base -272 ✓)
+side1:
+- u: -272
+- a: -264
+- E: -256
+- U0: -248
+- U1: -240
+- U2: -232
+- U3: -224
+- U4: -216
+- F0: -208
+- F1: -200
+- F2: -192
+- F3: -184
+- F4: -176
+end: -168 ✓ (prevR base -168 ✓)
+
+Using `%rsi` relative offsets in the side loop: 0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96 ✓ consistent with the earlier listing ✓.
+
+In the hybrid HLL loop I use the fixed offsets: F_L = -312..-280, F_R = -208..-176, U_L = -352..-320, U_R = -248..-216 ✓ and fx = -416..-384 ✓ (5 values: -416, -408, -400, -392, -384 ✓).
+So `movsd -312(%rbp,%rdx,8), %xmm4` for F_L[k] ✓ (k=0..4 gives -312..-280 ✓).
+F_R[k] = -208 + 8k ✓.
+U_R[k] = -248 + 8k ✓ → -248..-216 ✓.
+U_L[k] = -352 + 8k ✓ → -352..-320 ✓.
+fx[k] = -416 + 8k ✓.
+
+Great.
+
+Let me also double check the .LuseFL copy source: F_L = -312,-304,-296,-288,-280 → fx = -416,-408,-400,-392,-384 ✓. .LuseFR source: -208,-200,-192,-184,-176 ✓.
+
+Now let me write the final answer code. I'll write it carefully with consistent comments.
+
+One more consideration on the `q` input: "7 doubles per cell stored consecutively in this order: density, x-velocity, y-velocity, z-velocity, pressure, adiabatic index (gamma), internal energy per unit volume" ✓ indices 0..6 with offsets 0, 8, 16, 24, 32, 40, 48 ✓ as used.
+
+Let me write the final code.
+
+Also: the `hybrid` value being 0/1: we check nonzero ✓.
+
+Final check on `testq %r14,%r14` then `jz .Lstd` ✓.
+
+Now let me write the actual text of the answer.
+
+Note: GAS with comments: `/* */` works in .S files (C preprocessor not run but GAS supports `/* */` and `#` line comments... `#` at the start of a line is a comment, and `--`?) In GAS x86, `/* */` comments ARE supported by the assembler itself (yes, GAS supports C-style comments in the source even without cpp? Let me think: the GAS manual says comments can be `/* */` or `//` ... hmm, for x86: "Comments: `/* */` or `#` (to end of line)"; actually the GAS manual says: "A comment can be written in one of two ways: `/* */` ... `#`" — hmm. In practice, `.S` files with `/* */` comments assembled by GAS work fine (GAS recognizes `/* */` comments natively). And `//` is not universally safe in older GAS. I'll use `/* */` comments ✓ (this is well-supported: GAS lexer handles block comments).
+
+Hmm, one caveat: `#` comments in GAS x86 are for the preprocessor; the assembler treats `#` at the start of a line as a comment ✓ but inline `#` after instructions might be interpreted as an immediate prefix... Actually, in AT&T syntax immediates use `$`. Comments starting with `#` inline: GAS for x86 treats `#` as a comment character ✓ (e.g., `movl %eax, %ebx # comment`) — commonly used ✓. But to be safe I'll use `/* */`.
+
+Now writing the final answer.
+
+Let me also double check `decq %rcx; jnz .Lvar` etc. ✓.
+
+Careful with `movq $7, %rcx` — but rcx is also used... in the inner recon loop ✓ free.
+
+Note in the side loop I use %rcx for the counter ✓, then in the tiny check `.Lstd` I use rcx as intended? No, I used specific registers there. OK.
+
+One more: the recon loop's `rdi` as rightst walker: at the end of the loop, rdi points past rightst[6] → fine.
+
+Let me make sure the writes to `(%rdi)` and `(%rsi)` don't overwrite anything else: rightst = -56..-8 ✓, leftst = -112..-64 ✓.
+
+Now, the `1:` labels in the limiter and macro expansions: GAS local labels are allowed anywhere ✓.
+
+One more important consideration: I use `cmpq %rbx, %r10; jb .Lafter` — but `jb` is unsigned compare: if r10 < rbx (unsigned) ✓. Note the comparison `cmpq %rbx, %r10` sets flags for (r10 - rbx) ✓; `jb (CF=1)` when r10 < rbx ✓ (i.e., c = -1) ✓.
+
+Let's write it all.
+
+Also, an important detail: I need to double-check the requirement "the left state is the right-face state of cell f-1, the right state the left-face state of cell f" ✓ done.
+
+Wait, one more consideration in the flatten: "For every cell c from -1 to n, compute a coefficient" — we compute it inside the loop ✓ and use it for the reconstruction of that cell ✓.
+
+Final: is coef used "mix each with the cell value" — the coefficient for the cell being reconstructed ✓ (the flatten coefficient of cell c) ✓.
+
+Now write out. I'll write it linearly in the order decided.
+
+One thing I want to double check in the recon loop: the `mulsd .L1312(%rip), %xmm6` where xmm6 = t1a². The spec: "b1 = 13/12 (s0 - 2 s1 + s2)^2 + 1/4 (s0 - 4 s1 + 3 s2)^2" ✓.
+
+Also check: I need to be careful with the b2 second term: "1/4 (s1 - s3)^2" ✓ computed as (s1 - s3)² ✓.
+
+b3: "1/4 (3 s2 - 4 s3 + s4)^2" ✓.
+
+tau = |b1 - b3| ✓.
+
+c_k = 1 + tau/(b_k + 1e-36) ✓.
+
+Now writing.
+
+Actually — one more thought about the memory operand `maxsd .Lzero(%rip), %xmm0`. Wait: legacy SSE `maxsd xmm1, xmm2/m64` — the encoding F2 0F 5F /r. Memory operand with RIP-relative addressing is fine ✓.
+
+Writing the code:
+
+```asm
+/*  spark_faceflux  --  x86-64 assembly implementation  */
+
+    .text
+    .p2align 4
+    .globl  spark_faceflux
+    .type   spark_faceflux, @function
+
+/* ------------------------------------------------------------------ */
+/* macro FLATJ: compute one flattening sub-value.                      */
+/*   rax -> first double (density) of cell j                           */
+/*   rdi -> where to store the value                                   */
+/* ------------------------------------------------------------------ */
+.macro FLATJ
+    movsd   88(%rax), %xmm0            /* P(j+1) */
+    movsd   -24(%rax), %xmm1           /* P(j-1) */
+    subsd   %xmm1, %xmm0
+    andpd   .Labs(%rip), %xmm0         /* d */
+    movsd   144(%rax), %xmm2           /* P(j+2) */
+    movsd   -80(%rax), %xmm3           /* P(j-2) */
+    subsd   %xmm3, %xmm2
+    andpd   .Labs(%rip), %xmm2         /* |P(j+2)-P(j-2)| */
+    maxsd   .L1e99(%rip), %xmm2
+    movapd  %xmm0, %xmm3
+    divsd   %xmm2, %xmm3               /* beta */
+    movsd   32(%rax), %xmm4            /* P(j) */
+    mulsd   40(%rax), %xmm4            /* gamma(j)*P(j) */
+    divsd   %xmm4, %xmm0               /* z */
+    movsd   64(%rax), %xmm5            /* u(j+1) */
+    ucomisd -48(%rax), %xmm5           /* u(j+1) ? u(j-1) */
+    jae     1f
+    movsd   .L85(%rip), %xmm5
+    subsd   %xmm3, %xmm5               /* 0.85 - beta */
+    divsd   .L10(%rip), %xmm5          /* / 0.10 */
+    maxsd   .Lzero(%rip), %xmm5
+    minsd   .Lone(%rip), %xmm5         /* clamped to 0..1 */
+    movsd   .L75(%rip), %xmm6
+    subsd   %xmm0, %xmm6               /* 0.75 - z */
+    divsd   .L05(%rip), %xmm6          /* / 0.50 */
+    minsd   .Lone(%rip), %xmm6         /* capped at 1 */
+    maxsd   %xmm5, %xmm6
+    movsd   %xmm6, (%rdi)
+    jmp     2f
+1:  movsd   .Lone(%rip), %xmm5
+    movsd   %xmm5, (%rdi)
+2:
+.endm
+```
+
+Hmm, careful: `divsd .L10(%rip), %xmm5` where .L10 = 0.10 ✓.
+
+Then macro STAR as written.
+
+Then the function body.
+
+Let me write the complete file in the answer now. I'll be careful about the ordering of instructions and label names.
+
+Additional check on the flatten outputs: rdi is set with `leaq -528(%rbp), %rdi` before each FLATJ ✓; the macro clobbers rdi? No ✓.
+
+But: FLATJ clobbers rax? No ✓ (rax preserved: only reads). So we can keep rax = same for 3 calls, but we set a new rax per call ✓.
+
+Now final writing. Also note: I should double check `.L1e99` and `.L1e36` label names and their uses ✓.
+
+One more detail: dividing by `.L05(%rip)` in FLATJ for the t2 denominator (0.75-0.25 = 0.5) ✓.
+
+Let me also double check the recon body for the weights used with c1/c2/c3: right weights 0.1 c1, 0.6 c2, 0.3 c3; left weights 0.3 c1, 0.6 c2, 0.1 c3 ✓ as implemented.
+
+Now, let me finalize and write the answer. I'll include the full code.
+
+Let me write the exact text of the code one more time in order (to produce the final answer):
+
+```
+    .text
+    .p2align 4
+    .globl  spark_faceflux
+    .type   spark_faceflux, @function
+
+    .macro FLATJ
+    ...
+    .endm
+
+    .macro STAR
+    ...
+    .endm
+
+spark_faceflux:
+    ...
+```
+
+Wait: `.type spark_faceflux, @function` before the label ✓ fine.
+
+Let me now write everything in final form (I'll produce it in the answer block). Let me carefully write the main body sections in order with proper labels.
+
+Full body:
+
+```asm
+spark_faceflux:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $520, %rsp
+
+    movq    %rdi, %r13                 /* n */
+    movq    %rsi, %r12                 /* q */
+    movq    %rdx, %rbx                 /* shock */
+    movq    %rcx, %r14                 /* hybrid */
+    movq    %r8, %r15                  /* flux */
+    movsd   %xmm0, -520(%rbp)          /* tiny */
+    movsd   %xmm1, -512(%rbp)          /* smalldens */
+    movsd   %xmm2, -504(%rbp)          /* smallpres */
+    movsd   %xmm3, -496(%rbp)          /* cvisc */
+
+    leaq    168(%r12), %r9             /* & cell c (-1) */
+    leaq    -8(%rbx), %r10             /* &shock[c] */
+    leaq    -40(%r15), %r11            /* &flux[5*c] */
+    movq    %r13, %r8
+    addq    $2, %r8
+
+.Lcell:
+    /* ---------------- flattening ---------------- */
+    leaq    -56(%r9), %rax             /* j = c-1 */
+    leaq    -528(%rbp), %rdi
+    FLATJ
+    movq    %r9, %rax                  /* j = c */
+    leaq    -536(%rbp), %rdi
+    FLATJ
+    leaq    56(%r9), %rax              /* j = c+1 */
+    leaq    -544(%rbp), %rdi
+    FLATJ
+    movsd   -536(%rbp), %xmm0
+    minsd   -528(%rbp), %xmm0
+    minsd   -544(%rbp), %xmm0
+    movsd   %xmm0, -488(%rbp)          /* coef */
+    movsd   .Lone(%rip), %xmm1
+    subsd   %xmm0, %xmm1
+    movsd   %xmm1, -480(%rbp)          /* 1 - coef */
+
+    /* ---------------- reconstruction ---------------- */
+    leaq    -112(%r9), %rax            /* s0 base */
+    leaq    -112(%rbp), %rsi           /* left state output */
+    leaq    -56(%rbp), %rdi            /* right state output */
+    movq    $7, %rcx
+.Lvar:
+    movsd   (%rax), %xmm0
+    movsd   56(%rax), %xmm1
+    movsd   112(%rax), %xmm2
+    movsd   168(%rax), %xmm3
+    movsd   224(%rax), %xmm4
+    movsd   -488(%rbp), %xmm14
+    movsd   -480(%rbp), %xmm15
+    ...
+```
+
+Then the body. Let me write the body once more carefully (final version) with exact instructions (already drafted above). I'll write it in the answer.
+
+After the var loop:
+```
+    /* clamp */
+    ...
+    /* face */
+    cmpq    %rbx, %r10
+    jb      .Lafter
+...
+```
+
+One potential hassle: GAS may warn about "short jump" etc. Not an issue.
+
+Let me write the answer now. I'll also double-check that all `movsd` with RIP-relative constants have proper labels listed.
+
+Final constants pool:
+
+```asm
+    .section .rodata
+    .align 16
+.Labs:
+    .quad   0x7fffffffffffffff
+    .quad   0x7fffffffffffffff
+.Lzero:  .double 0.0
+.Lone:   .double 1.0
+.L05:    .double 0.5
+.L025:   .double 0.25
+.L10:    .double 0.10
+.L2:     .double 2.0
+.L3:     .double 3.0
+.L4:     .double 4.0
+.L5:     .double 5.0
+.L7:     .double 7.0
+.L11:    .double 11.0
+.L01:    .double 0.1
+.L03:    .double 0.3
+.L06:    .double 0.6
+.L85:    .double 0.85
+.L75:    .double 0.75
+.L1o6:   .double 0.1666666666666666666666666666666666666
+.L1312:  .double 1.083333333333333333333333333333333333
+.L1e99:  .double 1e-99
+.L1e36:  .double 1e-36
+```
+Note `.L025` = 0.25 ✓ and `.L05` = 0.5 ✓ and `.L10` = 0.10 ✓ used for the 0.85-0.75 = 0.10 denominator ✓.
+
+Careful: `.L025` is used for the `1/4` factor ✓ (same as 0.25 ✓).
+
+Good.
+
+One more: `.L01` = 0.1 for weights ✓. Fine.
+
+Now writing the answer in full. Let me draft the complete body text properly, with all the parts:
+
+I'll now carefully produce the final code.
+
+Potential concern: the recon loop's variable counter in `%rcx` while `%r8` holds the main count; in the recon body I use only xmm + rax/rsi/rdi/rcx ✓.
+
+In .Lvar, note that xmm14/15 are loaded each iteration ✓.
+
+Let me produce the answer.
+
+Additional check for `.Lafter` label order: it should come after `.Lvisc`, and after `.Lvisc` falls into it ✓.
+
+Let's write.
+
+```asm
+.Lzflux:
+    xorpd   %xmm0, %xmm0
+    movsd   %xmm0, -416(%rbp)
+    movsd   %xmm0, -408(%rbp)
+    movsd   %xmm0, -400(%rbp)
+    movsd   %xmm0, -392(%rbp)
+    movsd   %xmm0, -384(%rbp)
+    /* fall through to viscosity */
+```
+
+`.Lvisc:` ✓.
+
+Alright. Also, should the flux write happen even if `flux` is at an unaligned address? movsd doesn't require alignment ✓.
+
+Final answer writing now.
+
+Let me write the whole thing out precisely, and mentally assemble each line.
+
+I also want to double check `leaq -112(%r9), %rax` — leaq with base+disp ✓.
+
+And `movq $7, %rcx` but careful about the sign extension: `movq $7, %rcx` ✓.
+
+I think we're ready. Let me write the answer, including a brief intro comment.
+
+One more careful review of the `.Lstd` block: I used `xmm12` — free ✓.
+
+Also: in `.Lstd`, `movsd -472(%rbp), %xmm0` (SL) is reloaded at the start — fine.
+
+And in the STAR macro, xmm0 = S set before calling ✓.
+
+Let me write the final code.
+
+Let me also confirm: `.LstarL` uses `movsd -472(%rbp), %xmm0` (SL) ✓ and `.LstarR` uses `movsd -464(%rbp), %xmm0` (SR) ✓.
+
+Writing now.
+
+Also, I realize I should double check: `subsd (%rdi), %xmm5` in the HLL loop I replaced with fixed offsets ✓.
+
+Length: ~600 lines. Fine.
+
+Let me produce the final answer.

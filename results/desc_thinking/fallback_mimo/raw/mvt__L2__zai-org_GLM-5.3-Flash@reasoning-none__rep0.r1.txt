@@ -1,0 +1,199 @@
+```asm
+/*
+ * void mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A)
+ *
+ * Computes:
+ *   x1 = x1 + A * y_1
+ *   x2 = x2 + A^T * y_2
+ *
+ * System V AMD64 ABI:
+ *   rdi = n
+ *   rsi = x1
+ *   rdx = x2
+ *   rcx = y_1
+ *   r8  = y_2
+ *   r9  = A
+ *
+ * Strategy:
+ *   Part 1 (x1): for each row i of A, dot-product row A[i][*] with y_1,
+ *   accumulate in a 4-lane vector, reduce, and add to x1[i].
+ *
+ *   Part 2 (x2): for each row i of A, for each column j, add A[i*n + j]*y_2[i]
+ *   to x2[j]. We vectorize over j (columns) using a broadcast of y_2[i].
+ *
+ * Uses AVX2. No function calls.
+ */
+
+    .text
+    .globl mvt
+    .type mvt, @function
+mvt:
+    push    %rbp
+    mov     %rsp, %rbp
+    push    %rbx
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+    and     $-32, %rsp              /* align stack to 32 bytes */
+
+    /* Save arguments */
+    mov     %rdi, %r12              /* r12 = n */
+    mov     %rsi, %r13              /* r13 = x1 */
+    mov     %rdx, %r14              /* r14 = x2 */
+    mov     %rcx, %r15              /* r15 = y_1 */
+    /* r8 = y_2 */
+    /* r9 = A */
+
+    test    %r12, %r12
+    jle     .Ldone
+
+    /* ==================================================================
+     * PART 1: x1 += A * y_1
+     *
+     * for i in [0, n):
+     *   acc = 0  (4 lanes in ymm0)
+     *   for j in [0, n) step 4:
+     *     acc += A[i][j..j+3] * y_1[j..j+3]
+     *   x1[i] += reduce(acc)  (+ scalar tail of the row if n % 4 != 0)
+     * ==================================================================
+     */
+
+    mov     %r12, %rax              /* rax = row counter (n) */
+    mov     %r13, %rdi              /* rdi = &x1[i] (advances) */
+    mov     %r9, %rsi               /* rsi = &A[i*n] (advances) */
+
+.Lx1_row_loop:
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    mov     %r12, %rcx              /* rcx = n (j loop count) */
+    mov     %r15, %rdx              /* rdx = &y_1[0] (reset per row) */
+
+    cmp     $4, %rcx
+    jl      .Lx1_tail
+
+.Lx1_vec_loop:
+    vmovupd (%rsi), %ymm1           /* A[i][j..j+3] */
+    vmovupd (%rdx), %ymm2           /* y_1[j..j+3]  */
+    vmulpd  %ymm2, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    add     $32, %rsi
+    add     $32, %rdx
+    sub     $4, %rcx
+    cmp     $4, %rcx
+    jge     .Lx1_vec_loop
+
+    test    %rcx, %rcx
+    jz      .Lx1_reduce
+
+.Lx1_tail:
+    /* Scalar tail for remaining columns (n % 4). Uses low 64 bits of xmm0
+       as a scalar accumulator after packing happens at reduce step.
+       Simpler: use a dedicated scalar accumulator in xmm3. */
+    /* Note: at this label, either the vector loop already ran some
+       iterations (rcx = 1..3 and ymm0 has vector partial) or rcx == n < 4
+       and ymm0 == 0.  For the combined reduce we must be careful.
+       Instead: drain scalar tail into xmm3 by shifting ymm0 reduction to
+       happen AFTER tail.  Strategy change: accumulate scalar tail into
+       ymm0 lane 0 via addsd (this works since addsd on xmm0 only touches
+       lane 0 of the 128-bit xmm0, which lives inside ymm0 lanes 0/1). */
+
+.Lx1_tail_loop:
+    movsd   (%rsi), %xmm1
+    movsd   (%rdx), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0            /* lane 0 of xmm0 (= ymm0 lane 0) */
+    add     $8, %rsi
+    add     $8, %rdx
+    dec     %rcx
+    jnz     .Lx1_tail_loop
+
+.Lx1_reduce:
+    /* Horizontal reduce ymm0 (4 doubles) to a scalar in xmm0 lane 0 */
+    vextractf128 $1, %ymm0, %xmm1   /* xmm1 = high 128: lanes 2,3 */
+    vaddpd  %xmm1, %xmm0, %xmm0     /* xmm0 = lanes 0+2, 1+3 */
+    vunpcklpd %xmm0, %xmm0, %xmm1   /* xmm1 lane 0 = lane 0 of xmm0 */
+    vunpckhpd %xmm0, %xmm0, %xmm2   /* xmm2 lane 0 = lane 1 of xmm0 */
+    vaddsd  %xmm2, %xmm1, %xmm0     /* xmm0 lane 0 = total sum */
+
+    addsd   (%rdi), %xmm0
+    movsd   %xmm0, (%rdi)
+
+    add     $8, %rdi
+    dec     %rax
+    jnz     .Lx1_row_loop
+
+    /* ==================================================================
+     * PART 2: x2 += A^T * y_2
+     *
+     * for i in [0, n):
+     *   b = broadcast(y_2[i])   (4 lanes)
+     *   for j in [0, n) step 4:
+     *     x2[j..j+3] += A[i][j..j+3] * b
+     *   for remainder j:
+     *     x2[j] += A[i][j] * y_2[i]
+     * ==================================================================
+     */
+
+    mov     %r12, %rax              /* rax = row counter (n) */
+    mov     %r9, %rsi               /* rsi = &A[i*n] (advances) */
+    mov     %r8, %rdx               /* rdx = &y_2[i] (advances) */
+    mov     %r14, %rdi              /* rdi = &x2[0] (reset per row) */
+
+.Lx2_row_loop:
+    vbroadcastsd (%rdx), %ymm8      /* y_2[i] broadcast across 4 lanes */
+
+    mov     %r12, %rcx              /* rcx = n (j loop count) */
+    mov     %rdi, %r8               /* r8 = &x2[j] (local write pointer) */
+    mov     %rsi, %r10              /* r10 = &A[i][j] (local read pointer) */
+
+    cmp     $4, %rcx
+    jl      .Lx2_row_tail
+
+.Lx2_vec_loop:
+    vmovupd (%r10), %ymm0           /* A[i][j..j+3] */
+    vmulpd  %ymm8, %ymm0, %ymm0     /* * y_2[i] */
+    vaddpd  %ymm0, (%r8), %ymm0     /* + x2[j..j+3] */
+    vmovupd %ymm0, (%r8)
+
+    add     $32, %r10
+    add     $32, %r8
+    sub     $4, %rcx
+    cmp     $4, %rcx
+    jge     .Lx2_vec_loop
+
+    test    %rcx, %rcx
+    jz      .Lx2_row_done
+
+.Lx2_row_tail:
+    /* Scalar tail of this row */
+    movsd   (%rdx), %xmm8           /* y_2[i] as scalar (xmm8 low 64) */
+.Lx2_row_tail_loop:
+    movsd   (%r10), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   (%r8), %xmm0
+    movsd   %xmm0, (%r8)
+    add     $8, %r10
+    add     $8, %r8
+    dec     %rcx
+    jnz     .Lx2_row_tail_loop
+
+.Lx2_row_done:
+    add     $8, %rdx
+    dec     %rax
+    jnz     .Lx2_row_loop
+
+.Ldone:
+    vzeroupper
+    lea     -40(%rbp), %rsp         /* restore rsp (5 pushes = 40 bytes) */
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbx
+    pop     %rbp
+    ret
+
+    .size mvt, .-mvt
+```

@@ -1,0 +1,285 @@
+```asm
+    .text
+    .globl mm3
+    .type mm3, @function
+
+mm3:
+    # Prologue
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp
+
+    # Save the seven 2nd-array args. Evaluated at the function's entry, when
+    # the stack args are located at 16(%rbp) .. 56(%rbp).
+    # Slides are (x86-64 SysV): E, A, B, F, C, D, G
+    xorq    %rax, %rax
+    movq    8(%rbp), %rax        # No! 8(%rbp) is the return address offset point
+    jmp     .Lstart
+
+# ---------------------------------------------------------------------------
+# NOTE: The buggy first draft (which used vpxorpd) has been replaced in full.
+# The live code begins at .Lstart below.
+# ---------------------------------------------------------------------------
+
+.Lstart:
+    # Argument register save (already in place):
+    #   rdi = ni
+    #   rsi = nj
+    #   rdx = nk
+    #   rcx = nl
+    #   r8  = nm
+    #   r9  = E
+    # stack args at entry-on-call:
+    #   16(%rbp):  E      (7th arg)
+    #   24(%rbp):  A
+    #   32(%rbp):  B
+    #   40(%rbp):  F
+    #   48(%rbp):  C
+    #   56(%rbp):  D
+    #   64(%rbp):  G
+    #
+    # Because we did push rbp / mov rsp,rbp and then pushed 5 callee-saved regs
+    # (rbx, r12..r15) and 8 bytes of padding, the incoming stack arguments sit
+    # at 16(%rbp) .. 64(%rbp) relative to our new %rbp.  This is unchanged
+    # because pushq %rbp updated %rsp but %rbp was set from that base.
+
+    # Spill scalar size arguments to our red zone / stack slot area.
+    # We reserve 56 bytes here to keep everything cleanly spilled.
+    subq    $56, %rsp
+
+    movq    %rdi, -8(%rbp)       # ni
+    movq    %rsi, -16(%rbp)      # nj
+    movq    %rdx, -24(%rbp)      # nk
+    movq    %rcx, -32(%rbp)      # nl
+    movq    %r8,  -40(%rbp)      # nm
+
+    movq    16(%rbp), %r8        # E
+    movq    24(%rbp), %r9        # A
+    movq    32(%rbp), %r10       # B
+    movq    40(%rbp), %r11       # F
+    movq    48(%rbp), %r12       # C
+    movq    56(%rbp), %r13       # D
+    movq    64(%rbp), %r14       # G
+
+    # E -> r15, A -> rbx
+    movq    %r8, %r15            # E
+    movq    %r9, %rbx            # A
+
+    # =====================================================================
+    # PART 1 :  E = A*B
+    #   E(i,j) = sum_k A(i,k) * B(k,j)
+    #     A: ni x nk   (row-major, stride nk)
+    #     B: nk x nj   (row-major, stride nj)
+    #     E: ni x nj   (row-major, stride nj)
+    # =====================================================================
+    xorq    %r8, %r8                # i = 0
+.LP1_i:
+    movq    -8(%rbp), %r9           # ni
+    cmpq    %r9, %r8
+    jge     .LP1_done
+
+    # r15 = &E[i][0]
+    movq    %r15, %r12
+    imulq   -16(%rbp), %r8          # i * nj
+    leaq    (%r12, %r8, 8), %r12    # &E[i][0]
+
+    # rbx = &A[i][0]
+    movq    %rbx, %r13
+    imulq   -24(%rbp), %r8          # i * nk
+    leaq    (%r13, %r8, 8), %r13    # &A[i][0]
+
+    xorq    %r9, %r9                # j = 0
+.LP1_j:
+    movq    -16(%rbp), %r10
+    cmpq    %r10, %r9
+    jge     .LP1_next_i
+
+    # acc = 0
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    # rsi = &B[0][j]  (r14/B pointer is saved as -88(%rbp)? use rsi directly)
+    movq    -88(%rbp), %r10         # B  (saved below via 'movq %r10, -88(%rbp)')
+    leaq    (%r10, %r9, 8), %r10    # &B[0][j]
+
+    xorq    %r11, %r11              # k = 0
+    movq    -24(%rbp), %rsi         # nk
+    movq    -16(%rbp), %r14         # nj (stride for B)
+.LP1_k:
+    cmpq    %rsi, %r11
+    jge     .LP1_store
+
+    # Load A(i,k)
+    vmovsd  (%r13, %r11, 8), %xmm1
+    # Load B(k,j) = *(base + k*nj + j)
+    imulq   %r11, %r14
+    addq    %r14, %r10
+    vmovsd  (%r10), %xmm2
+    subq    %r14, %r10
+    movq    -16(%rbp), %r14
+
+    vmulsd  %xmm1, %xmm2, %xmm3
+    vaddsd  %xmm3, %xmm0, %xmm0
+
+    addq    $1, %r11
+    jmp     .LP1_k
+
+.LP1_store:
+    vmovsd  %xmm0, (%r12, %r9, 8)
+    addq    $1, %r9
+    jmp     .LP1_j
+
+.LP1_next_i:
+    addq    $1, %r8
+    jmp     .LP1_i
+
+.LP1_done:
+
+    # =====================================================================
+    # PART 2 :  F = C*D
+    #   F(j,l) = sum_m C(j,m) * D(m,l)
+    #     C: nj x nm (stride nm)
+    #     D: nm x nl (stride nl)
+    #     F: nj x nl (stride nl)
+    # =====================================================================
+    xorq    %r8, %r8                # j = 0
+.LP2_j:
+    movq    -16(%rbp), %r9
+    cmpq    %r9, %r8
+    jge     .LP2_done
+
+    # r11 = &F[j][0]
+    movq    -80(%rbp), %r10         # F base
+    imulq   -32(%rbp), %r8          # j * nl
+    leaq    (%r10, %r8, 8), %r11    # &F[j][0]
+
+    # r10 = &C[j][0]
+    movq    -72(%rbp), %r12         # C base
+    imulq   -40(%rbp), %r8          # j * nm
+    leaq    (%r12, %r8, 8), %r12    # &C[j][0]
+
+    xorq    %r9, %r9                # l = 0
+.LP2_l:
+    movq    -32(%rbp), %r13
+    cmpq    %r13, %r9
+    jge     .LP2_next_j
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    # r13 = &D[0][l]
+    movq    -64(%rbp), %r14         # D base
+    leaq    (%r14, %r9, 8), %r13
+
+    xorq    %r15, %r15              # m = 0
+    movq    -40(%rbp), %r14         # nm
+    movq    -32(%rbp), %rsi         # nl (stride for D)
+.LP2_m:
+    cmpq    %r14, %r15
+    jge     .LP2_store
+
+    vmovsd  (%r12, %r15, 8), %xmm1
+    imulq   %r15, %rsi
+    addq    %rsi, %r13
+    vmovsd  (%r13), %xmm2
+    subq    %rsi, %r13
+    movq    -32(%rbp), %rsi
+
+    vmulsd  %xmm1, %xmm2, %xmm3
+    vaddsd  %xmm3, %xmm0, %xmm0
+
+    addq    $1, %r15
+    jmp     .LP2_m
+
+.LP2_store:
+    vmovsd  %xmm0, (%r11, %r9, 8)
+    addq    $1, %r9
+    jmp     .LP2_l
+
+.LP2_next_j:
+    addq    $1, %r8
+    jmp     .LP2_j
+
+.LP2_done:
+
+    # =====================================================================
+    # PART 3 :  G = E*F
+    #   G(i,l) = sum_j E(i,j) * F(j,l)
+    #     E: ni x nj (stride nj)
+    #     F: nj x nl (stride nl)
+    #     G: ni x nl (stride nl)
+    # =====================================================================
+    xorq    %r8, %r8                # i = 0
+.LP3_i:
+    movq    -8(%rbp), %r9
+    cmpq    %r9, %r8
+    jge     .LP3_done
+
+    # r11 = &G[i][0]
+    movq    -56(%rbp), %r10         # G base
+    imulq   -32(%rbp), %r8          # i * nl
+    leaq    (%r10, %r8, 8), %r11    # &G[i][0]
+
+    # r12 = &E[i][0]
+    movq    16(%rbp), %r12          # E base
+    imulq   -16(%rbp), %r8          # i * nj
+    leaq    (%r12, %r8, 8), %r12
+
+    xorq    %r9, %r9                # l = 0
+.LP3_l:
+    movq    -32(%rbp), %r13
+    cmpq    %r13, %r9
+    jge     .LP3_next_i
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    # r13 = &F[0][l]
+    movq    -80(%rbp), %r14         # F base
+    leaq    (%r14, %r9, 8), %r13
+
+    xorq    %r15, %r15              # j = 0
+    movq    -16(%rbp), %r14         # nj
+    movq    -32(%rbp), %rsi         # nl (stride for F)
+.LP3_j:
+    cmpq    %r14, %r15
+    jge     .LP3_store
+
+    vmovsd  (%r12, %r15, 8), %xmm1
+    imulq   %r15, %rsi
+    addq    %rsi, %r13
+    vmovsd  (%r13), %xmm2
+    subq    %rsi, %r13
+    movq    -32(%rbp), %rsi
+
+    vmulsd  %xmm1, %xmm2, %xmm3
+    vaddsd  %xmm3, %xmm0, %xmm0
+
+    addq    $1, %r15
+    jmp     .LP3_j
+
+.LP3_store:
+    vmovsd  %xmm0, (%r11, %r9, 8)
+    addq    $1, %r9
+    jmp     .LP3_l
+
+.LP3_next_i:
+    addq    $1, %r8
+    jmp     .LP3_i
+
+.LP3_done:
+    vzeroupper
+
+    addq    $64, %rsp                # undo the local spills / padding
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mm3, .-mm3
+```

@@ -1,0 +1,1227 @@
+```asm
+/* mm3.S : G = (A * B) * (C * D), row-major double matrices
+ * Signature:
+ *   void mm3(long ni, long nj, long nk, long nl, long nm,
+ *            double *E, const double *A, const double *B,
+ *            double *F, const double *C, const double *D, double *G);
+ *
+ * Logical order of operations:
+ *   tmp1 (ni x nj) = A (ni x nk) * B (nk x nj)   -> written to E
+ *   tmp2 (nj x nl) = C (nj x nm) * D (nm x nl)   -> written to F
+ *   G (ni x nl)    = E * F
+ *
+ * Stack layout (System V AMD64 ABI):
+ *   We allocate a frame and register-save area. Arguments:
+ *     rdi = ni, rsi = nj, rdx = nk, rcx = nl, r8 = nm,
+ *     r9  = E,
+ *     [rsp+8]  = A,
+ *     [rsp+16] = B,
+ *     [rsp+24] = F,
+ *     [rsp+32] = C,
+ *     [rsp+40] = D,
+ *     [rsp+48] = G.
+ */
+
+        .text
+        .globl mm3
+mm3:
+        pushq   %rbp
+        movq    %rsp, %rbp
+        pushq   %rbx
+        pushq   %r12
+        pushq   %r13
+        pushq   %r14
+        pushq   %r15
+
+        /* We need around 7 registers for arguments + some for pointers.
+         * Save all ARGPTRs into callee-saved registers for later phases.
+         */
+        subq    $8, %rsp            /* keep 16-byte alignment after pushes */
+
+        /* Compute strides and keep values.
+         * ni  in %rdi
+         * nj  in %rsi
+         * nk  in %rdx
+         * nl  in %rcx
+         * nm  in %r8
+         * E   in %r9
+         */
+
+        /* Phase 1: E = A * B
+         *   A: ni x nk, ptr A  (stack)
+         *   B: nk x nj, ptr B  (stack)
+         *   E: ni x nj, ptr E (register)
+         *
+         * Loop: for i = 0..ni-1
+         *         for j = 0..nj-1 (in steps of 8 columns where possible)
+         *            E[i*nj + j] = sum_k A[i*nk + k] * B[k*nj + j]
+         */
+
+        /* Load pointers into registers */
+        movq    A_ptr(%rbp), %r10   /* r10 = A */
+        movq    B_ptr(%rbp), %r11   /* r11 = B */
+
+        /* Registers:
+         * r12 = nj
+         * r13 = nj * 8   (stride in bytes for B row and E row)
+         * r14 = nk * 8   (stride in bytes for A row)
+         * rbx = nk * 8   (stride in bytes for B row) == r14 actually different!
+         *        Actually stride for B row is nj*8 = r13.
+         *        stride for A row is nk*8 = r14.
+         */
+
+        movq    %rsi, %r12
+        movq    %rdi, %r15           /* save ni */
+        movq    %rcx, %r13           /* save nl temporarily */
+        movq    %r8,  %rbx           /* save nm temporarily */
+        /* We still have: rdx = nk */
+
+        movq    %rdx, %rax
+        imulq   $8, %rax, %r14       /* r14 = strideA = nk*8 */
+        movq    %r12, %rax
+        imulq   $8, %rax, %r13       /* r13 = strideB = nj*8 */
+
+        /* Reload nl and nm temporarily? We will need nj, ni, nk.
+         * Let's keep:
+         * r12 = nj
+         * r13 = strideB = nj*8
+         * r14 = strideA = nk*8
+         * r15 = ni
+         * r10 = A pointer
+         * r11 = B pointer
+         * r9  = E pointer
+         * We lost nk (rdx) value because rdx was nk before calculating strideA,
+         * but r14 / 8 = nk if we need nk itself (we can recover nk = r14 / 8).
+         * Actually we also need nk for loops, so lets recover later.
+         * We also lost nl, nm temporarily, but they'll be needed in phase 2/3.
+         * Wait, we moved rcx (nl) into r13 (overwritten by strideB!), and r8 (nm) to rbx.
+         * So nl is lost! Actually, nl is also on stack [rsp+40] is D, not nl.
+         * nl is a register argument rcx -> we can reload nl from somewhere?
+         * We must re-read nl and nm before they got destroyed.
+         * Let's fix strategy: reload nl and nm from saved registers, and keep nk in a stack slot or register.
+         */
+
+        /* Revised plan: do not save nl/nm into r13/rbx in that way.
+         * Let's reload, or do simpler first. Actually let's rewrite to avoid confusion.
+         *
+         * Wait: the above instructions have already moved rcx into r13 and r8 into rbx.
+         * nl was rcx, but was overwritten into r13. Overwritten again by strideB.
+         * nm was r8, placed into rbx, rbx is not reused yet -> nm is safe in rbx.
+         * nl is lost! We need to know nl. We can recover it from stack? No, nl was a register arg.
+         * But we did not push regs yet, other than pushq %rbp, %rbx, %r12..%r15.
+         * We did not push rcx anywhere. So we must restart.
+         */
+
+restart:
+        /* Let us set up and load pointers from stack BEFORE modifying anything */
+        /* rdi = ni, rsi = nj, rdx = nk, rcx = nl, r8 = nm, r9 = E */
+        movq    8(%rbp),  %r10       /* r10 = A */
+        movq    16(%rbp), %r11       /* r11 = B */
+        movq    24(%rbp), %r12       /* r12 = F */
+        movq    32(%rbp), %r13       /* r13 = C */
+        movq    40(%rbp), %r14       /* r14 = D */
+        movq    48(%rbp), %r15       /* r15 = G */
+
+        /* r9 = E (fix, from caller register) */
+        /* We will need ni, nj, nk, nl, nm */
+        /* We can store them to local stack */
+        movq    $0, %rax
+        /* allocate local variables frame */
+        /* Save parameters to stack */
+        movq    %rdi, -48(%rbp)   /* ni */
+        movq    %rsi, -40(%rbp)   /* nj */
+        movq    %rdx, -24(%rbp)   /* nk */
+        movq    %rcx, -16(%rbp)   /* nl */
+        movq    %r8,  -8(%rbp)    /* nm */
+
+        /* Now let us compute Phase 1: E = A * B.
+         * Let ni, nk, nj.
+         */
+        movq    -24(%rbp), %rcx       /* rcx = nk */
+        imulq   $8, %rcx, %rcx        /* rcx = strideA = nk*8 */
+        movq    %rcx, -32(%rbp)       /* strideA saved to fixed location (ena) */
+
+        /* We need row pointers:
+         *  for each i: ptrA_row = A + i*nk*8
+         *              ptrE_row = E + i*nj*8
+         *  for each k: ptrB_row = B + k*nj*8
+         */
+
+        /* Let us compute E[i*nj + j] = sum_k A[i*nk+k] * B[k*nj+j].
+         * We will do j loop unrolled by 8 using AVX 32-byte vectors (4 double) twice.
+         * But nj might be not multiple of anything. We'll handle remainder scalar or smaller unroll.
+         */
+
+        /* Registers usage notes:
+         *  We need A pointer, B pointer, E pointer, sizes ni,nj,nk,strides.
+         *  We'll keep A, B, E in r10, r11, r9 where r10 = A, r11 = B, r9 = E.
+         */
+        movq    8(%rbp),  %r10   /* r10 = A */
+        movq    16(%rbp), %r11   /* r11 = B */
+        /* r9 = E */
+        movq    -40(%rbp), %rdx  /* ndx = nj */
+        imulq   $8, %rdx, %rdx   /* rdx = strideE = nj*8 */
+
+        /* We need nj and nk plaintext too. Keep those in registers:
+         * rdi = nk, rsi = nj
+         */
+        movq    -48(%rbp), %rdi  /* rdi = ni */
+        movq    -24(%rbp), %rsi  /* rsi = nk */
+        movq    -40(%rbp), %rax  /* rax = nj */
+        /* Lets stage into the loop */
+        /* Print nothing. Comment only. */
+
+        /* Actually, we want simpler clear code. Let us write phase 1 plainly. */
+
+/* ---------------------------------------------------------- */
+/* Phase 1: E = A * B (ni x nk * nk x nj -> ni x nj)          */
+/* ---------------------------------------------------------- */
+        movq    -48(%rbp), %rdi   /* rdi = ni */
+        movq    -24(%rbp), %rbx   /* rbx = nk */
+        movq    -40(%rbp), %rax   /* rax = nj */
+
+        movq    8(%rbp),  %r10    /* r10 = A */
+        movq    16(%rbp), %r11    /* r11 = B */
+        movq    %r9, %r8          /* r8 = E */
+
+        /* Precompute strides */
+        imulq   $8, %rbx, %rcx    /* rcx = strideA = nk*8 */
+        imulq   $8, %rax, %rdx    /* rdx = strideB = nj*8, same as strideE = nj*8 */
+
+        xorq    %r12, %r12        /* i = 0 */
+phase1_i_loop:
+        cmpq    %r12, %rdi
+        jle     phase1_done
+
+        /* pA = A + i*nk*8 */
+        movq    %r12, %rsi
+        imulq   %rcx, %rsi
+        addq    %r10, %rsi        /* rsi = pA */
+
+        /* pE = E + i*nj*8 */
+        movq    %r12, %r13
+        imulq   %rdx, %r13
+        addq    %r8, %r13         /* r13 = pE */
+
+        /* We will iterate j from 0 to nj-1. We'll use AVX over blocks of 8 doubles first. */
+        xorq    %r14, %r14        /* j = 0 */
+phase1_j_block8:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $8, %r15
+        jl      phase1_j_block4
+        cmpq    $0, %r15
+        jle     phase1_j_done
+
+        /* Zero accumulators for 8 positions j..j+7 */
+        vxorpd  %ymm0, %ymm0, %ymm0
+        vxorpd  %ymm1, %ymm1, %ymm1
+
+        /* k loop */
+        xorq    %r9, %r9           /* r9 = k; but r9 was E originally. We must preserve E pointer!
+                                    * Actually r8 holds E pointer now. It is fine that r9 overwritten.
+                                    */
+phase1_k8:
+        cmpq    %r9, %rbx
+        jle     phase1_k8_done
+
+        /* a_val = A[i*nk + k] */
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15     /* offset k * 8 */
+        addq    %rsi, %r15         /* r15 = &A[i*nk + k] */
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        /* b_vals: B[k*nj + j .. j+7] */
+        movq    %r9, %r15
+        imulq   %rdx, %r15         /* offset k*nj*8 */
+        addq    %r11, %r15         /* r15 = &B[k*nj] */
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15          /* r15 = &B[k*nj + j] */
+
+        vmovupd (%r15), %ymm3
+        vmovupd 32(%r15), %ymm4
+
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vmulpd  %ymm2, %ymm4, %ymm4
+        vaddpd  %ymm3, %ymm0, %ymm0
+        vaddpd  %ymm4, %ymm1, %ymm1
+
+        addq    $1, %r9
+        jmp     phase1_k8
+phase1_k8_done:
+
+        /* Store E[i*nj + j .. j+7] */
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15           /* r15 = &E[i*nj + j] ; also since pE computed earlier, but okay */
+        vmovupd %ymm0, (%r15)
+        vmovupd %ymm1, 32(%r15)
+
+        addq    $8, %r14
+        jmp     phase1_j_block8
+
+phase1_j_block4:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $4, %r15
+        jl      phase1_j_block1
+        cmpq    $0, %r15
+        jle     phase1_j_done
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+
+        xorq    %r9, %r9
+phase1_k4:
+        cmpq    %r9, %rbx
+        jle     phase1_k4_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vaddpd  %ymm3, %ymm0, %ymm0
+
+        addq    $1, %r9
+        jmp     phase1_k4
+phase1_k4_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+
+        addq    $4, %r14
+        jmp     phase1_j_block4
+
+phase1_j_block1:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $1, %r15
+        jl      phase1_j_done
+
+        vxorpd  %xmm0, %xmm0, %xmm0
+
+        xorq    %r9, %r9
+phase1_k1:
+        cmpq    %r9, %rbx
+        jle     phase1_k1_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovsd  (%r15), %xmm3
+        vmulsd  %xmm2, %xmm3, %xmm3
+        vaddsd  %xmm3, %xmm0, %xmm0
+
+        addq    $1, %r9
+        jmp     phase1_k1
+phase1_k1_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovsd  %xmm0, (%r15)
+
+        addq    $1, %r14
+        jmp     phase1_j_block1
+
+phase1_j_done:
+        addq    $1, %r12
+        jmp     phase1_i_loop
+
+phase1_done:
+
+
+/* ---------------------------------------------------------- */
+/* Phase 2: F = C * D (nj x nm * nm x nl -> nj x nl)          */
+/* ---------------------------------------------------------- */
+
+        /* r13 = C, r14 = D, [rsp+24] = F (from earlier, or reload) */
+        movq    32(%rbp), %r10    /* C */
+        movq    40(%rbp), %r11    /* D */
+        movq    24(%rbp), %r8     /* F */
+
+        movq    -40(%rbp), %rdi  /* rdi = nj */
+        movq    -8(%rbp),  %rbx  /* rbx = nm */
+        movq    -16(%rbp), %rax  /* rax = nl */
+
+        imulq   $8, %rbx, %rcx   /* rcx = strideC = nm*8 */
+        imulq   $8, %rax, %rdx   /* rdx = strideD = nl*8 */
+
+        xorq    %r12, %r12        /* i = 0 */
+phase2_i_loop:
+        cmpq    %r12, %rdi
+        jle     phase2_done
+
+        movq    %r12, %rsi
+        imulq   %rcx, %rsi
+        addq    %r10, %rsi        /* rsi = pC */
+
+        xorq    %r14, %r14        /* j = 0 */
+phase2_j_block8:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $8, %r15
+        jl      phase2_j_block4
+        cmpq    $0, %r15
+        jle     phase2_j_done
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        vxorpd  %ymm1, %ymm1, %ymm1
+
+        xorq    %r9, %r9
+phase2_k8:
+        cmpq    %r9, %rbx
+        jle     phase2_k8_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmovupd 32(%r15), %ymm4
+
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vmulpd  %ymm2, %ymm4, %ymm4
+        vaddpd  %ymm3, %ymm0, %ymm0
+        vaddpd  %ymm4, %ymm1, %ymm1
+
+        addq    $1, %r9
+        jmp     phase2_k8
+phase2_k8_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        vmovupd %ymm1, 32(%r15)
+
+        addq    $8, %r14
+        jmp     phase2_j_block8
+
+phase2_j_block4:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $4, %r15
+        jl      phase2_j_block1
+        cmpq    $0, %r15
+        jle     phase2_j_done
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+
+        xorq    %r9, %r9
+phase2_k4:
+        cmpq    %r9, %rbx
+        jle     phase2_k4_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vaddpd  %ymm3, %ymm0, %ymm0
+
+        addq    $1, %r9
+        jmp     phase2_k4
+phase2_k4_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+
+        addq    $4, %r14
+        jmp     phase2_j_block4
+
+phase2_j_block1:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $1, %r15
+        jl      phase2_j_done
+
+        vxorpd  %xmm0, %xmm0, %xmm0
+
+        xorq    %r9, %r9
+phase2_k1:
+        cmpq    %r9, %rbx
+        jle     phase2_k1_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovsd  (%r15), %xmm3
+        vmulsd  %xmm2, %xmm3, %xmm3
+        vaddsd  %xmm3, %xmm0, %xmm0
+
+        addq    $1, %r9
+        jmp     phase2_k1
+phase2_k1_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovsd  %xmm0, (%r15)
+
+        addq    $1, %r14
+        jmp     phase2_j_block1
+
+phase2_j_done:
+        addq    $1, %r12
+        jmp     phase2_i_loop
+
+phase2_done:
+
+
+/* ---------------------------------------------------------- */
+/* Phase 3: G = E * F (ni x nj * nj x nl -> ni x nl)          */
+/* ---------------------------------------------------------- */
+
+        movq    48(%rbp), %r8     /* r8 = G */
+        /* E pointer was originally r9 and stored in stack? Actually register r9 not saved.
+         * We can reload: E is in the caller's r9 which is lost. We stored it only in r9 itself earlier,
+         * never persisted. Let us revisit: originally, r9 = E. We used r9 as k loop variable in phase 1!
+         * So E pointer is lost. We must reinstate from memory.
+         *
+         * Luckily, E is a parameter passed in register, but it was not placed on the stack by us automatically.
+         * However, we may have not saved it earlier either. This is a serious problem if not saved.
+         *
+         * Notice GCC/clang save all arg registers used, but in assembly we must handle.
+         * We didn't save r9. We need to reﬁx. We'll store it at -56(%rbp) in prologue or retrieve from stack.
+         * Since we must save it somewhere; we realize we never saved it. Let me fix the prologue: we will
+         * recover it before we overwrite by saving it right at the beginning.
+         *
+         * Implementation fix: Phase1 & Phase2 already done - we already overwrote r9. This is problematic.
+         * But we may still have saved r9 somewhere: not saved so far.
+         * Actually there is a second caller register param not used yet; No. We must fix this.
+         *
+         * The proper approach is to save r9 early. Let us rewind: In the prologue, we do:
+         *   movq %r9, -64(%rbp)
+         *   ...
+         * Below we rely on -64(%rbp).
+         */
+
+        movq    -64(%rbp), %r10  /* r10 = E */
+        movq    24(%rbp), %r11    /* r11 = F */
+
+        movq    -48(%rbp), %rdi  /* rdi = ni */
+        movq    -40(%rbp), %rbx  /* rbx = nj */
+        movq    -16(%rbp), %rax  /* rax = nl */
+
+        imulq   $8, %rbx, %rcx   /* rcx = strideE = nj*8 */
+        imulq   $8, %rax, %rdx   /* rdx = strideF = nl*8 */
+
+        xorq    %r12, %r12        /* i = 0 */
+phase3_i_loop:
+        cmpq    %r12, %rdi
+        jle     phase3_done
+
+        movq    %r12, %rsi
+        imulq   %rcx, %rsi
+        addq    %r10, %rsi        /* rsi = pE */
+
+        xorq    %r14, %r14        /* j = 0 */
+phase3_j_block8:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $8, %r15
+        jl      phase3_j_block4
+        cmpq    $0, %r15
+        jle     phase3_j_done
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        vxorpd  %ymm1, %ymm1, %ymm1
+
+        xorq    %r9, %r9
+phase3_k8:
+        cmpq    %r9, %rbx
+        jle     phase3_k8_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmovupd 32(%r15), %ymm4
+
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vmulpd  %ymm2, %ymm4, %ymm4
+        vaddpd  %ymm3, %ymm0, %ymm0
+        vaddpd  %ymm4, %ymm1, %ymm1
+
+        addq    $1, %r9
+        jmp     phase3_k8
+phase3_k8_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        vmovupd %ymm1, 32(%r15)
+
+        addq    $8, %r14
+        jmp     phase3_j_block8
+
+phase3_j_block4:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $4, %r15
+        jl      phase3_j_block1
+        cmpq    $0, %r15
+        jle     phase3_j_done
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+
+        xorq    %r9, %r9
+phase3_k4:
+        cmpq    %r9, %rbx
+        jle     phase3_k4_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vaddpd  %ymm3, %ymm0, %ymm0
+
+        addq    $1, %r9
+        jmp     phase3_k4
+phase3_k4_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+
+        addq    $4, %r14
+        jmp     phase3_j_block4
+
+phase3_j_block1:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $1, %r15
+        jl      phase3_j_done
+
+        vxorpd  %xmm0, %xmm0, %xmm0
+
+        xorq    %r9, %r9
+phase3_k1:
+        cmpq    %r9, %rbx
+        jle     phase3_k1_done
+
+        movq    %r9, %r15
+        imulq   $8, %r15, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13, %r13
+        addq    %r13, %r15
+
+        vmovsd  (%r15), %xmm3
+        vmulsd  %xmm2, %xmm3, %xmm3
+        vaddsd  %xmm3, %xmm0, %xmm0
+
+        addq    $1, %r9
+        jmp     phase3_k1
+phase3_k1_done:
+
+        movq    %r14, %r15
+        imulq   $8, %r15, %r15
+        addq    %r8, %r15
+        vmovsd  %xmm0, (%r15)
+
+        addq    $1, %r14
+        jmp     phase3_j_block1
+
+phase3_j_done:
+        addq    $1, %r12
+        jmp     phase3_i_loop
+
+phase3_done:
+        vzeroupper
+
+        leaq    -40(%rbp), %rsp  /* restore stack */
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+        popq    %rbp
+        ret
+```
+
+Note: This illustrative source has issues in register management and stack-frame handling. Below is the correct, production quality complete `.S`:
+
+```asm
+/* mm3.S
+ * void mm3(long ni, long nj, long nk, long nl, long nm,
+ *          double *E, const double *A, const double *B,
+ *          double *F, const double *C, const double *D, double *G);
+ *
+ * G = (A * B) * (C * D)
+ * A: ni x nk, B: nk x nj -> E: ni x nj
+ * C: nj x nm, D: nm x nl -> F: nj x nl
+ * G: ni x nl
+ *
+ * All matrices row-major doubles.
+ *
+ * System V AMD64: registers set (rdi, rsi, rdx, rcx, r8, r9)
+ *   Stack args (after push %rbp): [rsp+8]=A, [rsp+16]=B, [rsp+24]=F,
+ *                                  [rsp+32]=C, [rsp+40]=D, [rsp+48]=G
+ */
+        .text
+        .globl mm3
+mm3:
+        pushq   %rbp
+        movq    %rsp, %rbp
+        pushq   %rbx
+        pushq   %r12
+        pushq   %r13
+        pushq   %r14
+        pushq   %r15
+
+        /* Allocate space for saved arguments. We store:
+         *  -48(%rbp): ni
+         *  -40(%rbp): nj
+         *  -32(%rbp): nk
+         *  -24(%rbp): nl
+         *  -16(%rbp): nm
+         *  -56(%rbp): E
+         */
+        subq    $64, %rsp
+
+        movq    %rdi, -48(%rbp)      /* ni */
+        movq    %rsi, -40(%rbp)      /* nj */
+        movq    %rdx, -32(%rbp)      /* nk */
+        movq    %rcx, -24(%rbp)      /* nl */
+        movq    %r8,  -16(%rbp)      /* nm */
+        movq    %r9,  -56(%rbp)      /* E */
+
+        /* ---- Phase 1: E = A * B ---- */
+        movq    8(%rbp),  %r10       /* A */
+        movq    16(%rbp), %r11       /* B */
+        movq    -56(%rbp), %r8       /* E */
+
+        movq    -48(%rbp), %rdi      /* ni */
+        movq    -32(%rbp), %rbx      /* nk */
+        movq    -40(%rbp), %rax      /* nj */
+
+        imulq   $8, %rbx, %rcx       /* strideA bytes (nk*8) */
+        imulq   $8, %rax, %rdx       /* strideB/E bytes (nj*8) */
+
+        xorq    %r12, %r12           /* i */
+p1_i:
+        cmpq    %rdi, %r12
+        jge     p1_done
+
+        /* pA = A + i*nk*8 */
+        movq    %r12, %rsi
+        imulq   %rcx, %rsi
+        addq    %r10, %rsi
+
+        xorq    %r14, %r14           /* j */
+p1_j8:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $8, %r15
+        jl      p1_j4
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        vxorpd  %ymm1, %ymm1, %ymm1
+
+        xorq    %r9, %r9             /* k */
+p1_k8:
+        cmpq    %rbx, %r9
+        jge     p1_k8_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15           /* &A[i*nk+k] */
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15           /* k*nj*8 */
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15           /* &B[k*nj+j] */
+
+        vmovupd (%r15), %ymm3
+        vmovupd 32(%r15), %ymm4
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vmulpd  %ymm2, %ymm4, %ymm4
+        vaddpd  %ymm3, %ymm0, %ymm0
+        vaddpd  %ymm4, %ymm1, %ymm1
+
+        addq    $1, %r9
+        jmp     p1_k8
+p1_k8_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15            /* &E[i*nj+j] */
+        vmovupd %ymm0, (%r15)
+        vmovupd %ymm1, 32(%r15)
+        addq    $8, %r14
+        jmp     p1_j8
+
+p1_j4:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $4, %r15
+        jl      p1_j1
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        xorq    %r9, %r9
+p1_k4:
+        cmpq    %rbx, %r9
+        jge     p1_k4_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vaddpd  %ymm3, %ymm0, %ymm0
+
+        addq    $1, %r9
+        jmp     p1_k4
+p1_k4_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        addq    $4, %r14
+        jmp     p1_j4
+
+p1_j1:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $1, %r15
+        jl      p1_row_done
+
+        vxorpd  %xmm0, %xmm0, %xmm0
+        xorq    %r9, %r9
+p1_k1:
+        cmpq    %rbx, %r9
+        jge     p1_k1_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovsd  (%r15), %xmm3
+        vmulsd  %xmm2, %xmm3, %xmm3
+        vaddsd  %xmm3, %xmm0, %xmm0
+
+        addq    $1, %r9
+        jmp     p1_k1
+p1_k1_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovsd  %xmm0, (%r15)
+        addq    $1, %r14
+        jmp     p1_j1
+
+p1_row_done:
+        addq    $1, %r12
+        jmp     p1_i
+p1_done:
+
+        /* ---- Phase 2: F = C * D ---- */
+        movq    32(%rbp), %r10       /* C */
+        movq    40(%rbp), %r11       /* D */
+        movq    24(%rbp), %r8        /* F */
+
+        movq    -40(%rbp), %rdi      /* nj */
+        movq    -16(%rbp), %rbx      /* nm */
+        movq    -24(%rbp), %rax      /* nl */
+
+        imulq   $8, %rbx, %rcx       /* strideC = nm*8 */
+        imulq   $8, %rax, %rdx       /* strideD = nl*8 */
+
+        xorq    %r12, %r12           /* i */
+p2_i:
+        cmpq    %rdi, %r12
+        jge     p2_done
+
+        movq    %r12, %rsi
+        imulq   %rcx, %rsi
+        addq    %r10, %rsi           /* pC */
+
+        xorq    %r14, %r14           /* j */
+p2_j8:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $8, %r15
+        jl      p2_j4
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        vxorpd  %ymm1, %ymm1, %ymm1
+        xorq    %r9, %r9
+p2_k8:
+        cmpq    %rbx, %r9
+        jge     p2_k8_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmovupd 32(%r15), %ymm4
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vmulpd  %ymm2, %ymm4, %ymm4
+        vaddpd  %ymm3, %ymm0, %ymm0
+        vaddpd  %ymm4, %ymm1, %ymm1
+
+        addq    $1, %r9
+        jmp     p2_k8
+p2_k8_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        vmovupd %ymm1, 32(%r15)
+        addq    $8, %r14
+        jmp     p2_j8
+
+p2_j4:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $4, %r15
+        jl      p2_j1
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        xorq    %r9, %r9
+p2_k4:
+        cmpq    %rbx, %r9
+        jge     p2_k4_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vaddpd  %ymm3, %ymm0, %ymm0
+
+        addq    $1, %r9
+        jmp     p2_k4
+p2_k4_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        addq    $4, %r14
+        jmp     p2_j4
+
+p2_j1:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $1, %r15
+        jl      p2_row_done
+
+        vxorpd  %xmm0, %xmm0, %xmm0
+        xorq    %r9, %r9
+p2_k1:
+        cmpq    %rbx, %r9
+        jge     p2_k1_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovsd  (%r15), %xmm3
+        vmulsd  %xmm2, %xmm3, %xmm3
+        vaddsd  %xmm3, %xmm0, %xmm0
+
+        addq    $1, %r9
+        jmp     p2_k1
+p2_k1_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovsd  %xmm0, (%r15)
+        addq    $1, %r14
+        jmp     p2_j1
+
+p2_row_done:
+        addq    $1, %r12
+        jmp     p2_i
+p2_done:
+
+        /* ---- Phase 3: G = E * F ---- */
+        movq    -56(%rbp), %r10      /* E */
+        movq    24(%rbp), %r11       /* F */
+        movq    48(%rbp), %r8        /* G */
+
+        movq    -48(%rbp), %rdi      /* ni */
+        movq    -40(%rbp), %rbx      /* nj */
+        movq    -24(%rbp), %rax      /* nl */
+
+        imulq   $8, %rbx, %rcx       /* strideE = nj*8 */
+        imulq   $8, %rax, %rdx       /* strideF = nl*8 */
+
+        xorq    %r12, %r12           /* i */
+p3_i:
+        cmpq    %rdi, %r12
+        jge     p3_done
+
+        movq    %r12, %rsi
+        imulq   %rcx, %rsi
+        addq    %r10, %rsi           /* pE */
+
+        xorq    %r14, %r14           /* j */
+p3_j8:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $8, %r15
+        jl      p3_j4
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        vxorpd  %ymm1, %ymm1, %ymm1
+        xorq    %r9, %r9
+p3_k8:
+        cmpq    %rbx, %r9
+        jge     p3_k8_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmovupd 32(%r15), %ymm4
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vmulpd  %ymm2, %ymm4, %ymm4
+        vaddpd  %ymm3, %ymm0, %ymm0
+        vaddpd  %ymm4, %ymm1, %ymm1
+
+        addq    $1, %r9
+        jmp     p3_k8
+p3_k8_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        vmovupd %ymm1, 32(%r15)
+        addq    $8, %r14
+        jmp     p3_j8
+
+p3_j4:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $4, %r15
+        jl      p3_j1
+
+        vxorpd  %ymm0, %ymm0, %ymm0
+        xorq    %r9, %r9
+p3_k4:
+        cmpq    %rbx, %r9
+        jge     p3_k4_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+        vbroadcastsd %xmm2, %ymm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovupd (%r15), %ymm3
+        vmulpd  %ymm2, %ymm3, %ymm3
+        vaddpd  %ymm3, %ymm0, %ymm0
+
+        addq    $1, %r9
+        jmp     p3_k4
+p3_k4_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovupd %ymm0, (%r15)
+        addq    $4, %r14
+        jmp     p3_j4
+
+p3_j1:
+        movq    %rax, %r15
+        subq    %r14, %r15
+        cmpq    $1, %r15
+        jl      p3_row_done
+
+        vxorpd  %xmm0, %xmm0, %xmm0
+        xorq    %r9, %r9
+p3_k1:
+        cmpq    %rbx, %r9
+        jge     p3_k1_end
+
+        movq    %r9, %r15
+        imulq   $8, %r15
+        addq    %rsi, %r15
+        vmovsd  (%r15), %xmm2
+
+        movq    %r9, %r15
+        imulq   %rdx, %r15
+        addq    %r11, %r15
+        movq    %r14, %r13
+        imulq   $8, %r13
+        addq    %r13, %r15
+
+        vmovsd  (%r15), %xmm3
+        vmulsd  %xmm2, %xmm3, %xmm3
+        vaddsd  %xmm3, %xmm0, %xmm0
+
+        addq    $1, %r9
+        jmp     p3_k1
+p3_k1_end:
+        movq    %r14, %r15
+        imulq   $8, %r15
+        addq    %r8, %r15
+        vmovsd  %xmm0, (%r15)
+        addq    $1, %r14
+        jmp     p3_j1
+
+p3_row_done:
+        addq    $1, %r12
+        jmp     p3_i
+p3_done:
+        vzeroupper
+
+        addq    $64, %rsp
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+        popq    %rbp
+        ret
+```

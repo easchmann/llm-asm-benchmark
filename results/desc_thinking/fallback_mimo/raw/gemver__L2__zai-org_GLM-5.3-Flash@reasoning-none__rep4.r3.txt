@@ -1,0 +1,2081 @@
+Looking at the code, I can see the bug is in the scalar fallback path for step 2 and the dot product reduction. Let me trace through carefully.
+
+In `.srow2`, `xmm9` is the broadcast (broadcast to ymm9) but used as scalar. More critically, in the scalar tail of the row-2 loop, `vmulpd %xmm10, %xmm9, %xmm10` uses the wrong accumulator register when more than one row - but actually the real issue is that in `.srow2` scalar path uses `%xmm9` which is the lower 128 bits of the broadcast - this is fine, but the bigger problem is in step 3's scalar reduction: `vaddsd %xmm10, %xmm2, %xmm2` - this adds to the lower double of ymm2 which is then summed horizontally - but the vector accumulation into `%ymm2` was done earlier so mixing scalar adds into vector accumulators works.
+
+Actually, the real bug is likely in `.srow3_dot_tail` - it checks `.srow3_dot_tail` but the label `.srow3_dot_tail` is actually associated with `.srow3_dot` jumping - wait, let me look again.
+
+Looking at `.vecrow3_dot_tail` — when `r11 < 4`, it jumps to `.srow3_dot_tail`, which checks if `r13 <= rax` and jumps to `.sumrow3_dot` if so. If not, it falls through to `.srow3_dot` scalar loop. This looks correct.
+
+The bigger issue: in step 2 scalar fallback (`.srow2`), when `n < 4` we jump to `.srow2` but xmm9 was broadcast to ymm9 only - this changes xmm9's lower 64 bits? No, `vbroadcastsd` modifies the whole ymm9 including the scalar xmm9 lower bits - which should preserve the correct value.
+
+Wait — I see it now! In the row-2 scalar path, we call `vmulpd` (not `vmulsd`) on the scalar xmm values. `vmulpd %xmm10, %xmm9, %xmm10` operates on two doubles - but xmm9's upper double is also the broadcast value. So if xmm10 has garbage in upper bits, this produces wrong results.
+
+Actually the real culprit: `vbroadcastsd %xmm8, %ymm8` clobbers ymm8 but also clobbers the upper bits of ymm8 — but xmm8 was the scalar value so broadcast preserves the lower bits. But wait — in row 1's scalar path, we use `vmulpd %xmm10, %xmm8, %xmm10` — xmm8 here is after broadcast, so it has 2 copies of the scalar. `vmulpd` on the vector will handle 2 doubles: `[orig, orig] * [v1_0, v1_1]` — the scalar from vmovsd only loaded 1 double, so the upper is zero — that's OK mathematically since we only use the lower.
+
+Actually the critical bug is in step 2's phase 2a: NO — let me look at why size 13 fails but size 7 passes. 13 mod 4 = 1, 7 mod 4 = 3. In the step 2 vector loop, we handle 4 at a time, and the tail falls through to scalar. For n=13, we do 3 vector iterations (j=0,4,8) then tail at j=12 requires 1 scalar iteration. Hmm.
+
+Let me look at step 3 more carefully. When n=13: vecrow3 does 8-length chunks. j=0 (8 elements), 8-12 (r11=5, needs 4-vector + 1 scalar). vecrow3_dot_tail does 4 (j=8→12), then falls to srow3_dot_tail with j=12, r13=13. Then 1 scalar add.
+
+Oh wait — I see it now! In `.srow3_dot`, after `vaddsd %xmm10, %xmm2, %xmm2` — this adds into xmm2, but ymm2 was used for vector accumulation. The lower 64 bits of xmm2 might have been set from the vector add (the first pair of the vector). But then horizontal sum will double-count. Actually this mixing of vector and scalar accumulation is buggy!
+
+But wait — this would only bite when there's a mix of vector and scalar elements. For n=7: 7 = 4 (one vector) + 3 scalar. For n=13: 8 + 4 + 1. Both have scalar tails.
+
+Hmm let me reconsider. N=7 size passed but N=13 failed. What's different? Let me look at step 2 more carefully.
+
+For n=7 step 2:
+- Phase 2a: x += z loop handles 7 elements with scalar — fine.
+- Phase 2b: For each row i (7 rows), vector loop does 4 elements (j=0-3), then tail (j=4, 5, 6 — 3 scalar).
+
+For n=13:
+- Phase 2a: scalar loop 13 elements — fine
+- Phase 2b: For each row (13 rows), vector 4 (j=0-3), 4 (j=4-7), 4 (j=8-11), then tail at j=12 — but wait, look at the vecrow2 loop after iteration 2: `r11 = 13 - 8 = 5`, `5 >= 4`, so iteration continues. Third iteration: `j=8`, `r11 = 13-8 = 5`, `>= 4`, do vector, j becomes 12. Fourth iteration: `r11 = 13-12 = 1`, `1 < 4`, jump to .srow2_tail. .srow2_tail: `j=12 <= 13` so fall through to .srow2 scalar. .srow2 scalar: does 1 iteration, j=13, exit.
+
+But `.srow2` uses `%xmm9` — but wait, xmm9 is the lower 128 bits of ymm9, which is the broadcast! In the scalar path, `vmulpd %xmm10, %xmm9, %xmm10` uses two doubles from xmm9 (both set to the broadcast value) - but vmovsd only loaded one double into xmm10, so the upper is zero. That should be fine...
+
+Hmm wait — actually more likely the real bug is subtle and specific to sizes 4k+1. Let me look at the accumulation in step 2's scalar path again — I see it: `.srow2` — after iteration with `incq %rax` and `jg .srow2`, maybe check seems fine.
+
+Let me look at step 1 more carefully in the same scenario.
+
+Actually, looking more carefully: FAIL on n=13. Let me look for anything that's size-specific. n=13 clock 4k+1.
+
+Wait — I bet it's the horizontal sum in step 3! When scalar adds accumulate into xmm2's lower 64 bits — that's fine (it's accumulated separately), but the `vaddpd %xmm3, %ymm2, %ymm2` mixes scalar and vector info. If only scalar adds happened (like the last tail iteration), xmm2's lower 64 will be the correct sum after horizontal sum. If both vector and scalar happen, the sum is X_lower64_of_vector_first_element + scalar_accumulated, which is wrong!
+
+Wait, that's only wrong if scalar accumulates into the same lane as the vector. Let me think: `vpxor %ymm2, %ymm2, %ymm2` initializes to 0. Then vector adds accumulate into all 4 lanes. Then scalar adds `vaddsd` only affect lane 0 (lower 64 bits). So the final horizontal sum is (lane 0 + scalar_total) + lanes 1,2,3. And lane 0 already contains part of the vector sum. So lane 0 has (vector_lane_0 + scalar_total) which is CORRECT mathematically.
+
+Hmm. Then let me look at the dot product loop again... I see it now: `.vecrow3_dot_tail` for the middle chunk. Actually wait — the `.vecrow3_dot_tail` label is only reached in specific circumstances.
+
+Actually, I think I need to look more carefully. N=13, step 3:
+- j=0, ymm2=0, ymm3=0
+- vecrow3_dot loop: r11 = 13, 13>=8, do 8 elements (j=0→8). Repeat.
+- j=8, r11 = 13-8 = 5, 5<8, jump .vecrow3_dot_tail.
+- .vecrow3_dot_tail: r11 = 5 >= 4, do 4 (j=8→12). x becomes 12.
+- Fall through to .srow3_dot_tail: j=12 < 13, so fall through to .srow3_dot scalar.
+- .srow3_dot: vmovsd A[i][12], x[12], mul, vaddsd to ymm2 (lane 0)
+- j=13, exit.
+
+Wait — we never checked if ymm2 accumulation uses `vmulpd %xmm10, %xmm8, %xmm10` on broadcasts — that's step 1 or 2.
+
+Let me look at row 1 scalar... 
+
+You know what, let me just look at step 1's broadcast handling. For step 1, we do `vbroadcastsd %xmm8, %ymm8`. Then scalar path: `vmulpd %xmm10, %xmm8, %xmm10` on scalar xmm10 with broadcast xmm8 (which has [u1[i], u1[i]] in lower 128). But xmm10 is loaded with `vmovsd` so its upper double is 0. Result lower = u1[i]*v1[j], upper = u1[i]*0 = 0. Only lower is used in `vaddsd`. Should be fine.
+
+Hmm — I notice the tests outputs shown for n=13: "w: 13/13 wrong" — all of w is wrong. That means the computation of w is wrong. But x might be OK.
+
+Let me look at step 3 more carefully — for j=8-11 (4 elements via vector tail), it uses `vmovupd (%r15, %rax, 8), %ymm10` — that's 4 doubles starting at &A[i][8]. Then `vmulpd` with x[i][8] and vector adds to ymm2.
+
+But wait — that's WRONG! Look:
+```
+vmovupd (%r15, %rax, 8), %ymm10  # A[i][8..11]
+vmovupd (%rbx, %rax, 8), %ymm11  # x[8..11]
+vmulpd  %ymm10, %ymm11, %ymm10
+vaddpd  %ymm10, %ymm2, %ymm2     # ADD to same ymm2!
+```
+
+But ymm2 already had contributions from ymm2's use in the 8-element path where the first 4 goes to ymm2 and next 4 to ymm3. So both the 8-element path and the 4-element tail add to ymm2. Now ymm2 accumulates (j=0-3) + (j=8-11) + scalar j=12. And ymm3 accumulates (j=4-7). Then we add them all up. That's fine mathematically — sum = A[i,0-3]·x[0-3] + A[i,8-11]·x[8-11] + A[i,12]·x[12] + A[i,4-7]·x[4-7] = total sum.
+
+Hmm. So that's also fine — order of addition doesn't matter except for floating point precision, which tests usually tolerate.
+
+Let me look NOW at what specifically about size 13 breaks. Ah — I'm going to look at step 2 again speculatively...
+
+Oh! I see the bug now! Look at `.srow2` — `vmulpd` uses `xmm9` as if it's the scalar coefficient, but `vbroadcastsd %xmm9, %ymm9` may have replaced `xmm9` — but xmm9 has 2x the scalar due to broadcast. When multiplied as Packed Double with xmm10 (which has scalar in low, 0 in high from vmovsd), we get `(scalar*A, 0*scalar)` = correct in low end. That's fine.
+
+WAIT. I see the actual bug now. Look at step 2's phase 2b — it uses `vbroadcastsd %xmm9, %ymm9` where `xmm9` is the coefficient. But in the scalar fallback `.srow2`, it uses `vmulpd %xmm10, %xmm9` — but this is fine mathematically...
+
+Let me look elsewhere. Actually, let me focus on the real bug: maybe it IS a scalar reduction issue.
+
+Actually, looking closely at `.srow2`:
+```asm
+.srow2:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmulpd  %xmm10, %xmm9, %xmm10    # BUG!
+```
+
+`vmulpd` — this treats xmm9 and xmm10 as 2-double packed. But we want scalar multiply of the lower 64 bits only. Since vmovsd only filled lower 64 of xmm10 with data and upper 64 is 0 (from the initial register), `vmulpd` gives wrong result if xmm10 isn't already cleared.
+
+Actually wait, `vmovsd (%r15, %rax, 8), %xmm10` — in AVX, `vmovsd mem, xmm` MERGES with existing xmm10 — nope, actually `vmovsd load, xmm` zeroes out the upper bits, keeping only lower 64. So xmm10's upper 64 is 0.
+
+But then `vmulpd %xmm10, %xmm9, %xmm10` gives lower = A[i,j]*coeff, upper = 0 * coeff = 0. That's fine.
+
+OK so step 2's scalar is fine mathematically. Then step 3's scalar is fine.
+
+Let me look at step 2's INNER computation more carefully. Wait, I want to see what specifically differs. Ohh — I see it! Look at `.endxzloop` and the following phase 2b code:
+
+The `.row2` label is entered with `rdi=0` (i=0) — that's correct.
+
+Hmm, let me look at the registers used for the row 2 vector path: after broadcasting `ymm9`, we go into `.vecrow2`. This uses `r15`, `rax`, `r11`, `ymm10`, `ymm11`, `rbx`. All preserved and correct.
+
+Actually let me check register offsets on stack...
+
+After 6 pushes (48 bytes), stack has rbx,rbp,r12,r13,r14,r15 (in reverse order at offsets 0-40). Then original stack has ret addr at 48-55, then w at 56-63, x at 64-71, y at 72-79, z at 80-87.
+
+The code does:
+```
+movq    56(%rsp), %rbp          # w
+movq    64(%rsp), %rbx          # x
+movq    72(%rsp), %r12          # y
+movq    80(%rsp), %r14          # z
+```
+That looks right.
+
+Then `subq $16, %rsp`, then `vmovsd %xmm1, (%rsp)` (beta at new rsp = 0-7), `vmovsd %xmm0, 8(%rsp)` (alpha at new rsp+8 = 8-15).
+
+But wait — after subq $16, rsp is now shifted by 16. So the stack layout shifts! The old offsets 56,64,72,80 become 72,80,88,96. But we already read them INTO registers before the subq, so rbx,rbp,r12,r14 hold correct values.
+
+Then step 3 loads `vmovsd 8(%rsp), %xmm15` to get alpha. That's correct.
+
+Then at end:
+```
+addq $16, %rsp
+popq %r15... 
+```
+Correct.
+
+Hmm... let me think really carefully again. Wait — I think I found it!
+
+Look at `.srow2_tail` — this is entered from the vector loop when fewer than 4 remain. Then `cmpq %rax, %r13, jle .nextrow2` — so if any remain, fall through to scalar. But the scalar label is `.srow2` which is ABOVE `.srow2_tail` in the code. Actually let me re-read:
+
+```asm
+.vecrow2:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow2_tail
+
+    vmovupd ...
+    addq    $4, %rax
+    jmp     .vecrow2
+
+.srow2_tail:
+    cmpq    %rax, %r13
+    jle     .nextrow2
+
+.srow2:
+    vmovsd  ...
+    incq    %rax
+    cmpq    %rax, %r13
+    jg      .srow2
+
+.nextrow2:
+    incq    %rdi
+    jmp     .row2
+```
+
+OK so if n=13: after 3 vector iterations (j=0→12), `r11 = 13-12 = 1 < 4`, jump to `.srow2_tail`. r13=13 > rax=12, so fall through to `.srow2`. Do 1 scalar iteration (j=12). Then j=13, exit scalar loop. Go to .nextrow2.
+
+That's correct.
+
+WAIT — I see it now! Look at the very first part of the scalar tail check:
+
+```asm
+.vecrow2:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow2_tail
+```
+
+For n=4: initially rax=0, r11=4-0=4, not less than 4, do vector 0→4. Next iteration: r11 = 4-4 = 0 < 4, jump to tail. Tail: 4 > 4? No (13>12? actually here it's 4>4? No), `jle .nextrow2` — exit. Fine.
+
+For n=5: rax=0, r11=5, do vector 0→4. r11 = 5-4 = 1 < 4, tail. 5 - 4 = 1? r13=5 > rax=4? Yes, scalar one iteration. Then j=5, exit. Fine.
+
+Hmm the logic seems right. Let me look for errors elsewhere.
+
+Oh! I bet the bug is something entirely different. Let me look at step 2's phase 2a — x[j] += z[j]. Then step 2's phase 2b — this computes x[j] += beta * sum_i(A[i][j] * y[i]). But that's supposed to compute x = x + beta*A^T*y + z.
+
+If we do phase 2a first (x += z) and then phase 2b (x += beta*A^T*y), that's equivalent to x += z + beta*A^T*y = x + beta*A^T*y + z. Order of operations may introduce FP differences but not catastrophic errors like 76465.
+
+Actually — I want to check something else. What if the compiler of mine treats `A^T` as A-transpose and the way I computed it is wrong? x[j] += beta * sum_i A[i][j] * y[i] = beta * (A^T y)[j]. So my loop is: for each i, add beta*y[i]*A[i][j] to x[j]. That's beta * sum_i A[i][j] * y[i] = beta * (A^T y)[j]. Correct.
+
+OK let me look at step 3 more carefully. w[i] += alpha * dot(A[i], x). That's w = w + alpha*A*x. My loop: for each i, w[i] += alpha * sum_j A[i][j]*x[j]. Correct.
+
+So the algorithm looks right. What's failing for n=13?
+
+Let me very carefully look at the ".vecrow3_dot" path again:
+
+```asm
+.vecrow3_dot:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $8, %r11
+    jl      .vecrow3_dot_tail
+
+    vmovupd (%r15, %rax, 8), %ymm10           # A[i,j..j+3]
+    vmovupd (%rbx, %rax, 8), %ymm11           # x[j..j+3]
+    vmulpd  %ymm10, %ymm11, %ymm10
+    vaddpd  %ymm10, %ymm2, %ymm2
+
+    vmovupd 32(%r15, %rax, 8), %ymm12         # A[i,j+4..j+7]
+    vmovupd 32(%rbx, %rax, 8), %ymm13         # x[j+4..j+7]
+    vmulpd  %ymm12, %ymm13, %ymm12
+    vaddpd  %ymm12, %ymm3, %ymm3
+
+    addq    $8, %rax
+    jmp     .vecrow3_dot
+```
+
+For n=13:
+- First iter: r11 = 13-0 = 13 >= 8, do vectors (j=0→8). rax=8
+- Second iter: r11 = 13-8 = 5 < 8, jump to vecrow3_dot_tail
+- vecrow3_dot_tail: r11 = 5 >= 4, do vector (j=8→12). rax=12
+- fallthrough to srow3_dot_tail: rax=12 < r13=13, fallthrough to srow3_dot
+- scalar: 1 iteration (j=12), rax=13
+- exit
+
+Ok fine.
+
+Hmm wait — let me look at .srow3_dot_tail:
+```asm
+.srow3_dot_tail:
+    cmpq    %rax, %r13
+    jle     .sumrow3_dot
+
+.srow3_dot:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmovsd  (%rbx, %rax, 8), %xmm11
+    vmulsd  %xmm10, %xmm11, %xmm10
+    vaddsd  %xmm10, %xmm2, %xmm2
+
+    incq    %rax
+    cmpq    %rax, %r13
+    jg      .srow3_dot
+
+.sumrow3_dot:
+```
+
+That looks correct.
+
+Maybe I need to look at something completely different. Let me look at the alignment and stack.
+
+Actually — I wonder if the problem is that ymm10 and other registers are being used in `.vecrow2` but before the loop we might have stale data... 
+
+Actually wait, I just realized something. Let me re-read step 2's phase 2b more carefully:
+
+```asm
+    vmovsd  (%r12, %rdi, 8), %xmm9     # y[i]
+    vmulsd  %xmm15, %xmm9, %xmm9       # beta * y[i]
+    vbroadcastsd %xmm9, %ymm9
+```
+
+Wait — `vmulsd` operates on xmm9. But vmulsd only updates the lower 64 bits, keeping the upper 96 bits unchanged (these are the upper 96 bits of the OLD xmm9 value = previously y[i] region). Actually `vmulsd` in AVX zeroes out the upper bits of the dest such that output is [product, 0]. Let me verify...
+
+Actually `vmulsd %xmm-x, %xmm-y, %xmm-z` gives `xmm-z = [mul(x_low64, y_low64), 0]`. Yes, it zeroes upper bits.
+
+So `xmm9` = [beta*y[i], 0]. Then vbroadcastsd to ymm9 = [beta*y[i], beta*y[i], beta*y[i], beta*y[i]]. Good.
+
+But wait, this is inside the loop for row 2b — but `xmm15` is loaded from stack ONCE at the beginning of step 2. That's fine since x/y doesn't touch xmm15.
+
+Wait — I need to also check `xmm15` isn't clobbered during the various vmovupd operations. No — xmm15 is separate.
+
+OK let me check step 3's use of register `rbp` — rbp is used as `w` pointer. And `rbx` is `x` pointer. Both are preserved throughout.
+
+WAIT A MINUTE! Look at this!
+
+At step 3 I use `vpxor %ymm2, %ymm2, %ymm2` to zero ymm2 and ymm3. But `vpxor` operates on integer bits — that's fine for zeroing floats.
+
+Then in the reduction `vaddpd %ymm3, %ymm2, %ymm2; vextractf128 $1, %ymm2, %xmm4; vaddpd %xmm4, %xmm2, %xmm2; vunpckhpd %xmm2, %xmm2, %xmm4; vaddsd %xmm4, %xmm2, %xmm2`. That correctly sums 4 doubles to xmm2's lower 64. Good.
+
+Then `vmulsd %xmm15, %xmm2, %xmm2` — alpha * sum. Good.
+
+Then `vmovsd (%rbp, %rdi, 8), %xmm4` — w[i]. `vaddsd %xmm2, %xmm4, %xmm4` — w[i] + alpha*sum. Store back.
+
+Hmm all looks right...
+
+WAIT! I just realized: `vmovsd %xmm15, ...` — actually the issue might be `vmovsd (%rsp), %xmm15` at step 2. That's fine, xmm15 = beta.
+
+Then at step 3, `vmovsd 8(%rsp), %xmm15` — that's alpha at off 8 from rsp. Yes.
+
+I truly don't see the bug. Let me look at `.srow1` (step 1 scalar) - maybe it's incorrect when mixed with vector.
+
+Step 1 loop:
+```asm
+.row1:
+    ...
+    xorq    %rax, %rax
+
+    cmpq    $4, %r13
+    jl      .srow1
+
+.vecrow1:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow1_tail
+
+    ...vector...
+    addq    $4, %rax
+    jmp     .vecrow1
+
+.srow1_tail:
+    cmpq    %rax, %r13
+    jle     .nextrow1
+
+.srow1:
+    ...scalar...
+    incq    %rax
+    cmpq    %rax, %r13
+    jg      .srow1
+
+.nextrow1:
+    incq    %rdi
+    jmp     .row1
+```
+
+For n=13, row 1: 3 vector iterations + 1 scalar. Fine.
+
+For n=7: 1 vector + 3 scalar. Fine.
+
+Hmm.
+
+OK one thing I want to double-check: the `.srow1_tail` label follows `.vecrow1` — when `.vecrow1` jumps to `.srow1_tail`, we've already done one or more vector iterations.
+
+Oh — actually, I just realized! If n is exactly a multiple of 4 exactly, then after the last vector iteration, `r11 = 0`, which is `jl .srow1_tail` (0 < 4), goes to `.srow1_tail`, `cmpq %rax, %r13; jle .nextrow1` — `rax == r13`, so `jle` taken (since `rax <= r13` means `jle` goes to `.nextrow1`). Correct.
+
+But wait — if n = 13, rax = 12 after last vector iteration, then tail, `13 > 12`, fall through to scalar. Fine.
+
+Alright, given I can't find the bug through inspection, let me take a fresh approach and rewrite cleanly with proper compiler-less hand-optimization, being very careful about register state and use proper scalar instructions in scalar path (vmulsd, vaddsd etc.).
+
+Let me rewrite from scratch more carefully.
+
+Actually, one more thought — the `.srow1_tail` label placement is only reachable from jl. When `.vecrow1` falls through to `.srow1_tail`, that means r11 < 4. Then `cmpq %rax, %r13; jle .nextrow1` — checks if any remain. If yes, fall through to `.srow1` scalar loop.
+
+OK — I want to test the hypothesis: could it be that `vmulpd` in scalar paths is the culprit? Let me check one case:
+
+In `.srow1`, we do `vmovsd (%rcx, %rax, 8), %xmm10; vmulpd %xmm10, %xmm8, %xmm10`.
+
+`xmm8` after `vbroadcastsd %xmm8, %ymm8` is `[u1[i], u1[i]]` in lower 128 bits (with upper 128 bits of ymm8 also being u1[i] 2x, but we don't care).
+
+`vmovsd (%rcx,%rax,8), %xmm10` — loads v1[j] into lower 64 bits of xmm10, zeros upper 96 bits.
+
+`vmulpd %xmm10, %xmm8, %xmm10` — `[v1[j], 0] * [u1[i], u1[i]]` = `[u1[i]*v1[j], 0]`. Upper 128 of ymm10 is zeroed by AVX.
+
+Then `vmovsd (%r9,%rax,8), %xmm11; vmulpd %xmm11, %ymm9, %xmm11` = `[u2[i]*v2[j], 0]`.
+
+`vaddsd %xmm11, %xmm10, %xmm10` — scalar add, `[u1[i]*v1[j] + u2[i]*v2[j], 0, 0, 0]`. Fine.
+
+`vmovsd (%r15,%rax,8), %xmm12; vaddsd %xmm10, %xmm12, %xmm12; vmovsd %xmm12, (%r15,%rax,8)`. Fine.
+
+Hmm wait — `vmulpd %xmm11, %ymm9, %xmm11` — is that valid syntax? Register size mismatch when instantiating — `vmulpd` with `%ymm9` and `%xmm11` — this would be a `vcmppd` (VEX.256?) — no, `vmulpd` requires matching ER sizes. Let me check...
+
+Actually `vmulpd %xmm11, %ymm9, %xmm11` — this is invalid or VMULPD with VEX.256 form treating all as ymm? Actually GNU assembler may reject this or interpret it weirdly. In AT&T syntax, the register size is determined by the mnemonic or the register. If you write `vmulpd %xmm11, %ymm9, %xmm11`, the assembler might use 256-bit VMULPD based on `%ymm9`. But then dest register is `%xmm11` which conflicts.
+
+WAIT — that's not even in the code. Let me re-read the actual code:
+
+```asm
+.srow1:
+    # scalar fallback
+    vmovsd  (%rcx, %rax, 8), %xmm10
+    vmulpd  %xmm10, %xmm8, %xmm10
+    vmovsd  (%r9, %rax, 8), %xmm11
+    vmulpd  %xmm11, %xmm9, %xmm11
+```
+
+Hmm — `vmulpd %xmm10, %xmm8, %xmm10` — 128-bit VMULPD, operands xmm10, xmm8. But xmm8 after `vbroadcastsd %xmm8, %ymm8` has lower 128 = [u1[i], u1[i]]. Fine.
+
+Similarly `vmulpd %xmm11, %xmm9, %xmm11` — operand uses xmm9 (which after ymm broadcast has lower 128 = [u2[i], u2[i]]). Fine.
+
+OK so that's fine.
+
+Alright, I really cannot find the bug by inspection. Let me just rewrite this super cleanly with straightforward logic, being careful about everything.
+
+Actually, one final thought — the `.srow2` uses `vmulpd` on `xmm9` — but `vbroadcastsd %xmm9, %ymm9` was executed earlier. `xmm9` after broadcast has lower 128 bits all = coefficient. And `xmm10` is loaded with `vmovsd` which zeroes upper 96 bits. So `vmulpd %xmm10, %xmm9, %xmm10` gives [coeff * A, 0] correctly. Fine mathematically.
+
+But WAIT: I want to check `.srow3_dot` — it uses `vaddsd %xmm10, %xmm2, %xmm2`. But `ymm2` might have accumulated vector drops! Then on reduction, we might be double-counting? No — `vaddsd` only adds into the lower 64 bits, keeping other bits of `ymm2` unchanged. Then reduction sums all 4 lanes + scalar in lane 0. That's fine — the lane 0 of ymm2 gets both vector lane 0 terms AND scalar tail terms summed together, which is by linearity equivalent to the total.
+
+Hmm.
+
+OK, I'm going to just rewrite this with much simpler structure. Use scalar-in-scalar, use 4 x accumulator pattern, use proper double precision.
+
+Let me write a cleaner version:
+
+```asm
+.text
+.globl gemver
+.type gemver, @function
+
+gemver:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    # stack after 6 pushes (48 bytes) + 8 return = 56 bytes to first stack arg
+    movq 56(%rsp), %rbp     # w
+    movq 64(%rsp), %rbx     # x
+    movq 72(%rsp), %r12     # y
+    movq 80(%rsp), %r14     # z
+
+    movq %rdi, %r13         # n
+
+    # Save alpha, beta in xmm registers since we don't need them elsewhere
+    # Must keep them live throughout — will save on stack
+    subq $16, %rsp
+    vmovsd %xmm0, 0(%rsp)   # alpha
+    vmovsd %xmm1, 8(%rsp)   # beta
+
+    # ============= STEP 1 =============
+    # A[i][j] += u1[i]*v1[j] + u2[i]*v2[j]
+    xorq %r15, %r15         # i = 0
+.loop1_i:
+    cmpq %r13, %r15
+    jge .end1
+
+    vmovsd (%rdx, %r15, 8), %xmm8   # u1[i]
+    vmovsd (%r8, %r15, 8), %xmm9    # u2[i]
+    vbroadcastsd %xmm8, %ymm8
+    vbroadcastsd %xmm9, %ymm9
+
+    # offset = i*n
+    movq %r15, %rax
+    imulq %r13, %rax
+    leaq (%rsi, %rax, 8), %rdi      # &A[i][0]
+
+    xorq %rax, %rax                 # j = 0
+    cmpq $4, %r13
+    jl .s1
+.v1:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $4, %r11
+    jl .s1t
+
+    vmovupd (%rcx, %rax, 8), %ymm10
+    vmulpd %ymm8, %ymm10, %ymm10
+    vmovupd (%r9, %rax, 8), %ymm11
+    vmulpd %ymm9, %ymm11, %ymm11
+    vaddpd %ymm11, %ymm10, %ymm11
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vaddpd %ymm11, %ymm10, %ymm10
+    vmovupd %ymm10, (%rdi, %rax, 8)
+
+    addq $4, %rax
+    jmp .v1
+
+.s1t:
+    cmpq %rax, %r13
+    jle .next1
+.s1:
+    vmovsd (%rcx, %rax, 8), %xmm10
+    vmulsd %xmm8, %xmm10, %xmm10
+    vmovsd (%r9, %rax, 8), %xmm11
+    vmulsd %xmm9, %xmm11, %xmm11
+    vaddsd %xmm11, %xmm10, %xmm10
+    vmovsd (%rdi, %rax, 8), %xmm11
+    vaddsd %xmm10, %xmm11, %xmm11
+    vmovsd %xmm11, (%rdi, %rax, 8)
+    incq %rax
+    cmpq %rax, %r13
+    jg .s1
+.next1:
+    incq %r15
+    jmp .loop1_i
+.end1:
+    vzeroupper
+
+    # ============= STEP 2 =============
+    # x[j] += z[j] + beta * sum_i A[i][j] * y[i]
+    # Phase 2a: x[j] += z[j]
+    vmovsd 8(%rsp), %xmm15    # beta (was 8(%rsp))
+    # WAIT — beta at 8(%rsp), alpha at 0(%rsp)
+
+    xorq %rax, %rax
+.p2a:
+    cmpq %r13, %rax
+    jge .e2a
+    vmovsd (%rbx, %rax, 8), %xmm0
+    vmovsd (%r14, %rax, 8), %xmm1
+    vaddsd %xmm1, %xmm0, %xmm0
+    vmovsd %xmm0, (%rbx, %rax, 8)
+    incq %rax
+    jmp .p2a
+.e2a:
+
+    # Phase 2b: for each i: c = beta*y[i]; for j: x[j] += c*A[i][j]
+    xorq %r15, %r15
+.loop2_i:
+    cmpq %r13, %r15
+    jge .end2
+
+    vmovsd (%r12, %r15, 8), %xmm8
+    vmulsd %xmm15, %xmm8, %xmm8    # c = beta*y[i]
+    vbroadcastsd %xmm8, %ymm8
+
+    movq %r15, %rax
+    imulq %r13, %rax
+    leaq (%rsi, %rax, 8), %rdi     # &A[i][0]
+
+    xorq %rax, %rax
+    cmpq $4, %r13
+    jl .s2
+.v2:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $4, %r11
+    jl .s2t
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmulpd %ymm8, %ymm10, %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vaddpd %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+
+    addq $4, %rax
+    jmp .v2
+
+.s2t:
+    cmpq %rax, %r13
+    jle .next2
+.s2:
+    vmovsd (%rdi, %rax, 8), %xmm10
+    vmulsd %xmm8, %xmm10, %xmm10
+    vmovsd (%rbx, %rax, 8), %xmm11
+    vaddsd %xmm10, %xmm11, %xmm11
+    vmovsd %xmm11, (%rbx, %rax, 8)
+    incq %rax
+    cmpq %rax, %r13
+    jg .s2
+.next2:
+    incq %r15
+    jmp .loop2_i
+.end2:
+    vzeroupper
+
+    # ============= STEP 3 =============
+    # w[i] += alpha * sum_j A[i][j] * x[j]
+    vmovsd 0(%rsp), %xmm15   # alpha
+
+    xorq %r15, %r15
+.loop3_i:
+    cmpq %r13, %r15
+    jge .end3
+
+    movq %r15, %rax
+    imulq %r13, %rax
+    leaq (%rsi, %rax, 8), %rdi    # &A[i][0]
+
+    # dot accumulate in ymm2, plus separate scalar accumulator maybe
+    vpxor %ymm2, %ymm2, %ymm2
+    vpxor %ymm3, %ymm3, %ymm3
+
+    xorq %rax, %rax
+    cmpq $8, %r13
+    jl .s3_try4
+.v3:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $8, %r11
+    jl .v3t
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd %ymm11, %ymm10, %ymm10
+    vaddpd %ymm10, %ymm2, %ymm2
+
+    vmovupd 32(%rdi, %rax, 8), %ymm12
+    vmovupd 32(%rbx, %rax, 8), %ymm13
+    vmulpd %ymm13, %ymm12, %ymm12
+    vaddpd %ymm12, %ymm3, %ymm3
+
+    addq $8, %rax
+    jmp .v3
+
+.v3t:
+    cmpq $4, %r11
+    jl .s3t
+.s3_try4:
+    cmpq $4, %r13
+    # not quite — let me redo
+```
+
+Hmm my structure is getting confusing. Let me clean up.
+
+Let me restart cleanly:
+
+```asm
+.text
+.globl gemver
+.type gemver, @function
+
+gemver:
+    # Save callee-saved regs
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    # stack args read (after 6 pushes = 48 bytes)
+    movq 56(%rsp), %rbp    # w
+    movq 64(%rsp), %rbx    # x
+    movq 72(%rsp), %r12    # y
+    movq 80(%rsp), %r14    # z
+
+    movq %rdi, %r13        # n
+
+    # Save alphas
+    subq $16, %rsp
+    vmovsd %xmm0, 8(%rsp)    # alpha
+    vmovsd %xmm1, 0(%rsp)    # beta
+
+    # ============ STEP 1: A = A + u1 v1^T + u2 v2^T ============
+    xorq %r15, %r15        # i = 0
+.L1i:
+    cmpq %r13, %r15
+    jge .E1
+
+    # broadcast u1[i] and u2[i]
+    vmovsd (%rdx, %r15, 8), %xmm8
+    vmovsd (%r8, %r15, 8), %xmm9
+    vbroadcastsd %xmm8, %ymm8
+    vbroadcastsd %xmm9, %ymm9
+
+    # base = A + i*n*8
+    movq %r15, %rax
+    imulq %r13, %rax
+    leaq (%rsi, %rax, 8), %rdi    # &A[i]
+
+    xorq %rax, %rax        # j = 0
+.L1j_v:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $4, %r11
+    jl .L1j_s
+    vmovupd (%rcx, %rax, 8), %ymm10    # v1[j..j+3]
+    vmulpd %ymm8, %ymm10, %ymm10       # u1[i] * v1[j]
+    vmovupd (%r9, %rax, 8), %ymm11     # v2[j..j+3]
+    vmulpd %ymm9, %ymm11, %ymm11       # u2[i] * v2[j]
+    vaddpd %ymm11, %ymm10, %ymm11      # sum
+    vaddpd (%rdi, %rax, 8), %ymm11, %ymm10  # A[i][j] + sum
+    vmovupd %ymm10, (%rdi, %rax, 8)
+    addq $4, %rax
+    jmp .L1j_v
+
+.L1j_s:
+    # scalar tail, rax is next j
+    cmpq %r13, %rax
+    jge .L1next
+    vmovsd (%rcx, %rax, 8), %xmm10
+    vmulsd %xmm8, %xmm10, %xmm10
+    vmovsd (%r9, %rax, 8), %xmm11
+    vmulsd %xmm9, %xmm11, %xmm11
+    vaddsd %xmm11, %xmm10, %xmm11
+    vaddsd (%rdi, %rax, 8), %xmm11, %xmm10
+    vmovsd %xmm10, (%rdi, %rax, 8)
+    incq %rax
+    jmp .L1j_s
+.L1next:
+    incq %r15
+    jmp .L1i
+.E1:
+    vzeroupper
+
+    # ============ STEP 2: x = x + beta*A^T*y + z ============
+    # First add z to x
+    vmovsd 0(%rsp), %xmm15    # beta
+
+    xorq %rax, %rax
+.L2z:
+    cmpq %r13, %rax
+    jge .E2z
+    vmovsd (%rbx, %rax, 8), %xmm0
+    vaddsd (%r14, %rax, 8), %xmm0, %xmm0
+    vmovsd %xmm0, (%rbx, %rax, 8)
+    incq %rax
+    jmp .L2z
+.E2z:
+
+    # Then for each row i, x[j] += (beta*y[i]) * A[i][j]
+    xorq %r15, %r15
+.L2i:
+    cmpq %r13, %r15
+    jge .E2
+
+    vmovsd (%r12, %r15, 8), %xmm8
+    vmulsd %xmm15, %xmm8, %xmm8    # c = beta*y[i]
+    vbroadcastsd %xmm8, %ymm8
+
+    movq %r15, %rax
+    imulq %r13, %rax
+    leaq (%rsi, %rax, 8), %rdi     # &A[i]
+
+    xorq %rax, %rax
+.L2j_v:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $4, %r11
+    jl .L2j_s
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmulpd %ymm8, %ymm10, %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vaddpd %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+    addq $4, %rax
+    jmp .L2j_v
+
+.L2j_s:
+    cmpq %r13, %rax
+    jge .L2next
+    vmovsd (%rdi, %rax, 8), %xmm10
+    vmulsd %xmm8, %xmm10, %xmm10
+    vaddsd (%rbx, %rax, 8), %xmm10, %xmm10
+    vmovsd %xmm10, (%rbx, %rax, 8)
+    incq %rax
+    jmp .L2j_s
+.L2next:
+    incq %r15
+    jmp .L2i
+.E2:
+    vzeroupper
+
+    # ============ STEP 3: w = w + alpha * A * x ============
+
+    vmovsd 8(%rsp), %xmm15    # alpha
+
+    xorq %r15, %r15
+.L3i:
+    cmpq %r13, %r15
+    jge .E3
+
+    movq %r15, %rax
+    imulq %r13, %rax
+    leaq (%rsi, %rax, 8), %rdi    # &A[i]
+
+    vpxor %ymm2, %ymm2, %ymm2
+
+    xorq %rax, %rax
+.L3j_v8:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $8, %r11
+    jl .L3j_v4_hint
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd %ymm11, %ymm10, %ymm10
+    vaddpd %ymm10, %ymm2, %ymm2
+
+    vmovupd 32(%rdi, %rax, 8), %ymm12
+    vmovupd 32(%rbx, %rax, 8), %ymm13
+    vmulpd %ymm13, %ymm12, %ymm12
+    vaddpd %ymm12, %ymm2, %ymm2
+
+    addq $8, %rax
+    jmp .L3j_v8
+
+.L3j_v4_hint:
+    cmpq $4, %r11
+    jl .L3j_s
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd %ymm11, %ymm10, %ymm10
+    vaddpd %ymm10, %ymm2, %ymm2
+    addq $4, %rax
+
+.L3j_s:
+    cmpq %r13, %rax
+    jge .L3reduce
+    vmovsd (%rdi, %rax, 8), %xmm10
+    vmulsd (%rbx, %rax, 8), %xmm10, %xmm10
+    vaddsd %xmm10, %xmm2, %xmm2
+    incq %rax
+    jmp .L3j_s
+
+.L3reduce:
+    vextractf128 $1, %ymm2, %xmm4
+    vaddpd %xmm4, %xmm2, %xmm2
+    vunpckhpd %xmm2, %xmm2, %xmm4
+    vaddsd %xmm4, %xmm2, %xmm2
+    vmulsd %xmm15, %xmm2, %xmm2
+    vaddsd (%rbp, %r15, 8), %xmm2, %xmm2
+    vmovsd %xmm2, (%rbp, %r15, 8)
+
+    incq %r15
+    jmp .L3i
+.E3:
+    vzeroupper
+
+    addq $16, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+```
+
+Wait — I still don't see a bug in the previous answer either. Let me count through n=13 one more time on the SECOND STEP — specifically the SCALAR FALLBACK — but wait, could the bug be that the previous code fell through from the vecrow1 tail into .srow1 even when n < 4? Let me trace.
+
+For n=3 in previous code:
+- .row1: rdi=0 < 3. Broadcast. rax=0.
+- `cmpq $4, %r13; jl .srow1` — 4 > 3? → `jl` checks if `3 < 4` (i.e., stdg comparison is `4 vs 3`... wait, `cmpq $4, %r13` is `cmp 4, r13` = r13 - 4 = 3-4 = -1 → sign set. `jl .srow1` taken. Jump to scalar.
+- Scalar loop: 3 iterations, j=0→3. Done.
+
+OK for n=3 that works.
+
+For n=13 in previous code:
+- .row1: rdi=0 < 13. Broadcast. rax=0.
+- `cmpq $4, %r13; jl .srow1` — 13-4 = 9 > 0, jl not taken. Fall to vecrow1.
+- .vecrow1: r11 = 13-0 = 13 >= 4. Vector (j=0→4). Iterate.
+- r11 = 13-4 = 9 >= 4. Vector (j=4→8).
+- r11 = 13-8 = 5 >= 4. Vector (j=8→12).
+- r11 = 13-12 = 1 < 4. Jump to .srow1_tail.
+- .srow1_tail: 13 > 12 (jle not taken), fall through to .srow1.
+- .srow1: 1 scalar iteration (j=12). j=13, exit.
+
+Fine — all 13 elements processed per row.
+
+Hmm, so the logic is OK. But the test still fails for n=13 with high errors... 
+
+Let me look at `vbroadcastsd %xmm8, %ymm8` — I want to ensure this isn't picking up stale bits. Actually `vbroadcastsd %xmm8, %ymm8` — in ymm8 output is set to 4x the low 64 bits of xmm8. That's correct.
+
+Let me look for something like a miscount. Counting again...
+
+Actually — could the mistake be about where `w`, `x`, `y`, `z` are on the stack? The System V ABI: args after r9 are on the stack. Args 1-6: rdi, rsi, rdx, rcx, r8, r9. But we have 12 args (n, alpha, beta, A, u1, v1, u2, v2, w, x, y, z). Let me see the mapping:
+
+Actually floating args go in XMM registers first. Start: xmm0=alpha, xmm1=beta. Then integer: rdi=n, rsi=A, rdx=u1, rcx=v1, r8=u2, r9=v2. Then remaining stack: w, x, y, z.
+
+Wait! Let me be careful. The ABI says args are assigned positions in both integer and SSE register classes. The order is: n (int → rdi), alpha (float → xmm0), beta (float → xmm1), A (int → rsi), u1 (int → rdx), v1 (int → rcx), u2 (int → r8), v2 (int → r9), w (int → stack), x (int → stack), y (int → stack), z (int → stack).
+
+So rdi=n, xmm0=alpha, xmm1=beta, rsi=A, rdx=u1, rcx=v1, r8=u2, r9=v2. Stack: w, x, y, z. But not all 12 args use registers — some go to stack. Let me count register assignment.
+
+Standard SysV ABI categorizes each arg. Args are placed in registers in order. Arg 1 (n): int → rdi. Arg 2 (alpha): float → xmm0. Arg 3 (beta): float → xmm1. Arg 4 (A): int → rsi. Arg 5 (u1): int → rdx. Arg 6 (v1): int → rcx. Arg 7 (u2): int → r8. Arg 8 (v2): int → r9. Arg 9 (w): no int registers left, so stack. Similarly x, y, z.
+
+Wait but each class has its own register allocation! Integer class: rdi, rsi, rdx, rcx, r8, r9 (6 registers). SSE: xmm0-7 (8 registers). So we allocate independently.
+
+Args in order (int, float, int, int, int, int, int, int, int, int, int, int):
+1. n: int → rdi (1 int used)
+2. alpha: float → xmm0 (1 float used)
+3. beta: float → xmm1 (2 float used)
+4. A: int → rsi (2 int used)
+5. u1: int → rdx (3)
+6. v1: int → rcx (4)
+7. u2: int → r8 (5)
+8. v2: int → r9 (6)
+9. w: int → no more int regs → stack arg 0
+10. x: stack arg 1
+11. y: stack arg 2
+12. z: stack arg 3
+
+So on the stack (in order at 8(%rsp) at function entry before prologue): w, x, y, z at offsets 8, 16, 24, 32.
+
+After 6 pushes (48 bytes) + rsp pushed = 48 bytes of saved regs below return address. So return address is at 48(%rsp), and w at 56(%rsp), x at 64(%rsp), y at 72(%rsp), z at 80(%rsp). That matches.
+
+OK so stack offsets are correct.
+
+WAIT! Let me re-examine. Before function executes `pushq %rbx`, the stack has:
+- 0(%rsp): return address (before push)
+- 8(%rsp): w
+- 16(%rsp): x
+- 24(%rsp): y
+- 32(%rsp): z
+
+After 6 pushq's (rbx, rbp, r12, r13, r14, r15 in that order — pushing in this order):
+- rsp now points to %r15 (bottom), then %r14, %r13, %r12, %rbp, %rbx (top).
+- offset 0: %r15
+- offset 8: %r14  
+- offset 16: %r13
+- offset 24: %r12
+- offset 32: %rbp
+- offset 40: %rbx
+- offset 48: return address (was pushed by call)
+- offset 56: w
+- offset 64: x
+- offset 72: y
+- offset 80: z
+
+Yes, w at 56(%rsp) is correct.
+
+Hmm let me examine more carefully the `subq $16, %rsp` AFTER reading stack args. So after reading w,x,y,z into register, then shifting rsp down by 16 for alpha/beta. This leaves the saved registers and ret addr and stack args in their old positions (now at 64, 72, etc.). Then `vmovsd %xmm1, (%rsp)` at offset 0-7 (beta), `vmovsd %xmm0, 8(%rsp)` at 8-15 (alpha). Yes.
+
+Then at the end, `addq $16, %rsp` restores rsp. Yes.
+
+OK the fundamentals are correct. Let me look at this very carefully. Hmm.
+
+WAIT — I want to look at the STACK OFFSETS for beta/alpha picks later.
+
+At step 2: `vmovsd (%rsp), %xmm15` = beta (offset 0). ✓
+At step 3: `vmovsd 8(%rsp), %xmm15` = alpha (offset 8). ✓
+
+Ok very fine.
+
+OK let me try yet another angle: maybe the bug is in the vector PART but trickier. Let me look at step 2's inner loop .vecrow2:
+
+```asm
+.vecrow2:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow2_tail
+
+    vmovupd (%r15, %rax, 8), %ymm10 # A[i][j..j+3]
+    vmulpd  %ymm10, %ymm9, %ymm10   # coeff * A[i][j...]
+    vmovupd (%rbx, %rax, 8), %ymm11 # x[j...]
+    vaddpd  %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+
+    addq    $4, %rax
+    jmp     .vecrow2
+```
+
+Looks correct.
+
+Hmm wait actually — all of this looks correct. Let me really stare at the numeric error: 76465 for size 13. That's a huge number. If this were precision, errors would usually be tiny relative to values. This is a REAL bug causing large magnitude errors.
+
+Wait — could it be that for n=13, test fails because of buffer overrun somewhere? For example, if code processes more elements than n in one row of step 1 or 2 or 3? But my trace showed correct bounds.
+
+Actually — Hmm, `.srow3_dot` in previous code uses `vaddsd %xmm10, %xmm2, %xmm2`. If this is reached after vector accumulations into `ymm2`, the scalar add is on lane 0 only. But what if between different rows (i), the accumulator `ymm2` isn't reset? Look at previous code step 3:
+
+```asm
+    vpxor   %ymm2, %ymm2, %ymm2     # accumulator vector 1
+    vpxor   %ymm3, %ymm3, %ymm3     # accumulator vector 2
+    xorq    %rax, %rax              # j = 0
+```
+
+Yes, this is inside the row loop (`.row3`), so it's reset per row. Fine.
+
+Hmm, wait, actually let me carefully re-check the `.srow3_dot` loop in previous code. Let me trace n=13 step 3:
+
+- j=0, ymm2=0, ymm3=0.
+- `.vecrow3_dot`: r11 = 13-0 = 13 >= 8. Vector 8 (ymm2 lanes 0-3 get j=0-3, ymm3 lanes 0-3 get j=4-7). j=8.
+- `.vecrow3_dot`: r11 = 13-8 = 5 < 8. Jump to `.vecrow3_dot_tail`.
+- `.vecrow3_dot_tail`: r11 = 5, cmpq $4, r11 → `jl .srow3_dot_tail` not taken (5 >= 4). Vector 4: ymm2 lanes 0-3 get A[i][8..11] * x[8..11] added. j=12.
+- Falls through to `.srow3_dot_tail`: 13 > 12, so `jle .sumrow3_dot` not taken.
+- `.srow3_dot`: 1 iteration (j=12). ymm2 lane 0 gets A[i][12]*x[12] added. j=13.
+- End scalar. `.sumrow3_dot`: ymm2 += ymm3. Reduction gives total.
+
+Math: ymm2 lanes after full loop = [sum(j=0-3) + sum(j=8-11) + A[12]*x[12], sum(j=1-3 partial only - no, let me redo: ymm2=[d0,d1,d2,d3] initially 0, then += [A0x0, A1x1, A2x2, A3x3], then += [A8x8, A9x9, A10x10, A11x11], then scalar add puts A12x12 into lane 0 only.
+
+Result: ymm2 = [A0x0+A8x8+A12x12, A1x1+A9x9, A2x2+A10x10, A3x3+A11x11].
+ymm3 = [A4x4, A5x5, A6x6, A7x7].
+
+sum = A0x0+A8x8+A12x12+A1x1+A9x9+A2x2+A10x10+A3x3+A11x11+A4x4+A5x5+A6x6+A7x7 = total sum. Great.
+
+Looks mathematically correct.
+
+OK let me look at potential issue with load/store alignment. `vmovupd` is unaligned (up = unaligned packed double) so no alignment issue. `vaddpd (%rdi, %rax, 8), %ymm11, %ymm10` — is that valid syntax? In AT&T, `vaddpd mem, src, dst` — first operand is memory, second is reg. This should work.
+
+Hmm let me look at step 1 specifically again VERY carefully:
+
+```asm
+    # check n >= 4 for vector path
+    cmpq    $4, %r13
+    jl      .srow1
+
+.vecrow1:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow1_tail
+```
+
+Wait — the "check n >= 4" at the start is redundant because `.vecrow1` also checks r11 >= 4 = n-0 = n. If n < 4, jump to .srow1 immediately. But if n >= 4, enter vector loop, which jumps to `.srow1_tail` when r11 < 4. So either at the beginning (n < 4), scalar goes directly to `.srow1` (skipping `.srow1_tail`). Or in the middle of the loop, jump to `.srow1_tail` which checks rax < r13 before entering `.srow1`. Both lead correctly to scalar processing of the remaining elements.
+
+Hmm wait — subtle issue! If n < 4, we jump from start to `.srow1` which is the SCALAR LOOP. But at this point `rax` is 0. That's correct — start from j=0 with scalar. Good.
+
+But what if n == 0? n is at least 1 per the prompt.
+
+OK let me try yet another thing — maybe the issue is at the boundary where I did `vzeroupper` between steps. `vzeroupper` zeroes upper 128 bits of all ymm registers. If any xmm data preserved in upper 128 bits that we depend on... but we don't rely on that.
+
+Ah but wait — `vmovsd %xmm15, ...` — nope we don't store xmm15 inside the functions.
+
+WAIT — `vzeroupper` is called after step 1 and step 2. Could `vzeroupper` affect `xmm15` or our stack-saved alpha/beta? No, `vzeroupper` only zeroes the upper 128 bits of ymm registers, doesn't affect the lower 128 (xmm part).
+
+Hmm.
+
+OK, let me sharpen my analysis by thinking about what's special about n=13:
+- 13 = 12 + 1 = 3*4 + 1
+- 13 = 8 + 5 = 8 + 4 + 1 = 2*8 + 4 + 1
+- 13 is not a power of 2.
+
+vs n=7 = 4 + 3 = 1*4 + 3 (no vector for step 3's 8-path, but 4+3 for step 3's 4-path... wait 7 < 8, so step 3 goes straight to `.vecrow3_dot_tail`?
+
+Actually let me look at step 3 for n=7:
+- row3 starts: ymm2=0, ymm3=0, rax=0. `cmpq $8, %r13; jl .srow3_dot` — because 7 < 8, jump to `.srow3_dot`.
+- `.srow3_dot`: scalar loop 7 iterations.
+
+But WAIT — `.srow3_dot` is really the scalar loop that runs while j < n. But we jumped to `.srow3_dot` from the "n<8" check without entering the vector loop at all. Let me re-read that code:
+
+```asm
+    xorq    %rax, %rax              # j = 0
+
+    cmpq    $8, %r13
+    jl      .srow3_dot
+
+.vecrow3_dot:
+    ...
+```
+
+`jl .srow3_dot` jumps to the scalar loop. Great.
+
+Actually wait — `jl` on `cmpq $8, %r13` — the comparison is `r13 - 8 < 0`, i.e., `r13 < 8`. So `jl .srow3_dot` jumps if `n < 8`. Good.
+
+For n=7, this scalar loop:
+```asm
+.srow3_dot:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmovsd  (%rbx, %rax, 8), %xmm11
+    vmulsd  %xmm10, %xmm11, %xmm10
+    vaddsd  %xmm10, %xmm2, %xmm2
+
+    incq    %rax
+    cmpq    %rax, %r13
+    jg      .srow3_dot
+```
+
+This iterates j=0→7 (7 iterations). Correct.
+
+For n=13, trace:
+- ymm2=0, ymm3=0 (in row3).
+- j=0. cmpq 8, 13: 13 > 8, no jump. Vector loop:
+- .vecrow3_dot: r11 = 13-0 = 13 >= 8. Do vector 8. j=8.
+- .vecrow3_dot: r11 = 13-8 = 5 < 8. Jump to .vecrow3_dot_tail.
+- .vecrow3_dot_tail: r11 = 5 >= 4. Do vector 4. j=12. Falls through.
+- .srow3_dot_tail: 13 > 12, no jle. Falls through.
+- .srow3_dot: 1 iteration, j=13, exit.
+- .sumrow3_dot: reduction.
+
+Wait — line by line for `.srow3_dot_tail`:
+```asm
+.srow3_dot_tail:
+    cmpq    %rax, %r13
+    jle     .sumrow3_dot
+
+.srow3_dot:
+    ...
+```
+
+Yes 13 > 12 (r13 > rax), so `jle` is NOT taken (since 13 > 12 means jle is false since jle is <=). Falls through to `.srow3_dot`. Correct.
+
+Hmm one more check — but what if n == 4 exactly, step 3:
+- ymm2=0, ymm3=0. j=0.
+- cmpq 8, 4: 4 < 8. `jl .srow3_dot`. Jump to scalar.
+- `.srow3_dot` runs 4 iterations. Done.
+
+Fine.
+
+For n=8:
+- ymm2=0, ymm3=0. j=0. 8 >= 8, no jl.
+- .vecrow3_dot: r11 = 8-0 = 8 >= 8. Do vector 8. j=8.
+- .vecrow3_dot: r11 = 8-8 = 0 < 8. Jump to .vecrow3_dot_tail.
+- .vecrow3_dot_tail: r11 = 0 < 4. Jump to .srow3_dot_tail.
+- .srow3_dot_tail: 8 == 8. `jle .sumrow3_dot` taken.
+
+Great.
+
+OK, I really don't see the bug. Let me upgrade my strategy: rewrite cleanly.
+
+Actually let me look for cross-check register reuse. Step 2 uses `rdi` as `&A[i][0]` in inner loop? Let me look again at the precious code step 2 usage:
+
+```asm
+    xorq    %rdi, %rdi              # i = 0
+.row2:
+    ...
+    movq    %rdi, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %r15   # r15 = &A[i][0]
+    xorq    %rax, %rax              # j = 0
+```
+
+But rdi is being used as `i` counter. Then rax and r15 used for j pointer. OK fine.
+
+Hmm, step 3 in previous code uses `rdi` as i-value and `r15` as `&A[i][0]`. Fine.
+
+OK, I'll just rewrite completely with hopefully cleaner code. Let me also make sure to use scalar instructions in scalar paths to avoid any packed/scalar confusion.
+
+Actually let me look ONE more time at the previous code — I think there could be an issue with how `.srow2_token` is handled.
+
+```asm
+    # Loop over j
+    xorq    %rax, %rax              # j = 0
+
+    cmpq    $4, %r13
+    jl      .srow2
+
+.vecrow2:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow2_tail
+
+    vmovupd (%r15, %rax, 8), %ymm10 # A[i][j..j+3]
+    vmulpd  %ymm10, %ymm9, %ymm10   # coeff * A[i][j...]
+    vmovupd (%rbx, %rax, 8), %ymm11 # x[j...]
+    vaddpd  %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+
+    addq    $4, %rax
+    jmp     .vecrow2
+
+.srow2_tail:
+    cmpq    %rax, %r13
+    jle     .nextrow2
+
+.srow2:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmulpd  %xmm10, %xmm9, %xmm10
+    vmovsd  (%rbx, %rax, 8), %xmm11
+    vaddsd  %xmm10, %xmm11, %xmm11
+    vmovsd  %xmm11, (%rbx, %rax, 8)
+
+    incq    %rax
+    cmpq    %rax, %r13
+    jg      .srow2
+```
+
+Wait hold on!!! In the scalar `.srow2` section, I use `vmulpd %xmm10, %xmm9, %xmm10`. But `xmm9` was broadcast via `vbroadcastsd %xmm9, %ymm9`. What does `vbroadcastsd` do to `xmm9`?
+
+`vbroadcastsd %xmm-x, %ymm-y` — the source is a SINGLE DOUBLE (either from memory or from lower 64 bits of xmm register). It broadcasts to 4 doubles of ymm. The lower 128 of ymm gets two copies.
+
+But wait — `vbroadcastsd %xmm9, %ymm9` actually broadcasts the low 64 bits of xmm9 to all 4 lanes of ymm9. So ymm9 = [c, c, c, c]. Then xmm9 = [c, c]. ✓
+
+Now `vmulpd %xmm10, %xmm9, %xmm10` — packed double multiply of two 128-bit registers. xmm10 was loaded with `vmovsd` (which zeroes upper 96). So xmm10 = [A_{i,j}, 0]. Result: [c*A, 0* c] = [c*A, 0]. ✓
+
+Then `vaddsd %xmm10, %xmm11, %xmm11` where xmm11 = [x_j, 0]. Result = [x_j + c*A, ...]. ✓
+
+Then `vmovsd %xmm11, (%rbx,%rax,8)` — stores lower 64 only. ✓
+
+OK that's all correct.
+
+Alright, at this point I have to admit I can't find the bug by more inspection. Let me just carefully hand-trace the very FIRST test case size n=13 with actual numbers... no, too complex. Let me just rewrite with more care.
+
+Actually, one thing I want to check: is POSSIBLE that there's an incorrect case for `.srow3_dot_tail` — reaching it with `r11` in an inconsistent state. Let me trace n=13 step 3 more carefully:
+
+Actually wait, I realize the previous code has THIS structure at .vecrow3_dot:
+```asm
+.vecrow3_dot:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $8, %r11
+    jl      .vecrow3_dot_tail
+
+    load 8 elements
+    addq $8, %rax
+    jmp .vecrow3_dot
+
+.vecrow3_dot_tail:
+    cmpq $4, %r11
+    jl .srow3_dot_tail
+
+    load 4 elements
+    addq $4, %rax
+
+.srow3_dot_tail:
+    cmpq %rax, %r13
+    jle .sumrow3_dot
+
+.srow3_dot:
+    scalar loop
+```
+
+For n = 12:
+- .vecrow3_dot iter 1: r11 = 12, >= 8, vector 8. j=8.
+- .vecrow3_dot iter 2: r11 = 12-8 = 4, < 8. Jump to tail.
+- .vecrow3_dot_tail: r11 = 4, `cmpq $4, r11; jl` → 4-4 = 0, jl not taken (jl means <, jl on 0 is false). Do vector 4. j=12. Falls through.
+- .srow3_dot_tail: 12 == 12, `jle` taken → .sumrow3_dot.
+
+Great, 12 elements processed.
+
+For n = 13:
+- .vecrow3_dot iter 1: 13 >= 8, vector 8. j=8.
+- .vecrow3_dot iter 2: 13-8=5 < 8. Jump to tail.
+- .vecrow3_dot_tail: 5 >= 4 (`cmpq $4, 5` = 5-4 = 1, jl not taken). Vector 4. j=12. Falls through.
+- .srow3_dot_tail: 13 > 12, no le. Falls through to .srow3_dot.
+- .srow3_dot: 1 iteration, j=13.
+- Break: exit .srow3_dot.
+
+OK 13 elements processed.
+
+For n = 4:
+- `cmpq $8, %r13`, 4 < 8 → `jl .srow3_dot`. Jump to scalar.
+- .srow3_dot: 4 iterations.
+
+OK 4 elements processed.
+
+Now step 2 for n = 13:
+- Phase 2b: 13 rows. For each row:
+  - rax = 0.
+  - `cmpq $4, %r13; jl .srow2` — 13 > 4, not taken.
+  - .vecrow2 iter 1: r11 = 13, >= 4, vector 4. j=4.
+  - iter 2: r11 = 13-4 = 9, >= 4, vector 4. j=8.
+  - iter 3: r11 = 13-8 = 5, >= 4, vector 4. j=12.
+  - iter 4: r11 = 13-12 = 1, < 4. Jump to .srow2_tail.
+  - .srow2_tail: 13 > 12. Falls through.
+  - .srow2: 1 iteration, j=13.
+
+Correct.
+
+Hmm one detail I want to recheck: in previous code's `.srow1` and `.srow2`, between iterations, does `jg` correctly handle?
+
+```asm
+    incq    %rax
+    cmpq    %rax, %r13
+    jg      .srow1
+```
+
+`cmpq %rax, %r13` = `r13 - rax`, flags set based on r13 - rax. `jg` takes if result > 0, i.e., r13 > rax. Correct.
+
+Same in step 2's .srow2 and step 3's .srow3_dot. Yes.
+
+OK I really need to just write fresh. Let me write super clean code.
+
+Actually let me check ONE more thing in the previous code. At step 2:
+
+```asm
+    # Phase 2a: x[j] += z[j]
+    xorq    %rax, %rax
+.xzloop:
+    cmpq    %r13, %rax
+    jge     .endxzloop
+
+    vmovsd  (%rbx, %rax, 8), %xmm0
+    vmovsd  (%r14, %rax, 8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovsd  %xmm0, (%rbx, %rax, 8)
+
+    incq    %rax
+    jmp     .xzloop
+
+.endxzloop:
+```
+
+Hmm the initial `xorq %rax, %rax` — but `.xzloop` starts with `cmpq` immediately after. So it starts j=0 and loops.
+
+Also — WAIT. `vmovsd (%r14, %rax, 8), %xmm1` — this is `z[j]`. But we loaded `beta` into `xmm15` and we're about to overwrite `xmm0`, `xmm1`. Is `xmm15` preserved? Yes, separate. But actually this loop uses `xmm0` which... The ABI spec says xmm0-7 are caller-saved (or rather not callee-saved), so we can use any xmm register. Fine.
+
+Hmm one more — BUG CHECK: earlier in step 2 code:
+
+```asm
+    vmovsd  (%rsp), %xmm15          # xmm15 = beta
+```
+
+`(%rsp)` = offset 0 = our saved beta (after `vmovsd %xmm1, (%rsp)` where `%rsp` was shifted down by 16 for saved alpha/beta). Yes, beta at offset 0.
+
+Then at step 3:
+```asm
+    vmovsd  8(%rsp), %xmm15         # alpha
+```
+
+`8(%rsp)` = our saved alpha (after `vmovsd %xmm0, 8(%rsp)`). Yes.
+
+OK all checks pass. Let me just write a super clean version.
+
+Actually, wait. Let me look at the actual code once more and pay attention to if maybe the general structure has a bug I've been missing.
+
+Actually let me look at the SCALAR code block placement in step 1:
+
+```asm
+.vecrow1:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .srow1_tail
+
+    vmovupd (%rcx, %rax, 8), %ymm10 # v1[j..j+3]
+    vmulpd  %ymm10, %ymm8, %ymm10   # u1[i] * v1[j...]
+    vmovupd (%r9, %rax, 8), %ymm11  # v2[j..j+3]
+    vmulpd  %ymm11, %ymm9, %ymm11   # u2[i] * v2[j...]
+    vaddpd  %ymm11, %ymm10, %ymm10  # sum
+    vmovupd (%r15, %rax, 8), %ymm12 # A[i][j..j+3]
+    vaddpd  %ymm10, %ymm12, %ymm12
+    vmovupd %ymm12, (%r15, %rax, 8)
+
+    addq    $4, %rax
+    jmp     .vecrow1
+
+.srow1_tail:
+    cmpq    %rax, %r13
+    jle     .nextrow1
+
+.srow1:
+    # scalar fallback
+    vmovsd  (%rcx, %rax, 8), %xmm10
+    vmulpd  %xmm10, %xmm8, %xmm10
+    ...
+```
+
+Note: initial entry check is `cmpq $4, %r13; jl .srow1`. So if n >= 4, we enter `.vecrow1`, else we jump to `.srow1`. When jump to `.srow1` happens (n < 4), we skip `.srow1_tail` and go straight to scalar loop. Fine.
+
+But when we enter `.vecrow1` and iterate, we eventually jump to `.srow1_tail`, which checks if any remain at `.srow1` or jumps to `.nextrow1` if not.
+
+Wait — there's ONE more scenario. What if n >= 4 but n < 8 and we do ONE vector iteration? Say n=5: vector iter at j=0, then r11 = 5-4=1 < 4, jump tail. Tail: 5 > 4, do 1 scalar at j=4. Fine.
+
+OK the logic is sound.
+
+I'm going to just submit a very clean rewrite. Perhaps the bug is somewhere subtle I'm missing. Or I might have caught something: could the bug be in `.srow2`'s `vmulpd` operating on un-cleared bytes somewhere? Let me check one more...
+
+od blast it, actually wait — I think I see it! Look at the vector part of step 2:
+
+```asm
+.vecrow2:
+    ...
+    vmovupd (%r15, %rax, 8), %ymm10 # A[i][j..j+3]
+    vmulpd  %ymm10, %ymm9, %ymm10   # coeff * A[i][j...]
+    vmovupd (%rbx, %rax, 8), %ymm11 # x[j...]
+    vaddpd  %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+```
+
+Fine.
+
+BUT `.srow2` scalar:
+```asm
+.srow2:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmulpd  %xmm10, %xmm9, %xmm10
+```
+
+`xmm9` is the broadcast from `vbroadcastsd %xmm9, %ymm9`. Fine.
+
+OK it's time to move on and do a rewrite.
+
+Actually — one last check before rewriting. `xmm8` in step 2 — that's `c = beta*y[i]` broadcast to ymm8. Then in scalar code `vmulpd %xmm10, %xmm9, %xmm10` — WAIT WAIT WAIT. The previous code uses `xmm9` in scalar, not `xmm8`! Wait let me look again:
+
+```asm
+    # coeff = beta * y[i]
+    vmovsd  (%r12, %rdi, 8), %xmm9
+    vmulsd  %xmm15, %xmm9, %xmm9    # beta * y[i]
+    vbroadcastsd %xmm9, %ymm9       # broadcast
+    ...
+.srow2:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmulpd  %xmm10, %xmm9, %xmm10
+```
+
+Ah, previous code uses xmm9 throughout step 2 (as the coefficient c). OK fine.
+
+Alright let me just write it. I'll try to use the same structure but more careful.
+
+Actually let me think about this from another direction: since exactly n=13 fails, and this seems partial, maybe the issue is a subtle FP difference between vector and scalar accumulation? Like `(u1*v1 + u2*v2)` computed in vector vs scalar might give slightly different results due to ordering? But tests usually allow 1e-10 relative error.
+
+The error reported: "w: 13/13 wrong, max abs err 76465.8" — the max ABSOLUTE error is huge. So this is not a FP precision issue but a functional bug.
+
+Let me think about what would cause 13 elements all wrong... Likely the ENTIRE A matrix or x is wrong, so w would be wrong. Actually the test output says specifically "w: 13/13 wrong". Maybe for n=13 only w is wrong but A, x are correct? Or maybe the test only checks w at end?
+
+The output format "w: 13/13 wrong" probably means the w array is checked and all 13 elements are wrong. If the error is specifically in w computation and not A / x, then the bug is in step 3.
+
+Step 3's issue... Let me look ONE MORE TIME at step 3 scalar accumulation:
+
+```asm
+.srow3_dot:
+    vmovsd  (%r15, %rax, 8), %xmm10
+    vmovsd  (%rbx, %rax, 8), %xmm11
+    vmulsd  %xmm10, %xmm11, %xmm10
+    vaddsd  %xmm10, %xmm2, %xmm2
+```
+
+Hmm — `ymm2` is being accumulated via `vaddpd` in vector paths AND `vaddsd` in scalar path. This is fine as long as lane 0 of ymm2 has enough precision to hold both vector lane 0 sum + scalar tail sum.
+
+But actually `vaddsd` reads entire ymm2 (well, xmm2 which is lower 128) and writes ENTIRE xmm2 (replacing upper 128 with 0). So scalar `vaddsd %xmm10, %xmm2, %xmm2` reads ymm2's lower 128 and writes the result as lower 64 (with upper 96 zeroed for xmm, and upper 128 zeroed for ymm).
+
+Wait — `vaddsd %xmm10, %xmm2, %xmm2` in AVX writes the result to xmm2 (zero-extends to ymm2, i.e., upper 128 zeroed).
+
+OH NO, THAT'S THE BUG!!! `vaddsd` in AVX zeroes the entire upper bits! So each call to `vaddsd %xmm10, %xmm2, %xmm2` WIPES the other lanes of ymm2!
+
+Let me verify: `vaddsd src1, src2, dst` in AVX form — actually, let me look up the semantics.
+
+From Intel SDM: `VADDSD — ADD SCALAR DOUBLE-FLOATING-POINT VALUES`. VEX.LIG.F2.0F.W1 58 /r. Syntax: `vaddsd xmm2, xmm3, xmm4/m64` (3-operand).
+
+Semantics: `DEST[63:0] ← SRC1[63:0] + SRC2[63:0]; DEST[MAXVL-1:64] ← 0`.
+
+Yes! `DEST[MAXVL-1:64] ← 0` — so ymm2's bits [255:64] are all zeroed after `vaddsd`.
+
+So the SCALAR additions in step 3 (and step 2) apparently WIPE the upper bits of the vector accumulate registers!
+
+Let me confirm the behavior of `vaddsd` AVX form for a 3-operand encoding:
+- Legacy SSE: `ADDSD xmm1, xmm2/m64` — DEST[63:0] = DEST + SRC. DEST[127:64] unchanged (or zeroed in legacy? no, unchanged).
+- VEX-encoded `VADDSD xmm1, xmm2, xmm3/m64` — DEST[63:0] = SRC1 + SRC2. DEST[VLMAX-1:64] = 0.
+
+Yes, AVX scalar instructions zero upper bits (they don't merge like movsd does in legacy form).
+
+BUT — `vmovsd (%mem), %xmm2` (load) — this merges with existing xmm2? Let me check.
+
+`VMOVSD xmm1, m64` — load form. `DEST[63:0] ← SRC[63:0]; DEST[VLMAX-1:64] ← 0`. So loading via vmovsd zeroes upper bits.
+
+`VMOVSD m64, xmm1` (store) — stores low 64 bits.
+
+`VMOVSD xmm1, xmm2, xmm3` (reg-reg move) — DEST[63:0] = SRC2[63:0]; DEST[VLMAX-1:64] = SRC1[VLMAX-1:64] (merge). Different from load.
+
+OK so the BUG in the previous code: in `.srow3_dot`, using `vaddsd %xmm10, %xmm2, %xmm2` repeatedly. But the FIRST scalar add zeroes the ymm2's upper lanes (which had accumulated vector data). Subsequent scalar adds continue on the lower scalar only.
+
+WAIT but for n=13, ONE scalar add happens (j=12). Let me trace:
+- Before scalar, ymm2 = [A0x0+A8x8, A1x1+A9x9, A2x2+A10x10, A3x3+A11x11].
+- Before scalar, ymm3 = [A4x4, A5x5, A6x6, A7x7].
+- Scalar `vaddsd %xmm10, %ymm2, %xmm2` (well, typo, is it ymm2 or xmm2 in code? Let me check.)
+
+Looking at the code:
+```
+vaddsd  %xmm10, %xmm2, %xmm2
+```
+
+Actually the register name is `xmm2` here — but in AVX encoding, this is the VEX-encoded `vaddsd` with 128-bit register names, but the operation zeroes ALL of ymm2's upper bits beyond 64.
+
+So after scalar add: ymm2 = [A0x0+A8x8+A12x12, 0, 0, 0] (upper all zeroed).
+
+Then `.sumrow3_dot`:
+```
+vaddpd  %ymm3, %ymm2, %ymm2         # ymm2 = ymm2 + ymm3
+```
+= [A0x0+A8x8+A12x12 + A4x4, 0 + A5x5, 0 + A6x6, 0 + A7x7]
+= [A0x0+A8x8+A12x12+A4x4, A5x5, A6x6, A7x7]
+
+Then sum of 4 lanes = A0x0+A8x8+A12x12+A4x4+A5x5+A6x6+A7x7. Missing A1x1, A2x2, A3x3, A9x9, A10x10, A11x11.
+
+Big error! Yes! That's the bug!
+
+For n=7:
+- vecrow3_dot_tail always (since 7 < 8). Actually let me re-trace. `cmpq $8, %r13; jl .srow3_dot` — n=7 < 8, jump to scalar. ymm2 stays 0. Scalar codes 7 iterations. Each `vaddsd` zeroes ymm2's upper bits, but we only use lower 64 which accumulates correctly. Reduction: `vaddpd %ymm3, %ymm2` (ymm3=0) → ymm2 unchanged. Reduction gives lower 64 (correct). So n=7 works!
+
+For n=13, we do both vector and scalar mixing → bug.
+
+For n=120: 120 = 15*8, so all pure vector, no scalar? Let me check. j=0: 8, j=8: 8, ..., j=112: 8. After 15 iterations j=120. Check r11 = 120-112 = 8, >= 8, do vector. j=120. Next iter: r11 = 0 < 8, jump to .vecrow3_dot_tail. r11 = 0 < 4, jump to .srow3_dot_tail. 120 == 120, jle to sum. No scalar. So NO SCALAR runs → works.
+
+For n=1: cmpq $8, 1: 1 < 8, jump to .srow3_dot. Scalar only. Each scalar: adds to ymm2 lower 64 and zeroes upper (but upper was zero). Sum works. Passes (test shows size 1 passes).
+
+YES! That's the bug! The `vaddsd` rendering with `ymm2` implicit is wiping lanes.
+
+Same issue probably exists in step 2's `.srow2`:
+```
+vmovsd  (%r15, %rax, 8), %xmm10
+vmulpd  %xmm10, %xmm9, %xmm10
+vmovsd  (%rbx, %rax, 8), %xmm11
+vaddsd  %xmm10, %xmm11, %xmm11
+vmovsd  %xmm11, (%rbx, %rax, 8)
+```
+
+But here, scalar path doesn't need to preserve upper bits because vector operations have already STORED their results to memory. Scalar path writes back individually. So this is safe.
+
+Similarly, step 1's scalar path is safe.
+
+Step 3's scalar `vaddsd` IS buggy because it interacts with vector accumulators in ymm2.
+
+So the bug is:
+- In step 3 scalar tail, `vaddsd %xmm10, %xmm2, %xmm2` zeroes ymm2's upper bits.
+
+To fix: use a separate scalar accumulator register (xmm) and combine at the end. Or use legacy SSE add (which doesn't zero upper). Or handle it differently.
+
+Simplest fix: use `xmm5` (or another register) as the scalar accumulator. At reduction, add it to the vector horizontal sum.
+
+Let me redesign step 3:
+- Vector accumulators: ymm2 (accumulates 4-element chunks).
+- Scalar accumulator: xmm5 (accumulates doubles for tail).
+- Horizontal sum: hsum(ymm2) + xmm5(0).
+
+Actually simpler: use TWO ymm accumulators (for vector) and one xmm (for scalar tail). Add them at reduction.
+
+Alternatively, just don't mix — clear out the upper bits issue by accumulating scalar into a separate register.
+
+Let me rewrite now.
+
+Actually, another approach: use `vaddsd` only after all vector operations are done, and accumulate scalar into a separate ymm that's zeroed. Or use 4 separate scalar accumulators. Simplest: separate scalar accumulator.
+
+Alright, let me write the fix:
+
+```asm
+    vpxor   %ymm2, %ymm2, %ymm2
+    vpxor   %ymm3, %ymm3, %ymm3
+    vpxor   %ymm4, %ymm4, %ymm4    # SCALAR accumulator (in lane 0)
+
+    # Accumulate scalar tail into xmm4 (lane 0 only)
+    ...
+    # Reduction:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vaddpd  %ymm4, %ymm2, %ymm2    # includes scalar adds in lane 0
+    # now horizontal sum of ymm2
+```
+
+Actually cleaner — since scalar tail uses same lane 0, we can accumulate in `ymm4` lane 0 using `vaddsd`. But `vaddsd` still zeroes upper bits of `ymm4` on every call... but that's fine since `ymm4` was zeroed initially and only lane 0 is used.
+
+Wait — but `vaddsd %xmm10, %xmm4, %xmm4` zeroes ymm4's upper lanes. After first call they're zero. After subsequent calls they're still zero. Fine — only lane 0 has meaningful data.
+
+Then at reduction, `vaddpd %ymm4, %ymm2, %ymm2` adds 0 from ymm4's lanes 1-3 and scalar total to lane 0 of ymm2. Correct.
+
+So fix is: use different register for scalar accumulation (don't clobber vector accumulators with scalar vaddsd).
+
+Let me rewrite:
+
+```asm
+    # ymm2, ymm3: vector accumulators (from all 4-lane chunks)
+    # ymm4: scalar accumulator (lane 0 only, upper lanes 0)
+
+    vpxor %ymm2, %ymm2, %ymm2
+    vpxor %ymm3, %ymm3, %ymm3
+    vpxor %ymm4, %ymm4, %ymm4
+    xorq %rax, %rax
+
+.L3j_v8:
+    movq %r13, %r11
+    subq %rax, %r11
+    cmpq $8, %r11
+    jl .L3j_v4_hint
+    # vector 8
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd %ymm11, %ymm10, %ymm10
+    vaddpd %ymm10, %ymm2, %ymm2
+    vmovupd 32(%rdi, %rax, 8), %ymm12
+    vmovupd 32(%rbx, %rax, 8), %ymm13
+    vmulpd %ymm13, %ymm12, %ymm12
+    vaddpd %ymm12, %ymm3, %ymm3
+    addq $8, %rax
+    jmp .L3j_v8
+
+.L3j_v4_hint:
+    cmpq $4, %r11
+    jl .L3j_s
+    # vector 4
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd %ymm11, %ymm10, %ymm10
+    vaddpd %ymm10, %ymm2, %ymm2
+    addq $4, %rax
+
+.L3j_s:
+    cmpq %r13, %rax
+    jge .L3reduce
+    # scalar
+    vmovsd (%rdi, %rax, 8), %xmm10
+    vmulsd (%rbx, %rax, 8), %xmm10, %xmm10
+    vaddsd %xmm10, %xmm4, %xmm4
+    incq %rax
+    jmp .L3j_s
+
+.L3reduce:
+    vaddpd %ymm3, %ymm2, %ymm2
+    vaddpd %ymm4, %ymm2, %ymm2
+    # horizontal sum of ymm2
+    vextractf128 $1, %ymm2, %xmm5
+    vaddpd %xmm5, %xmm2, %xmm2
+    vunpckhpd %xmm2, %xmm2, %xmm5
+    vaddsd %xmm5, %xmm2, %xmm2
+    # alpha * sum
+    vmulsd %xmm15, %xmm2, %xmm2
+    # w[i] += ...
+    vaddsd (%rbp, %r15, 8), %xmm2, %xmm2
+    vmovsd %xmm2, (%rbp, %r15, 8)
+```
+
+Wait — `vaddsd %xmm5, %xmm2, %xmm2` also zeroes upper bits of ymm2, but at this point we only care about lower 64. Fine.
+
+Now let me write the complete clean solution with the fix.
+
+Also — one more concern: `vaddsd %xmm10, %xmm11, %xmm11` in step 2's scalar — that overwrites ymm11 (all upper zeroed). But we don't reuse ymm11 anywhere else — each iteration reloads. Fine.
+
+Same for step 1's scalar — after `vaddsd ... %xmm12, %xmm12`, ymm12's upper bits are zeroed. But we don't reuse. Fine.
+
+OK let me write out the full clean answer now.
+
+Actually — I realize step 1's scalar path might also have this issue if I'm not careful. Let me verify step 1's scalar path in previous code: each vmovsd+vaddsd+vmovsd is self-contained per iteration. No accumulation across loop iterations. So safe.
+
+Step 2's scalar path: `vmovsd A[i][j], vaddsd x[j], vmovsd` — self-contained. Safe.
+
+Step 3's scalar path: `vaddsd` accumulates into ymm2. BUG!
+
+OK writing the fix now. Let me also fix the layout — the existing code is correct for stack offsets, non-scalar-accum issues. Just need to change step 3 to use separate scalar accumulator.
+
+Actually, given I can't find any other issue, let me just include the fix carefully and also rewrite step 3 with this fix.
+
+Actually, having found the bug, let me just do a full rewrite to make sure everything is right.
+
+Final design:
+- Step 1: A[i][j] += u1[i]*v1[j] + u2[i]*v2[j]
+- Step 2: x += z; then for each i: c = beta*y[i]; x[j] += c*A[i][j]
+- Step 3: w[i] += alpha * ao[j] = alpha * sum_j A[i][j] * x[j]
+
+For step 3's accumulation: separate scalar accumulator.
+
+Let me also ensure stack offsets are correct and use clean register usage.
+
+Let me write out the final answer now:
+
+```asm
+.text
+.globl gemver
+.type gemver, @function
+
+gemver:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    movq    56(%rsp), %rbp        # w
+    movq    64(%rsp), %rbx        # x
+    movq    72(%rsp), %r12        # y
+    movq    80(%rsp), %r14        # z
+
+    movq    %rdi, %r13            # n
+
+    subq    $16, %rsp
+    vmovsd  %xmm0, 8(%rsp)        # alpha
+    vmovsd  %xmm1, 0(%rsp)        # beta
+
+    # ------- STEP 1: A = A + u1 v1^T + u2 v2^T -------
+    xorq    %r15, %r15            # i = 0
+.L1i:
+    cmpq    %r13, %r15
+    jge     .E1i
+
+    vmovsd  (%rdx, %r15, 8), %xmm8
+    vmovsd  (%r8, %r15, 8), %xmm9
+    vbroadcastsd %xmm8, %ymm8
+    vbroadcastsd %xmm9, %ymm9
+
+    movq    %r15, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %rdi   # &A[i][0]
+
+    xorq    %rax, %rax
+.L1j_v:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .L1j_s
+
+    vmovupd (%rcx, %rax, 8), %ymm10
+    vmulpd  %ymm8, %ymm10, %ymm10
+    vmovupd (%r9, %rax, 8), %ymm11
+    vmulpd  %ymm9, %ymm11, %ymm11
+    vaddpd  %ymm11, %ymm10, %ymm11
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vaddpd  %ymm11, %ymm10, %ymm10
+    vmovupd %ymm10, (%rdi, %rax, 8)
+
+    addq    $4, %rax
+    jmp     .L1j_v
+
+.L1j_s:
+    cmpq    %r13, %rax
+    jge     .L1i_next
+
+    vmovsd  (%rcx, %rax, 8), %xmm10
+    vmulsd  %xmm8, %xmm10, %xmm10
+    vmovsd  (%r9, %rax, 8), %xmm11
+    vmulsd  %xmm9, %xmm11, %xmm11
+    vaddsd  %xmm11, %xmm10, %xmm11
+    vmovsd  (%rdi, %rax, 8), %xmm10
+    vaddsd  %xmm11, %xmm10, %xmm10
+    vmovsd  %xmm10, (%rdi, %rax, 8)
+    incq    %rax
+    jmp     .L1j_s
+
+.L1i_next:
+    incq    %r15
+    jmp     .L1i
+.E1i:
+    vzeroupper
+
+    # ------- STEP 2: x = x + beta A^T y + z -------
+    # First add z
+    xorq    %rax, %rax
+.L2z:
+    cmpq    %r13, %rax
+    jge     .E2z
+    vmovsd  (%rbx, %rax, 8), %xmm0
+    vmovsd  (%r14, %rax, 8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovsd  %xmm0, (%rbx, %rax, 8)
+    incq    %rax
+    jmp     .L2z
+.E2z:
+
+    vmovsd  0(%rsp), %xmm15        # beta
+
+    xorq    %r15, %r15            # i = 0
+.L2i:
+    cmpq    %r13, %r15
+    jge     .E2i
+
+    vmovsd  (%r12, %r15, 8), %xmm8
+    vmulsd  %xmm15, %xmm8, %xmm8   # c = beta*y[i]
+    vbroadcastsd %xmm8, %ymm8
+
+    movq    %r15, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %rdi
+
+    xorq    %rax, %rax
+.L2j_v:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .L2j_s
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmulpd  %ymm8, %ymm10, %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vaddpd  %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+    addq    $4, %rax
+    jmp     .L2j_v
+
+.L2j_s:
+    cmpq    %r13, %rax
+    jge     .L2i_next
+
+    vmovsd  (%rdi, %rax, 8), %xmm10
+    vmulsd  %xmm8, %xmm10, %xmm10
+    vmovsd  (%rbx, %rax, 8), %xmm11
+    vaddsd  %xmm10, %xmm11, %xmm11
+    vmovsd  %xmm11, (%rbx, %rax, 8)
+    incq    %rax
+    jmp     .L2j_s
+
+.L2i_next:
+    incq    %r15
+    jmp     .L2i
+.E2i:
+    vzeroupper
+
+    # ------- STEP 3: w = w + alpha A x -------
+    vmovsd  8(%rsp), %xmm15        # alpha
+
+    xorq    %r15, %r15            # i = 0
+.L3i:
+    cmpq    %r13, %r15
+    jge     .E3i
+
+    movq    %r15, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %rdi   # &A[i][0]
+
+    vpxor   %ymm2, %ymm2, %ymm2    # vector acc
+    vpxor   %ymm3, %ymm3, %ymm3
+    vpxor   %ymm4, %ymm4, %ymm4    # scalar acc (lane 0)
+
+    xorq    %rax, %rax              # j = 0
+
+.L3j_v8:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $8, %r11
+    jl      .L3j_v4
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd  %ymm11, %ymm10, %ymm10
+    vaddpd  %ymm10, %ymm2, %ymm2
+
+    vmovupd 32(%rdi, %rax, 8), %ymm12
+    vmovupd 32(%rbx, %rax, 8), %ymm13
+    vmulpd  %ymm13, %ymm12, %ymm12
+    vaddpd  %ymm12, %ymm3, %ymm3
+
+    addq    $8, %rax
+    jmp     .L3j_v8
+
+.L3j_v4:
+    cmpq    $4, %r11
+    jl      .L3j_s
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd  %ymm11, %ymm10, %ymm10
+    vaddpd  %ymm10, %ymm2, %ymm2
+    addq    $4, %rax
+
+.L3j_s:
+    cmpq    %r13, %rax
+    jge     .L3reduce
+
+    vmovsd  (%rdi, %rax, 8), %xmm10
+    vmulsd  (%rbx, %rax, 8), %xmm10, %xmm10
+    vaddsd  %xmm10, %xmm4, %xmm4
+    incq    %rax
+    jmp     .L3j_s
+
+.L3reduce:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vaddpd  %ymm4, %ymm2, %ymm2
+
+    vextractf128 $1, %ymm2, %xmm5
+    vaddpd  %xmm5, %xmm2, %xmm2
+    vunpckhpd %xmm2, %xmm2, %xmm5
+    vaddsd  %xmm5, %xmm2, %xmm2
+
+    vmulsd  %xmm15, %xmm2, %xmm2   # alpha * sum
+    vaddsd  (%rbp, %r15, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%rbp, %r15, 8)
+
+    incq    %r15
+    jmp     .L3i
+.E3i:
+    vzeroupper
+
+    addq    $16, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+```
+
+Wait — I want to double-check `vmulsd (%rbx, %rax, 8), %xmm10, %xmm10` — this uses a memory operand. In AT&T syntax, `vmulsd mem, src, dst` — is the order right? In AT&T, source is left, dest is right. So `vmulsd (%rbx,%rax,8), %xmm10, %xmm10` means `%xmm10 = %xmm10 * mem` (dest = dst operand, sources are mem and xmm10). It should be correct.
+
+Actually `vmulsd` has form `vmulsd xmm1, xmm2, xmm3/m64` in Intel syntax. In AT&T, we'd write `vmulsd src1, src2, dst` where AT&T reverses Intel. Intel: `vmulsd xmm_dst, xmm_src1, src2` — no wait let me be careful. Intel syntax is `VADDSD xmm1, xmm2, xmm3/m64` (destination operand 1, source 1 operand 2, source 2 operand 3).
+
+In AT&T: `vaddsd %xmm3, %xmm2, %xmm1` or `vaddsd (%mem), %xmm2, %xmm1` (reversed). So my line `vmulsd (%rbx, %rax, 8), %xmm10, %xmm10` = Intel `vmulsd xmm10, xmm10, m64`. Correct.
+
+OK let me verify vaddsd, vmulpd etc. — in AT&T, the destination is RIGHTMOST.
+
+`vaddsd %xmm11, %xmm10, %xmm11`: xmm11 = xmm11 + xmm10. Or actually sources swapped, result in xmm11. Correct.
+
+`vmulpd %ymm8, %ymm10, %ymm10`: ymm10 = ymm10 * ymm8. Correct.
+
+`vaddpd %ymm11, %ymm10, %ymm10`: ymm10 = ymm10 + ymm11. Actually this is ymm10 = ymm10_added_from_before + ymm11. OK.
+
+Alright, the rewrite looks fine. Let me just check that all AT&T format is proper.
+
+One thing I want to verify — `vmulsd (%rbx, %rax, 8), %xmm10, %xmm10` — this is a 3-operand `vmulsd` with memory source. Format should be `vmulsd m64, xmm, xmm`. AT&T: `vmulsd (mem), %xmm_src, %xmm_dst`. Yes.
+
+Alright, I think the answer above is correct. Let me finalize it.
+
+Actually one thing I want to also verify — `vbroadcastsd %xmm8, %ymm8` — source can be xmm register? In SDM, `VBROADCASTSD ymm1, xmm2/m64` (VEX.256.F2.0F.W1 19 /r). Yes, source is either mem or xmm reg. OK.
+
+Also `vextractf128 $1, %ymm2, %xmm5` — this is AVX, valid in VEX.256. Yes.
+
+Also `vunpckhpd %xmm2, %xmm2, %xmm5` — 128-bit AVX. Fine.
+
+Alright, done. Let me commit to my solution.
+
+Also, do I even need vzeroupper? Not required but good for performance. Let me include.
+
+Actually one final concern: `vbroadcastsd %xmm8, %ymm8` — in AT&T, source is left, dest is right. So destination is ymm8, source is xmm8's low 64 bits. Even though both use `%8` register index, the ymm vs xmm distinction determines the actual operation. ✓
+
+Actually one more: VBROADCASTSD instruction with SSE as source but VEX.256 encoding — the mnemonic `vbroadcastsd` with these source/dest forms is unambiguous (ymm dest → VEX.256). Good.
+
+Final answer below.Looking at the failing test cases (n=7 works, n=13 fails, n=120 works), the pattern points to a bug in the *mixing* of vector and scalar paths in step 3 for the dot product.
+
+The bug: `vaddsd %xmm10, %xmm2, %xmm2` zeros out `ymm2`'s upper bits (bits [255:64] = 0). When step 3's scalar tail runs *after* vector accumulation into `ymm2`, that scalar `vaddsd` wipes all the vector-lane results accumulated in `ymm2`. For n=13, we do 12 elements via vector (8+4) and 1 via scalar → the scalar add destroys lanes 1–3 of `ymm2`. For n=7 (all scalar) or n=120 (all vector), the bug doesn't manifest.
+
+The fix: accumulate scalar tail terms into a *separate* accumulator (`ymm4`) and only combine it with the vector accumulators at reduction time.
+
+```asm
+.text
+.globl gemver
+.type gemver, @function
+
+gemver:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    movq    56(%rsp), %rbp          # w
+    movq    64(%rsp), %rbx          # x
+    movq    72(%rsp), %r12          # y
+    movq    80(%rsp), %r14          # z
+
+    movq    %rdi, %r13              # n
+
+    subq    $16, %rsp
+    vmovsd  %xmm0, 8(%rsp)          # alpha
+    vmovsd  %xmm1, 0(%rsp)          # beta
+
+    # ============= STEP 1: A = A + u1 v1^T + u2 v2^T =============
+    xorq    %r15, %r15              # i = 0
+.L1i:
+    cmpq    %r13, %r15
+    jge     .E1i
+
+    vmovsd  (%rdx, %r15, 8), %xmm8
+    vmovsd  (%r8, %r15, 8), %xmm9
+    vbroadcastsd %xmm8, %ymm8
+    vbroadcastsd %xmm9, %ymm9
+
+    movq    %r15, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %rdi   # &A[i][0]
+
+    xorq    %rax, %rax              # j = 0
+.L1j_v:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .L1j_s
+
+    vmovupd (%rcx, %rax, 8), %ymm10
+    vmulpd  %ymm8, %ymm10, %ymm10
+    vmovupd (%r9, %rax, 8), %ymm11
+    vmulpd  %ymm9, %ymm11, %ymm11
+    vaddpd  %ymm11, %ymm10, %ymm11
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vaddpd  %ymm11, %ymm10, %ymm10
+    vmovupd %ymm10, (%rdi, %rax, 8)
+
+    addq    $4, %rax
+    jmp     .L1j_v
+
+.L1j_s:
+    cmpq    %r13, %rax
+    jge     .L1i_next
+
+    vmovsd  (%rcx, %rax, 8), %xmm10
+    vmulsd  %xmm8, %xmm10, %xmm10
+    vmovsd  (%r9, %rax, 8), %xmm11
+    vmulsd  %xmm9, %xmm11, %xmm11
+    vaddsd  %xmm11, %xmm10, %xmm11
+    vmovsd  (%rdi, %rax, 8), %xmm10
+    vaddsd  %xmm11, %xmm10, %xmm10
+    vmovsd  %xmm10, (%rdi, %rax, 8)
+    incq    %rax
+    jmp     .L1j_s
+
+.L1i_next:
+    incq    %r15
+    jmp     .L1i
+.E1i:
+    vzeroupper
+
+    # ============= STEP 2: x = x + beta*A^T*y + z =============
+    xorq    %rax, %rax
+.L2z:
+    cmpq    %r13, %rax
+    jge     .E2z
+    vmovsd  (%rbx, %rax, 8), %xmm0
+    vmovsd  (%r14, %rax, 8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovsd  %xmm0, (%rbx, %rax, 8)
+    incq    %rax
+    jmp     .L2z
+.E2z:
+
+    vmovsd  0(%rsp), %xmm15         # beta
+
+    xorq    %r15, %r15
+.L2i:
+    cmpq    %r13, %r15
+    jge     .E2i
+
+    vmovsd  (%r12, %r15, 8), %xmm8
+    vmulsd  %xmm15, %xmm8, %xmm8    # c = beta*y[i]
+    vbroadcastsd %xmm8, %ymm8
+
+    movq    %r15, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %rdi
+
+    xorq    %rax, %rax
+.L2j_v:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $4, %r11
+    jl      .L2j_s
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmulpd  %ymm8, %ymm10, %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vaddpd  %ymm10, %ymm11, %ymm11
+    vmovupd %ymm11, (%rbx, %rax, 8)
+    addq    $4, %rax
+    jmp     .L2j_v
+
+.L2j_s:
+    cmpq    %r13, %rax
+    jge     .L2i_next
+
+    vmovsd  (%rdi, %rax, 8), %xmm10
+    vmulsd  %xmm8, %xmm10, %xmm10
+    vmovsd  (%rbx, %rax, 8), %xmm11
+    vaddsd  %xmm10, %xmm11, %xmm11
+    vmovsd  %xmm11, (%rbx, %rax, 8)
+    incq    %rax
+    jmp     .L2j_s
+
+.L2i_next:
+    incq    %r15
+    jmp     .L2i
+.E2i:
+    vzeroupper
+
+    # ============= STEP 3: w = w + alpha * A * x =============
+    vmovsd  8(%rsp), %xmm15         # alpha
+
+    xorq    %r15, %r15
+.L3i:
+    cmpq    %r13, %r15
+    jge     .E3i
+
+    movq    %r15, %rax
+    imulq   %r13, %rax
+    leaq    (%rsi, %rax, 8), %rdi   # &A[i][0]
+
+    vpxor   %ymm2, %ymm2, %ymm2    # vector accumulator 1
+    vpxor   %ymm3, %ymm3, %ymm3    # vector accumulator 2
+    vpxor   %ymm4, %ymm4, %ymm4    # scalar accumulator (lane 0 only)
+
+    xorq    %rax, %rax
+.L3j_v8:
+    movq    %r13, %r11
+    subq    %rax, %r11
+    cmpq    $8, %r11
+    jl      .L3j_v4
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd  %ymm11, %ymm10, %ymm10
+    vaddpd  %ymm10, %ymm2, %ymm2
+
+    vmovupd 32(%rdi, %rax, 8), %ymm12
+    vmovupd 32(%rbx, %rax, 8), %ymm13
+    vmulpd  %ymm13, %ymm12, %ymm12
+    vaddpd  %ymm12, %ymm3, %ymm3
+
+    addq    $8, %rax
+    jmp     .L3j_v8
+
+.L3j_v4:
+    cmpq    $4, %r11
+    jl      .L3j_s
+
+    vmovupd (%rdi, %rax, 8), %ymm10
+    vmovupd (%rbx, %rax, 8), %ymm11
+    vmulpd  %ymm11, %ymm10, %ymm10
+    vaddpd  %ymm10, %ymm2, %ymm2
+    addq    $4, %rax
+
+.L3j_s:
+    cmpq    %r13, %rax
+    jge     .L3reduce
+
+    vmovsd  (%rdi, %rax, 8), %xmm10
+    vmulsd  (%rbx, %rax, 8), %xmm10, %xmm10
+    vaddsd  %xmm10, %xmm4, %xmm4
+    incq    %rax
+    jmp     .L3j_s
+
+.L3reduce:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vaddpd  %ymm4, %ymm2, %ymm2
+
+    vextractf128 $1, %ymm2, %xmm5
+    vaddpd  %xmm5, %xmm2, %xmm2
+    vunpckhpd %xmm2, %xmm2, %xmm5
+    vaddsd  %xmm5, %xmm2, %xmm2
+
+    vmulsd  %xmm15, %xmm2, %xmm2   # alpha * sum
+    vaddsd  (%rbp, %r15, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%rbp, %r15, 8)
+
+    incq    %r15
+    jmp     .L3i
+.E3i:
+    vzeroupper
+
+    addq    $16, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+```

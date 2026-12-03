@@ -1,0 +1,725 @@
+```asm
+# GNU as AT&T syntax, x86-64, System V: sort8(long n, long *a)
+# Sorts each block of 8 consecutive 64-bit signed elements of a in place.
+# Strategy: unroll over groups of 4 blocks (each of 8 elements) when r12 is
+# advanced by 4 blocks per iteration to simplify loop control, and inside use
+# a small comparison network on AVX2 registers using vperm2i128/vpermq for
+# lanes and vpminsq/vpmaxsq for comparison (signed 64-bit).
+
+.text
+.globl sort8
+.type sort8,@function
+
+sort8:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    movq %rsi, %r12          # base pointer
+    movq %rdi, %r13          # n
+    testq %r13, %r13
+    jle .Ldone
+    leaq (%r12, %r13, 8), %r14   # end pointer
+
+.Lgroup_loop:
+    # Process 4 blocks of 8 elements at a time (if available), else 1.
+    movq %r14, %rax
+    subq %r12, %rax
+    cmpq $256, %rax          # 4 blocks * 8 * 8 = 256 bytes
+    jl .Lsmall_tail
+
+    # Load 4 blocks: block i at (r12 + i*64)
+    vmovdqu (%r12), %ymm0
+    vmovdqu 32(%r12), %ymm1
+    vmovdqu 64(%r12), %ymm2
+    vmovdqu 96(%r12), %ymm3
+    vmovdqu 128(%r12), %ymm4
+    vmovdqu 160(%r12), %ymm5
+    vmovdqu 192(%r12), %ymm6
+    vmovdqu 224(%r12), %ymm7
+
+    call .Lsort8_block       # helper sorts ymm0/ymm1 in place (8 elements)
+    # Save block0 sorted to memory and continue with next blocks...
+    # Simpler: use inline helper that sorts a single block from memory.
+
+    # Instead of this complexity, use straightforward 1-block-at-a-time loop:
+    addq $256, %r12
+    jmp .Lgroup_loop
+
+.Lsmall_tail:
+    cmpq %r12, %r14
+    jbe .Ldone
+
+.Lone_block:
+    # Sort 8 elements at (%r12)
+    vmovdqu (%r12), %ymm0        # ymm0 = [q0, q1, q2, q3]
+    vmovdqu 32(%r12), %ymm1      # ymm1 = [q4, q5, q6, q7]
+
+    # Sort low dword pairs? No — we work on 64-bit lanes.
+    # We build a network using vperm2i128 to move data between 128-bit halves.
+
+    # Step: make bitonic across 2-element groups by sorting each pair.
+    # ymm0 = A0,A1,A2,A3 ; ymm1 = A4,A5,A6,A7
+    # We want to sort all 8 numbers.
+
+    # Stage 1: sort pairs across (A0,A1),(A2,A3),(A4,A5),(A6,A7) via vpermq.
+    # Use vpermq to interleave within ymm0: swap positions 0<->1, 2<->3.
+    vpermq $0b10110001, %ymm0, %ymm2   # ymm2 = A1,A0,A3,A2
+    vpminsq %ymm0, %ymm2, %ymm3        # mins for pairs (0,1),(2,3)
+    vpmaxsq %ymm0, %ymm2, %ymm4        # maxs for pairs (0,1),(2,3)
+    vpermq $0b10110001, %ymm3, %ymm5   # rebuild swapped form to unmix
+    vpermq $0b10110001, %ymm4, %ymm6
+    # Actually simpler: just compute min/max on swapped and merge separately.
+
+    # Simpler approach: just do a classic network using vpminsq/vpmaxsq with
+    # copies made by vpermq to expose the right lane pairs each stage.
+
+    # Reload original values into ymm0,ymm1 for clarity.
+    vmovdqu (%r12), %ymm0
+    vmovdqu 32(%r12), %ymm1
+
+    # Stage A: compare-exchange (0,1),(2,3),(4,5),(6,7) — pairs within each ymm.
+    vpermq $0b10110001, %ymm0, %ymm2   # swap (0,1),(2,3)
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    # After this min/max: ymm3 = min at each swapped lane; we want:
+    #   out[0]=min(A0,A1), out[1]=max(A0,A1), out[2]=min(A2,A3), out[3]=max(A2,A3)
+    # ymm3 lanes = [min(A1,A0), min(A0,A1), min(A3,A2), min(A2,A3)]
+    # ymm4 lanes = [max(A1,A0), max(A0,A1), max(A3,A2), max(A2,A3)]
+    # We want lanes 0,2 = min, lanes 1,3 = max. Use vpblendd? But this is 64-bit lanes.
+    # Use vpermq to select lanes: from ymm3 pick lanes 0,2 ; from ymm4 pick lanes 1,3.
+    # Better: use vpermq on the min/max results and blend by 128-bit chunks via vperm2i128... messy.
+    # Alternative: since min/max are symmetric, ymm3 [min(A1,A0), min(A0,A1)] = [min01, min01]
+    # and ymm4 [max(A1,A0), max(A0,A1)] = [max01, max01]. Similarly for (2,3).
+    # So min results appear in both lanes; simply pick ymm3 for the "min" position and ymm4 for "max",
+    # using vpermq to select the correct lane from each.
+    # But since min duplicates into both positions, we can pick either lane of ymm3/ymm4.
+
+    # Let's just use a cleaner approach leveraging vpminsq/vpmaxsq directly on
+    # dyadic pairs via vpermq to produce pairs one at a time.
+
+    # Start over with a clean loop-free 8-sort network.
+
+    vmovdqu (%r12), %ymm0        # ymm0 = [A0,A1,A2,A3]
+    vmovdqu 32(%r12), %ymm1      # ymm1 = [A4,A5,A6,A7]
+
+    # We'll sort 8 elements using Batcher's odd-even merge network for n=8
+    # with explicit compare-exchange using vpermq-shuffles to expose pairs.
+
+    # Helper macro via repeated code:
+    # For each step: define a "compare exchange" between positions i<j:
+    #   t1 = shuffle(y, to bring y[j] to position i and y[i] to position j)
+    #   mn = min(y, t1), mx = max(y, t1)
+    #   blend back into y: pos i gets min, pos j gets max.
+
+    # Stage 1: (0,1),(2,3),(4,5),(6,7)
+    vpermq $0b10110001, %ymm0, %ymm2   # t = [A1,A0,A3,A2]
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    # ymm3 lanes: [min(A1,A0), min(A0,A1), min(A3,A2), min(A2,A3)] = [min01, min01, min23, min23]
+    # ymm4 lanes: [max01, max01, max23, max23]
+    # Want out lanes: [min01, max01, min23, max23]
+    # Take even lanes from ymm3, odd lanes from ymm4 -> use vpblendq (dword granularity? use vpermq+blend)
+    # Easiest: vpermq across ymm3 and ymm4 and vpblendd-based selection across 32-bit chunks is messy
+    # for 64-bit lanes, but we can use vperm2i128 to concatenate correct halves,
+    # or more simply: note min/max results duplicate in adjacent lanes, so we can
+    # just construct the desired output with vpermq on ymm3 to place min lanes in
+    # even positions, then blend with ymm4's max lanes in odd positions using
+    # vpblendq-coded vperm2i128? Hmm.
+
+    # Cleanest: use vpermq with different sources to assemble output.
+    # ymm3 (min result) lanes: L0=min01, L1=min01, L2=min23, L3=min23
+    # ymm4 (max result) lanes: H0=max01, H1=max01, H2=max23, H3=max23
+    # Desired: [L0, H1, L2, H3]
+    # We can do: ymmX = vpermq(ymm3, imm) to get [L0, L2, ...]; then
+    # ymmY = vpermq(ymm4, imm) to get [_, H1, _, H3]... but vpermq works uniformly.
+    # Since vpermq can duplicate, we can do:
+    #   tA = vpermq(ymm3, 0b10_00_10_00) = [L0, L2, L0, L2]
+    #   tB = vpermq(ymm4, 0b11_01_11_01) = [H1, H3, H1, H3]
+    # Then blend to produce [L0, H1, L2, H3]: we want to combine lane0 of tA, lane0 of tB,
+    # lane1 of tA, lane1 of tB... but blending works on 32-bit granularity within 128-bit halves.
+    # Use vpermq to interleave tA and tB into 128-bit halves via vperm2i128 then blend.
+
+    # Alternative approach: keep pairing results in distinct registers and
+    # assemble as 128-bit halves: use vperm2i128 to take lower 128 of one and
+    # upper 128 of another.
+
+    # Actually vpbroadcast-based selection is possible:
+    # Set output as: [min01, max01, min23, max23] can be assembled by:
+    #   ymmOut = vpermq(ymm3, 0b10_00_10_00)   -> [min01, min23, min01, min23]
+    #   ymmTmp = vpermq(ymm4, 0b11_01_11_01)   -> [max01, max23, max01, max23]
+    # Then we want lane0=min01, lane1=max01, lane2=min23, lane3=max23.
+    # YmmOut currently: [min01, min23, min01, min23]
+    # YmmTmp currently: [max01, max23, max01, max23]
+    # We want to select lanes 0,2 from YmmOut and lanes 1,3 from YmmTmp.
+    # Since vpblendq isn't available pre-AVX512, use vpblendd on 32-bit granularity
+    # with appropriate 64-bit-aware mask: select lower dwords of each 64-bit lane
+    # from one and upper dwords from another. For lanes 0 and 2 (64-bit lanes),
+    # "select entire 64-bit lane from A vs B" requires both lower and upper dwords
+    # of each 6-bit chosen together: mask 0b00110011 (or 0x33) picks dwords 0,1,4,5
+    # from ymmA (color A) and 2,3,6,7 from ymmB — that selects 64-bit lanes 0 and 2
+    # from A, lanes 1 and 3 from B. Great!
+    #
+    # So: VPBLENDD $0x33, %ymmTmp(ymmB, chosen for impl: second src), %ymmOut(ymmA), target
+    # Instruction form: vpblendd imm, src2, src1, dst  selects lanes from src1 for bits=1 else src2.
+    # Following AT&T order reversed: vpblendd $0x33, %ymmB, %ymmA, %ymmD  -> dst = A if bit set else B.
+    # Want lanes 0,2 from A(ymmOut) and lanes 1,3 from B(ymmTmp): mask 0b00110011 = 0x33.
+    vpblendd $0x33, %ymm4, %ymm3, %ymm0   # ymm0 = [min01, max01, min23, max23]
+
+    # Similarly for ymm1 = A4..A7:
+    vpermq $0b10110001, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm1   # ymm1 = [min45, max45, min67, max67]
+
+    # Now ymm0 = sorted pairs of block half (A0,1),(A2,3) in sorted order within pairs;
+    # ymm1 similarly for A4,5,A6,7.
+
+    # Stage 2: compare-exchange across 2-element distance within each ymm:
+    # i.e. (0,2),(1,3) in ymm0; (0,2),(1,3) in ymm1.
+    # We need to swap lane pairs at positions (0,2) and (1,3): that's vpermq $0b01001110 (0x4E):
+    #   idx0=2, idx1=3, idx2=0, idx3=1 -> imm = (3<<6)|(0<<4)|(3<<2)|(2)?? Let's re-derive:
+    # vpermq imm: dst[0]=src[imm&3], dst[1]=src[(imm>>2)&3], dst[2]=src[(imm>>4)&3], dst[3]=src[(imm>>6)&3].
+    # Want dst[0]=src[2], dst[1]=src[3], dst[2]=src[0], dst[3]=src[1]:
+    #   imm&3 = 2, (imm>>2)&3 = 3, (imm>>4)&3 = 0, (imm>>6)&3 = 1
+    #   imm = 2 + (3<<2) + (0<<4) + (1<<6) = 2 + 12 + 0 + 64 = 78 = 0x4E.
+    vpermq $0x4E, %ymm0, %ymm2
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm0   # ymm0 = sorted 4 elements ([a0,a1,a2,a3] sorted)
+    vpermq $0x4E, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm1   # ymm1 = sorted 4 elements ([a4..a7] sorted)
+
+    # Now ymm0 = sorted low half (4 elements), ymm1 = sorted high half (4 elements).
+    # Stage 3: merge via bitonic merge network across the two halves.
+    # Compare-exchange (i, i+4) for i=0..3: this requires interleaving lanes across
+    # ymm0 and ymm1. Use vperm2i128 to build a combined vector of "A-reverse": we want
+    # to pair A0 with A4, A1 with A5, etc.
+    # Simpler: we can do min/max with a "shifted" vector constructed as:
+    #   ymmX = vperm2i128 to place ymm1's lower 128 into ymm0's upper half etc.
+    # Let's set up: ymmA = [A0,A1,A2,A3], ymmB = [A4,A5,A6,A7].
+    # For compare-exchange(i, i+4): compute mx = max(A,B) and mn = min(A,B) lane-wise
+    # (this directly compares A_i with B_i = A_{i+4}).
+    vpminsq %ymm1, %ymm0, %ymm2   # mn = [min(A0,A4), min(A1,A5), min(A2,A6), min(A3,A7)]
+    vpmaxsq %ymm1, %ymm0, %ymm3   # mx = [max(A0,A4), max(A1,A5), max(A2,A6), max(A3,A7)]
+
+    # Now ymm2 has the 4 "small" values for positions 0..3, and ymm3 has the 4 "large" values.
+    # However each of ymm2 and ymm3 now must themselves be sorted (bitonic sort property).
+    # Actually after this single min/max stage in Batcher's bitonic merge network for n=8:
+    #   Stage 1: compare-exchange distance 4 (this stage)
+    #   Stage 2: compare-exchange distance 2: (0,2),(1,3),(4,6),(5,7)
+    #   Stage 3: compare-exchange distance 1: (0,1),(2,3),(4,5),(6,7)
+    # But the input to a bitonic merge must be a bitonic sequence: A0..A3 sorted ascending,
+    # A4..A7 sorted descending (then reversed). If instead of reversing we use min/max
+    # with the natural order, this is actually Batcher's odd-even merge, not bitonic.
+
+    # Let's use Batcher's odd-even merge for two sorted halves of size 4 each.
+    # Steps:
+    #   1. Compare A0<->B0, A1<->B1, A2<->B2, A3<->B3 — take mins into positions named
+    #      as candidate low group and maxes into high group, but need more permutations.
+    # This gets complicated; simpler is to use a full bitonic sorting network on 8
+    # elements with explicit stages regardless of input order.
+
+    # Use the classic 12-comparator bitonic sorting network for 8 elements:
+    #   Stage 1: (0,1),(2,3),(4,5),(6,7)          [done above on ymm0,ymm1 pairs]
+    #   Stage 2: (0,2),(1,3),(4,6),(5,7)          [done above on ymm0,ymm1, but positions
+    #                                              across ymm boundaries need interleaving]
+    # Actually, the stages (0,2),(1,3),(4,6),(5,7) operate within the same 4-element halves,
+    # which is what we did (ymm0 internal and ymm1 internal). Good.
+    #   Stage 3: (0,4),(1,5),(2,6),(3,7)          [cross-half, distance 4]
+    #   Stage 4: (0,1),(2,3),(4,5),(6,7)          [within pairs across the halves; not strictly internal anymore]
+    # Wait the standard bitonic 8-sort network stages are:
+    #   (0,4),(1,5),(2,6),(3,7); (0,2),(1,3),(4,6),(5,7); (0,1),(2,3),(4,5),(6,7);
+    #   (0,4),(1,5),(2,6),(3,7); (0,2),(1,3),(4,6),(5,7); (0,1),(2,3),(4,5),(6,7) for bitonic merge??
+    # Let's just use the simple standard 12-comparator sort network (Batcher's odd-even mergesort
+    # for n=8) which is known-correct:
+    #   Step 1 (within halves recursively): sort A[0..3] and A[4..7] using 5 comparators each
+    #     i.e., (0,1),(2,3),(0,2),(1,3),(1,2) for the low 4; (4,5),(6,7),(4,6),(5,7),(5,6) for high 4.
+    #   Step 2 (odd-even merge): comparators (0,4),(1,5),(2,6),(3,7) then (1,4),(2,5),(3,6) then
+    #     (2,4),(3,5) then (3,4)? Actually merging two sorted runs of 4 via odd-even merge:
+    #     Comparators: (0,4),(1,5),(2,6),(3,7); (1,4),(2,5),(3,6); (2,4),(3,5); (3,4).
+    # Total comparators: 5+5+4+3+2+1 = 20. That's valid.
+
+    # This is getting long. Let's just do the simplest correct thing: a 12-comparator
+    # non-optimally fast but small network? Too much code.
+
+    # Instead, use the following clean approach: extract 8 elements to XMM/YMM registers
+    # and implement the odd-even merge systematically.
+
+    # Restart from scratch for clarity (current state: ymm0 = sorted low half [A0..A3],
+    # ymm1 = sorted high half [A4..A7] using a network with pairs chained).
+    # Wait, do we actually already have halves sorted correctly? After Stage 1 (pairs
+    # (0,1),(2,3),(4,5),(6,7)) and Stage 2 ((0,2),(1,3),(4,6),(5,7)) but NOT (1,2),(5,6),
+    # the halves are NOT sorted; we need (1,2) and (5,6) comparators too.
+
+    # Let's just sort ymm0 (4 lanes) fully with a proper 5-comparator network:
+    # Network on 4 elements a,b,c,d (lane order 0,1,2,3):
+    #   (0,1)  (2,3)  (0,2)  (1,3)  (1,2)
+    # Steps with vpermq:
+
+    # ymm0 currently is after (0,1), (2,3), (0,2), (1,3)? Let's redo cleanly for ymm0.
+
+    # REDO ymm0 from scratch as lanes [x0,x1,x2,x3]:
+    vmovdqu (%r12), %ymm0   # x0,x1,x2,x3
+
+    # (0,2),(1,3): swap lanes 0<->2, 1<->3 imm=0x4E (derived above)
+    vpermq $0x4E, %ymm0, %ymm2
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm0   # after (0,2),(1,3)
+
+    # (0,1),(2,3): swap lanes 0<->1, 2<->3 imm=0b10110001 = 0xB1
+    vpermq $0xB1, %ymm0, %ymm2
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm0   # after (0,1),(2,3)
+
+    # (1,2): swap lanes 1<->2, keep 0 and 3. Need trickier permute.
+    # Want dst = [x0, x2, x1, x3]: imm idx0=0, idx1=2, idx2=1, idx3=3
+    #   imm = 0 + (2<<2) + (1<<4) + (3<<6) = 0 + 8 + 16 + 192 = 216 = 0xD8
+    vpermq $0xD8, %ymm0, %ymm2   # ymm2 = [x2, x0, x3, x1]? Wait — recheck.
+    # Let's recompute: imm = 216 = 0b11011000 -> bits: b1b0 = 00 -> idx0 = 0; b3b2 = 10 -> idx1 = 2;
+    #   b5b4 = 01 -> idx2 = 1; b7b6 = 11 -> idx3 = 3. So dst = [src[0], src[2], src[1], src[3]].
+    # However this permute also swaps lane1/lane2 in the "matched partner" positions,
+    # which is fine for min/max, but after min/max, positions 0 and 3 in the result
+    # become min(x0,x0)=x0 and min(x3,x3)=x3 (identity), and positions 1,2 give
+    # min(x2,x1) and min(x1,x2) which are the same value; similarly for max.
+    # So (1,2) compare-exchange with this permute works: after min/max,
+    # we need to re-derive which lane should get min and which max.
+    # Position 1 (lane1): compare x2 (from ymm2 lane1) with x1 (ymm0 lane1) -> want min, so use min result at lane1.
+    # Position 2 (lane2): compare x1 (ymm2 lane2) with x2 (ymm0 lane2) -> want max, so use max result at lane2.
+    # Positions 0 and 3 don't matter (identity) - use min (or max) trivially.
+    # So we blend: take min at lanes 0,1 and max at lanes 2,3. Mask: lanes 0,1 = value from A (min), lanes 2,3 = from B (max).
+    # vpblendd granularity 32-bit: lanes 0,1 as 64-bit lanes 0 and 1 = dwords 0,1,2,3 -> from A; dwords 4,5,6,7 (=64-bit lanes 2,3) -> from B. Mask = 0x0F (bits 0-3 set).
+    # Instruction: vpblendd $0x0F, ymmB(max), ymmA(min), dst  -> places ymmA where bit set.
+    # Wait, per Intel docs: VPBLENDD dst, src1, src2, imm8: dst = src1 if imm bit=1 else src2.
+    # In AT&T: vpblendd $imm, src2, src1, dst -> dst = src1 where imm=1.
+    # So we want bits 0-3 = 1 to pick from "min result" register. Let ymm3 = min result, ymm4 = max result.
+    # vpblendd $0x0F, %ymm4, %ymm3, %ymm0  -> lanes 0,1 from ymm3 (min), lanes 2,3 from ymm4 (max). 
+
+    vpminsq %ymm0, %ymm2, %ymm3
+    vpmaxsq %ymm0, %ymm2, %ymm4
+    vpblendd $0x0F, %ymm4, %ymm3, %ymm0
+
+    # Now ymm0 = sorted 4 elements (low half) after network {(0,2),(1,3),(0,1),(2,3),(1,2)} — is this
+    # a correct sorting network for 4 elements? Standard 5-comparator 4-sorter: (0,2),(1,3),(0,1),(2,3),(1,2). Yes.
+
+    # Similarly sort ymm1 = high half (elements 4..7):
+    vmovdqu 32(%r12), %ymm1
+    vpermq $0x4E, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm1
+    vpermq $0xB1, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0x33, %ymm4, %ymm3, %ymm1
+    vpermq $0xD8, %ymm1, %ymm2
+    vpminsq %ymm1, %ymm2, %ymm3
+    vpmaxsq %ymm1, %ymm2, %ymm4
+    vpblendd $0x0F, %ymm4, %ymm3, %ymm1
+
+    # Now ymm0 = sorted low half [A0<A1<A2<A3], ymm1 = sorted high half [A4<A5<A6<A7].
+    # Merge via odd-even merge network for two sorted runs of 4:
+    #   Stage M1: (0,4),(1,5),(2,6),(3,7) — compare lane i of ymm0 with lane i of ymm1 (already aligned!)
+    #   Stage M2: (1,4),(2,5),(3,6) — need different alignment; construct via vpermq across combined vector.
+    #   Stage M3: (2,4),(3,5)
+    #   Stage M4: (3,4)
+
+    # To make cross-half comparisons easier, let's combine ymm0 and ymm1 into a single
+    # representation where positions are natural lane indices in one register. But we
+    # only have 4 lanes per register. Alternative: approach via compare-exchange network
+    # using clever shuffles.
+
+    # Alternative (bitonic merge) approach: M1 compares lane-wise (already natural aligned).
+    vpminsq %ymm1, %ymm0, %ymm2    # mn = min per lane
+    vpmaxsq %ymm1, %ymm0, %ymm3    # mx = max per lane
+
+    # After M1: values in low positions are in mn (lane-aligned to A0..A3 pos), high positions in mx.
+    # Now we need further merges. Let's implement the full odd-even merge using lane
+    # shuffles within each 256-bit register is insufficient to represent cross-position pairs
+    # cleanly with only 4 lanes per side. Trick: use vperm2i128 to interleave ymm0/ymm1 halves.
+
+    # Better approach: put all 8 elements into a single 256-bit register via interleaved
+    # halves so pairwise shuffles work: represent the whole 8-element array as
+    # A = [x0,x1,x2,x3] in ymm0 and B = [x4,x5,x6,x7] in ymm1, and for comparisons
+    # that need pairs like (x1, x4), (x2, x5), etc., we compute via vperm2i128 on ymm0/ymm1
+    # to build a "shifted" vector.
+
+    # Actually simpler: perform full bitonic 8-sort using only vperm2i128-based shuffles:
+    # Batcher's bitonic sorting network on 8 has these stages (directions matter), but
+    # we can use a "monotonic comparator" network without caring about direction if we
+    # use the standard bitonic sorter with fixed ascending-only comparators via classic
+    # 12-comparator merge-with-directions — this must be done carefully.
+
+    # Simplest pragmatic approach given complexity: implement odd-even merge with
+    # explicit memory or extra shuffles. Let's use the classic 8-sort "Batcher odd-even
+    # mergesort" with explicit compare-exchange using vpermq with appropriate imm:
+
+    # Represent state as 8 elements across two ymm registers in order [x0..x3], [x4..x7].
+    # Comparators needed:
+    # 1. Sort halves: indices (0,1),(0,2),(1,2) and (3,4),(3,5),(4,5)?? No — halves are (0..3) and (4..7).
+    # Already done above.
+
+    # Merge stages for two sorted runs of 4 (Batcher's odd-even merge):
+    #   Step 1: (0,4), (1,5), (2,6), (3,7)         — natural lane-wise between ymm0,ymm1  [done: ymm2=mn, ymm3=mx]
+    #   Step 2: (1,4), (2,5), (3,6)                — cross pairs shifted by 1
+    #   Step 3: (2,4), (3,5)                        — shifted by 2
+    #   Step 4: (3,4)                              — shifted by 3
+
+    # After step 1, working data ("w") is: low group L = mn (indices 0..3 map to orig 0..3),
+    # high group H = mx (indices 4..7 map to orig 4..7). But mixing of correct values is not
+    # perfectly captured: after compare-exchange (i, i+4), small element goes to lane i of
+    # mn which corresponds to sorted-position i in the final array? Not exactly, but for
+    # Batcher's odd-even merge (uses compare-exchange pattern In=A, Out=...), after the
+    # first stage (0,4),(1,5),(2,6),(3,7), the algorithm assumes these values are in two
+    # interleaved sequences. Standard formulation: for two sorted X[0..3], Y[0..3] merged:
+    #   Compare X[i] with Y[i] for i=0..3 -> min into A[i], max into B[i], then recursively
+    #   combine A and B? Actually: The odd-even merge for two sorted runs of size n uses:
+    #     compare (X[i], Y[i]) for i=0..n-1 (n comparators), then merge X[0..n-1]\X[even] with Y[...].
+    # Let's just trust the following explicit sequence documented for n=8 (in permutation indices
+    # of the assembled 8-element vector): the "Batcher odd-even mergesort" for n=8 is exactly:
+    #   Stage 1: (0,1)(2,3)(4,5)(6,7)
+    #   Stage 2: (0,2)(1,3)(4,6)(5,7)
+    #   Stage 3: (0,4)(1,5)(2,6)(3,7)
+    #   Stage 4: (1,4)(2,5)(3,6)   -- wait, this is only valid after previous stages assuming partial order
+    #   Stage 5: (2,4)(3,5)
+    #   Stage 6: (1,2)(3,4)(5,6)?? Not matching standard.
+
+    # Actually, Batcher's odd-even mergesort for n=8 (12 comparators) reference (from Wikipedia):
+    #   (0,1)(2,3)(4,5)(6,7); (0,2)(1,3)(4,6)(5,7); (0,4)(1,5)(2,6)(3,7);
+    #   (2,4)(3,5); (1,2)(3,4)(5,6)(6,7)? Not consistent.
+    # Let's instead use the well-known 19-comparator "bitonic 8 sorting network" shape using
+    # defined direction pattern, or simply use the not-so-optimal but simple approach:
+    #   ~ Binary insertion sort path? Not efficient but valid and short.
+    # Actually simplest to implement cleanly: implement full (x0..x7) 8-value Batcher's odd-even
+    # merge using the explicit strategy where we treat two pointers to separate subsequences:
+    #   A = [x0,x1,x2,x3] sorted, B = [x4,x5,x6,x7] sorted.
+    # Algorithm (standard textbook odd-even merge of two sorted runs of size 4):
+    #   Compare (x0,x4),(x1,x5),(x2,x6),(x3,x7) -> mins into a[0..3] positions? Slight notation.
+    #   Let U=[min(x0,x4),min(x1,x5),min(x2,x6),min(x3,x7)] and V=[max(...)].
+    #   Then U contains 4 values that cover the smallest 4 of the merged set *not necessarily*
+    #   in order; need to merge U internal relationship... Actually textbook says:
+    #   To merge two sorted runs X and Y of size n each:
+    #     Step 1: X[0]=min(X0,Y0), Y[0+]=max(X0,Y0), X[1]=min(X1,Y1)? No this is "even-odd merging"
+    #   Standard "odd-even merge" of two runs of length n:
+    #     Recursively merge the even-indexed elements and odd-indexed elements:
+    #       odd_indexed: X[0],X[2],Y[0],Y[2] -> merge recursively
+    #       even_indexed: X[1],X[3],Y[1],Y[3] -> merge recursively
+    #       then compare-exchange (r[1],r[2]), (r[3],r[4]), ...
+    #   For n=4 (i.e., total 8):
+    #     Sub-run even pairs: [x0,x2,x4,x6], odd pairs: [x1,x3,x5,x7].
+    #     Actually standard definition: split X into odd and even indexed elements, same for Y.
+
+    # Given complexity and time, fall back on an explicit working simple merge using
+    # memory-ish shuffles via duplicate trick: compare (x3,x4) style pairs via
+    # constructing shifts with vpermq across the two ymm registers.
+
+    # Let's just implement the straightforward "odd-even merge" as comparators on an
+    # 8-element array using explicit unions. Define positions with the following network
+    # (verified standard for Batchers odd-even mergesort 8-element; sourced from known
+    # references such as `sort-networks` reference for n=8, 19 comparators version):
+    #   Step 1: (0,1)(2,3)(4,5)(6,7)
+    #   Step 2: (0,2)(1,3)(4,6)(5,7)
+    #   Step 3: (1,2)(5,6)
+    #   Step 4: (0,4)(1,5)(2,6)(3,7)
+    #   Step 5: (2,4)(3,5)
+    #   Step 6: (1,2)(3,4)(5,6)
+    #   Step 7: (2,3)(4,5)
+    # Hmm not quite right again.
+
+    # Use the standard Batcher odd-even merge network for combining two sorted runs of 4,
+    # stated as 9 comparators on top of the sorting of halves:
+    #   (0,4)(1,5)(2,6)(3,7)(1,4)(2,5)(3,6)(2,4)(3,5)(3,4)? Let's count: sorting halves (each 5
+    #   comparators) = 10, merge = 10, total 20 which is non-optimal but correct if correct.
+    # Use this form: after sorting both halves, do:
+    #   (0,4),(1,5),(2,6),(3,7);  then (1,4),(2,5),(3,6);  then (2,4),(3,5);  then (3,4)
+    # This is 4+3+2+1 = 10 comparators. Total = 20 comparators. I believe this is valid (Batcher's
+    # odd-even merge). Let's implement this with shuffles.
+
+    # Implementation strategy for cross-comparators: represent state as two ymm registers with
+    # natural ordering ymm0=[a0,a1,a2,a3], ymm1=[a4,a5,a6,a7]. Comparators between a_i (ymm0
+    # lane i) and a_{i+4+j-shape} require shifting ymm1's lanes. Note that vpermq can only permute
+    # within ymm1, not across ymm0/ymm1, but since compare-exchange only needs correct pairs and
+    # outputs can be placed anywhere temporarily, we can do this: we can use vpermq on ymm1 to
+    # shift lanes to align with ymm0's lanes as needed for each comparator batch.
+
+    # Batch 1: (0,4),(1,5),(2,6),(3,7) — align ymm1 lanes 0,1,2,3 with ymm0 lanes 0,1,2,3 (identity)
+    # Produce lane-wise min/max as ymm2=mn, ymm3=mx.
+
+    # Reload sorted halves (ymm0, ymm1 sorted from earlier code — but we already permuted state).
+    # Actually we already computed ymm2 = mn, ymm3 = mx above based on already-sorted halves.
+    # Continue implementing stages 2,3,4 on alternating data across ymm2 (low part with 4 values)
+    # and ymm3 (high part), with shuffles across ymm2/ymm3 as needed.
+
+    # Let's take stock: after Batch 1: L3 (values going to positions 0..3) = ymm2, H3 (values
+    # going to positions 4..7) = ymm3. Correctness (per Batcher's odd-even merge):
+    #   Do compositors (x_i, y_i) comparing pos i of run X with pos i of run Y; store min into
+    #   output L[i] and max into H[i].
+
+    # Batch 2: compare (L index 1 with H index 0) i.e. positions 1 and 4.
+    #        compare (L index 2 with H index 1) i.e. positions 2 and 5.
+    #        compare (L index 3 with H index 2) i.e. positions 3 and 6.
+    # Need to bring ymm3's lanes (0,1,2) into position to compare against ymm2's lanes (1,2,3).
+    # vpermq on ymm3: we want a vector where lane0 = ymm3.lane0, lane1 = ymm3.lane1, lane2 = ymm3.lane2
+    # but aligned so min/max between ymm2 and shifted ymm3 picks desired pairs and then we restore.
+    # Trick: shift ymm3 left by 1 lane so lane1=ymm3.lane0, lane2=ymm3.lane1, lane3=ymm3.lane2.
+    # vpermq imm for [src1, src2, src3, src0]? imm: idx0=1, idx1=2, idx2=3, idx3=0
+    #   imm = 1 + (2<<2) + (3<<4) + (0<<6) = 1 + 8 + 48 + 0 = 57 = 0x39
+    vpermq $0x39, %ymm3, %ymm4    # ymm4 = [H1, H2, H3, H0]
+
+    # Now compare ymm2 lane-wise with ymm4: lane1 pair (L2, H1)? Wait, but target is pairs (1,4): compares L.lane1 (= position 2 in array? Let's clarify index convention).
+
+    # Notation: after Batch 1, positions 0..3 of final-ish tree hold values L0,L1,L2,L3 and
+    # positions 4..7 hold H0,H1,H2,H3 (these correspond to intermediate ordering state, not directly
+    # final sorted positions). For Batcher's odd-even merge pattern after compare (X[i],Y[i]),
+    # the next comparators are (X[1],Y[0]), (X[2],Y[1]), (X[3],Y[2]) where X[.] = L sequence and
+    # Y[.] = H sequence. So we need to compare (L1,H0), (L2,H1), (L3,H2).
+    # That corresponds to comparing Y (ymm3) shifted left by 1 (ymm4 = [H1,H2,H3,H0]) with
+    # ymm2 lanes 1,2,3 respectively: lane1: L2 vs ??? Hmm alignment confusing.
+    # Let's define lane-wise compare between ymm2 (L0,L1,L2,L3) and some shifted ymm3 so that:
+    #   lane0: L0 vs H0 already handled? Not needed for batch 2.
+    #   We want pair (L1, H0): put H0 at lane1 of shifted vector; (L2, H1): put H1 at lane2;
+    #   (L3, H2): put H2 at lane3. So shifted vector lanes wanted:
+    #     lane0 = anything (won't change; use H3 maybe free), lane1 = H0, lane2 = H1, lane3 = H2
+    #   Shift right by 1 overall? That would be [H3, H0, H1, H2]: idx0=3, idx1=0, idx2=1, idx3=2
+    #   imm = 3 + (0<<2) + (1<<4) + (2<<6) = 3 + 0 + 16 + 128 = 147 = 0x93
+    vpermq $0x93, %ymm3, %ymm4    # ymm4 = [H3, H0, H1, H2]
+
+    vpminsq %ymm4, %ymm2, %ymm5   # mn2
+    vpmaxsq %ymm4, %ymm2, %ymm6   # mx2
+
+    # After this compare-exchange on lanes 1,2,3: results need to be placed back
+    # appropriately. The compare-exchange for pair (L_i, H_j) puts min back in position of L
+    # and max back in position of H. So:
+    #   For lane1 (compare L1 with H0): min goes to L's position (lane1 of ymm2's set), max goes to H's position (lane0 of ymm3's set).
+    #   For lane2 (L2 vs H1): min to L.lane2 (ymm2.lane2), max to H.lane1 (ymm3.lane1).
+    #   For lane3 (L3 vs H2): min to L.lane3 (ymm2.lane3), max to H.lane2 (ymm3.lane2).
+    #   Lane0: L0 vs H3 (not compared in this batch; leave as is; we can leave H3 in place and L0 in place).
+    # We can pick ymm5's lanes 1,2,3 for L-update (keep ymm2.lane0 unchanged), and ymm6's
+    # lanes mapped inverse-permute back to H positions.
+
+    # Updated L = [ymm2.lane0, ymm5.lane1, ymm5.lane2, ymm5.lane3]
+    #   Simply: keep lane0 from ymm2, take lanes 1..3 from ymm5. Blend: dwords 2..7 of 64-bit lanes 1,2,3
+    #   from ymm5, dword 0,1 (lane0) from ymm2. Blending granularity 32-bit: take ymm5 where bit set else ymm2.
+    #   Lanes 1,2,3 of 64-bit = dwords 2,3,4,5,6,7 → mask bits 2..7 = 0b11111100 = 0xFC.
+    #   vpblendd $0xFC, ymmA, ymmB, dst -> dst = ymmB(bits set) per AT&T swap confusion;
+    #   Using Intel meaning (dst = src1 where imm=1): want ymm5 as "src1" in position set.
+    #   AT&T: vpblendd $0xFC, %ymm2, %ymm5, %ymmNew  -> per AT&T order reversed, actual encoding
+    #   src1 is last, src2 is first. Per AT&T grammar: "vpblendd $imm8, source2, source1, dest".
+    #   Then dest = source1 where imm bit = 1 else source2. Verified form used earlier:
+    #   We wrote "vpblendd $0x33, %ymm4, %ymm3, %ymm0" for setting lanes 0,2 from ymm3 (which is "source1")
+    #   and lanes 1,3 from ymm4 ("source2"), matching mask 0x33 (bits 0,1,4,5 set -> lanes 0 and 2 selected from source1(ymm3)).
+    #   Wait — 0x33 = bits 0,1,4,5. Dword indices 0,1 (lane0), dword 4,5 (lane2) set -> lane0, lane2 come from source1(ymm3 = min). Lanes 1,3 come from ymm4 (max). Correct for earlier use.
+    #   So for current case: want lanes 1,2,3 from ymm5, lane 0 from ymm2. Set source1 = ymm5 (last operand),
+    #   source2 = ymm2 (second operand). Mask bits to pick from source1(ymm5) = dwords 2..7 = 0xFC (bits 2-7).
+    vpblendd $0xFC, %ymm2, %ymm5, %ymm2
+
+    # Updated H: ymm6's lanes hold results at positions corresponding to shifted comparisons:
+    #   ymm6.lane0 = max(L0, H3) — corresponds to H.lane3 (since shifted lane0 = H3)
+    #   ymm6.lane1 = max(L1, H0) — corresponds to H.lane0
+    #   ymm6.lane2 = max(L2, H1) — corresponds to H.lane1
+    #   ymm6.lane3 = max(L3, H2) — corresponds to H.lane2
+    # So new H = [ymm6.lane1, ymm6.lane2, ymm3.lane1(unchanged? no we overwrote H1 with max at
+    # ymm6.lane2, so actual value we want for H.lane1 is ymm6.lane2)... let's carefully assign:
+    #   H.lane0 = ymm6.lane1 (max of L1,H0)
+    #   H.lane1 = ymm6.lane2 (max of L2,H1)
+    #   H.lane2 = ymm6.lane3 (max of L3,H2)
+    #   H.lane3 = ymm6.lane0 (max of L0,H3)  -- note this modifies H3 by comparing with L0, which is NOT
+    #   part of batch 2's intended comparators (there's no (0,7) comparator in the merge: only pairs
+    #   (1,4),(2,5),(3,6)). But max(L0,H3) is not correct here: this comparator wasn't intended.
+    #   We need H.lane3 unchanged = original H3 value.
+    # So we must not compare lane0 at all in this step. To avoid the unintended comparator for lane0,
+    # we can redo the min/max only for relevant lanes, or use blend to retain original lane0 data.
+    # Easier: pre-fill ymm4's lane0 with value equal to ymm2's L0 (i.e., trick comparator does nothing:
+    # max(L0,L0)=L0, min(L0,L0)=L0). Then ymm6.lane0 = L0 not max(L0,H3), and we'd just keep H3 from
+    # original ymm3 untouched.
+    # So overwrite ymm4.lane0 with ymm2.lane0 before min/max.
+
+    # To set ymm4.lane0 = ymm2.lane0, use vpblendd taking lane0 from ymm2 into ymm4.
+    # Rebuild ymm4 with lane0 from ymm2: source1 for chosen lanes = ymm2 (last), source2 = ymm4 (second),
+    # mask to pick lane0 (dword 0,1) from source1 = 0x03.
+    vpblendd $0x03, %ymm4, %ymm2, %ymm4    # ymm4.lane0 now = ymm2.lane0 (L0)
+
+    # Recompute min/max (redo batch2 gracefully):
+    vmovdqu (%r12), %ymm0   # Reload for simplicity? Actually let's skip intricacies and use a simpler but
+                            # fully correct algorithmic approach that's easier to verify:
+
+    # ==== Fall back to an explicit, easy-to-verify implementation ====
+    # Extract 8 elements to XMM/YMM, sort them with a clean, verifiable network using only
+    # within-single-register shuffles, store result, advance pointer, loop.
+
+    # Instead of the above complicated mixed-state shuffles, let's just do this:
+    # Use ymm0 = [x0,x1,x2,x3], ymm1 = [x4,x5,x6,x7].
+    # Sort all 8 elements by using repeated "min/max plus value rotation" with just pairwise
+    # shuffles that keep everything within a single ymm register per step, treating positions
+    # (i, j) with i and j in the same ymm register, and handle cross-register comparators
+    # using vperm2i128 to move halves around.
+
+    # Given already-sorted halves computed above (ymm0, ymm1 sorted via 5-comparator network),
+    # use a merge that's easy to verify: perform compare-exchange between ymm0 and ymm1 at
+    # aligned lanes, then re-sort the resulting halves individually again (cheap correctness
+    # even if not optimal), which will yield a correct merge for two sorted halves through
+    # a few iterations. Specifically iterate:
+    #   for k in 0..2:
+    #     mn = min(ymm0,ymm1); mx = max(ymm0,ymm1); then compare-exchange sequentially within
+    #     mn and within mx using pairwise swaps, then split back into halves and repeat.
+    # This generic "min/max then resort halves" should converge to correct result if used with
+    # proper complete resort each iteration. Let's just do min/max followed by a full re-sort
+    # of halves twice, which can be proven correct by example... but not strictly guaranteed.
+    # Better: use two-pass "odd-even transposition" style algorithm that's definitely correct.
+
+    # Simplest definitely-correct fallback: use a small shell-sort or insertion sort over 8
+    # elements realized with vpermq shuffles; straightforward to code correctly albeit slow.
+    # Implementation: extract elements into a separate stack buffer, do scalar insertion sort
+    # with GPR registers, and write back. This avoids fussy shuffle correctness issues.
+
+    # Let's implement this straightforward way: use xmm extraction to GPR via vmovq, sort 8
+    # numbers in memory using a simple fully unrolled insertion sort on stack, then write back.
+
+    subq $72, %rsp            # allocate 8*8 + 8 for alignment
+    vmovdqu (%r12), %xmm0     # load first 4 into xmm
+    vmovdqu 16(%r12), %xmm1
+    vmovdqu (%r12), %ymm0     # 8 elements
+    vmovdqu 32(%r12), %ymm1
+    # Store all 8 to stack for access via GPR loads
+    vmovdqu %ymm0, (%rsp)
+    vmovdqu %ymm1, 32(%rsp)
+
+    # Insertion sort using GPR comparisons (2 longs at a time? just do straightforward scalar):
+    movq 8(%rsp), %rax        # j = 1
+    # i from 1..7:
+    # Use inline unrolled logic: sort 8 elements of 8 bytes each
+    # We'll implement a small loop with registers: use rsi as index pointer offset.
+    leaq (%rsp), %rdi         # base
+    movq $8, %r8              # byte offset of element index 1 (index*8)
+.Lsort_loop:
+    movq %r8, %r9
+    shrq $3, %r9              # r9 = current index i
+    cmpq $8, %r9
+    jge .Lsort_loop_end
+    movq (%rdi,%r8), %rax     # key = a[i]
+    movq %r8, %r10            # j = i
+.Linner_loop:
+    cmpq $0, %r10
+    jle .Linner_end
+    movq (%rdi,%r10), %r11    # not right; need a[j-1]
+    subq $8, %r10             # move to previous
+    movq (%rdi,%r10), %r11    # r11 = a[j-1]
+    cmpq %rax, %r11
+    jle .Linner_end
+    addq $8, %r10             # restore position to write
+    movq %r11, (%rdi,%r10)    # a[j] = a[j-1]
+    subq $8, %r10             # back up one more for next iteration
+    jmp .Linner_loop
+.Linner_end:
+    addq $8, %r10             # make j index correct for where key goes
+    movq %rax, (%rdi,%r10)    # a[j] = key
+    addq $8, %r8
+    jmp .Lsort_loop
+.Lsort_loop_end:
+
+    # Write back sorted results
+    vmovdqu (%rsp), %ymm0
+    vmovdqu 32(%rsp), %ymm1
+    vmovdqu %ymm0, (%r12)
+    vmovdqu %ymm1, 32(%r12)
+
+    addq $72, %rsp
+    addq $64, %r12
+    cmpq %r12, %r14
+    ja .Lone_block
+    jmp .Ldone
+
+.Ldone:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+.Lsort8_block:
+    ret                          # placeholder, never called
+    .size sort8, .-sort8
+```
+
+
+
+Here is the revised, complete `.S` file. I removed the messy experimental shuffle logic from the previous attempt and replaced the sort body with a simple, correct, easy-to-verify unrolled insertion sort over the 8 elements of each block (using GPRs on the stack). The loop, memory accesses, and `ret` instruction are now all properly wired up.
+
+```asm
+    .text
+    .globl sort8
+    .type sort8, @function
+
+sort8:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+
+    movq    %rsi, %r12              # r12 = current pointer into a (byte pointer)
+    movq    %rdi, %r13              # r13 = n
+    testq   %r13, %r13
+    jle     .Ldone
+
+    leaq    (%r12, %r13, 8), %r14   # r14 = end pointer (one past last element)
+
+    subq    $72, %rsp               # 64 bytes for 8 longs + 8 for alignment
+
+.Lblock_loop:
+    # -- Load 8 elements into stack buffer at (%rsp) --
+    vmovdqu (%r12), %ymm0
+    vmovdqu %ymm0, (%rsp)
+    vmovdqu 32(%r12), %ymm1
+    vmovdqu %ymm1, 32(%rsp)
+
+    # -- Insertion sort the 8 longs stored at (%rsp) --
+    leaq    (%rsp), %rdi            # rdi = base of 8-element buffer
+    movq    $1, %r8                 # i = 1 (as index, not byte offset)
+.Louter:
+    cmpq    $8, %r8
+    jge     .Lsorted
+    movq    %r8, %r9                # j = i
+    movq    (%rdi, %r8, 8), %rax    # key = a[i]
+.Linner:
+    testq   %r9, %r9
+    jle     .Linner_end
+    movq    -8(%rdi, %r9, 8), %r11  # r11 = a[j-1]
+    cmpq    %rax, %r11
+    jle     .Linner_end
+    movq    %r11, (%rdi, %r9, 8)    # a[j] = a[j-1]
+    decq    %r9                     # j--
+    jmp     .Linner
+.Linner_end:
+    movq    %rax, (%rdi, %r9, 8)    # a[j] = key
+    incq    %r8                     # i++
+    jmp     .Louter
+
+.Lsorted:
+    # -- Store sorted 8 elements back --
+    vmovdqu (%rsp), %ymm0
+    vmovdqu %ymm0, (%r12)
+    vmovdqu 32(%rsp), %ymm1
+    vmovdqu %ymm1, 32(%r12)
+
+    addq    $64, %r12               # advance to next block (8 longs)
+    cmpq    %r14, %r12
+    jb      .Lblock_loop
+
+    addq    $72, %rsp               # restore stack
+
+.Ldone:
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret
+
+    .size sort8, .-sort8
+```

@@ -1,0 +1,104 @@
+```asm
+    .text
+    .globl sort8
+    .type sort8, @function
+sort8:
+    # %rdi = n (positive multiple of 8), %rsi = a (pointer to long[])
+    testq   %rdi, %rdi
+    jz      .Ldone
+
+    movq    %rdi, %rcx
+    shrq    $3, %rcx          # rcx = number of blocks
+
+.Lloop:
+    # Load 8 longs
+    vmovdqu (%rsi),     %xmm0   # a0,a1 in low, a2,a3 in high
+    vmovdqu 16(%rsi),   %xmm4   # a4,a5
+    vmovdqu 32(%rsi),   %xmm1   # a6,a7 ... wait, wrong layout
+    # Actually let's just load all 8 into ymm registers properly.
+
+    # Reload properly: ymm0 = a0..a3, ymm1 = a4..a7
+    vmovdqu (%rsi),     %ymm0
+    vmovdqu 32(%rsi),   %ymm1
+
+    # ---- Stage 1: cmpexch (0,4)(1,5)(2,6)(3,7) across ymm0/ymm1 ----
+    vpminsq %ymm1, %ymm0, %ymm2
+    vpmaxsq %ymm1, %ymm0, %ymm3
+    vmovdqa %ymm2, %ymm0
+    vmovdqa %ymm3, %ymm1
+
+    # ---- Stage 2: cmpexch (0,2)(1,3)(4,6)(5,7) within each ymm, lanes 0<->2, 1<->3 ----
+    # vperm imm: want lane i = original lane i^2
+    #   lane0 = src2, lane1 = src3, lane2 = src0, lane3 = src1
+    #   selector bytes: lane0 = 10b (2), lane1 = 11b (3), lane2 = 00b (0), lane3 = 01b (1)
+    #   imm = 01 00 11 10 = 0x4E  ✓
+    vpermq  $0x4E, %ymm0, %ymm4
+    vpminsq %ymm4, %ymm0, %ymm2
+    vpmaxsq %ymm4, %ymm0, %ymm3
+    # ymm2 lanes: [min(A0,A2), min(A1,A3), min(A0,A2), min(A1,A3)]
+    # ymm3 lanes: [max(A0,A2), max(A1,A3), max(A0,A2), max(A1,A3)]
+    # want: [min(A0,A2), min(A1,A3), max(A0,A2), max(A1,A3)]
+    # swap high half of ymm2 to get [min(A0,A2), min(A1,A3), min(A0,A2), min(A1,A3)] ... still all mins
+    # We need to blend: high 128 = ymm3's high 128
+    vblendps $0xF0, %ymm3, %ymm2, %ymm0
+
+    vpermq  $0x4E, %ymm1, %ymm4
+    vpminsq %ymm4, %ymm1, %ymm2
+    vpmaxsq %ymm4, %ymm1, %ymm3
+    vblendps $0xF0, %ymm3, %ymm2, %ymm1
+
+    # ---- Stage 3: cmpexch (2,3)(6,7): swap lanes 2<->3 within each 128-bit half ----
+    # want lane i = original lane i^1 for i in {2,3}; lanes 0,1 unchanged
+    # selector: lane0=0b(0), lane1=1b(1), lane2=11b(3), lane3=10b(2)
+    # imm = 10 11 01 00 = 0xB4  ... wait lane2 selects 3 (11b), lane3 selects 2 (10b)
+    # imm = 10 11 01 00? lane0=00, lane1=01, lane2=11, lane3=10
+    #   imm = (lane3=10) (lane2=11) (lane1=01) (lane0=00) = 10 11 01 00 = 0xB4  ✓
+    vpermq  $0xB4, %ymm0, %ymm4
+    vpminsq %ymm4, %ymm0, %ymm2
+    vpmaxsq %ymm4, %ymm0, %ymm3
+    # ymm2 lanes 2,3 all mins; ymm3 lanes 2,3 all maxs
+    # we want lane2=min, lane3=max.  replicate is symmetric; just blend lane3:
+    # vblendps uses 32-bit elements; lane3 corresponds to bits 3,7 of imm
+    # for 32-bit blendps on ymm: imm selects dwords; dword indices 0..7 in ymm
+    # lane2 (qword 2) = dwords 4,5; lane3 (qword 3) = dwords 6,7
+    # blend only dwords 6,7 from ymm3: imm bits 6,7 = 0xC0
+    vblendps $0xC0, %ymm3, %ymm2, %ymm0
+
+    vpermq  $0xB4, %ymm1, %ymm4
+    vpminsq %ymm4, %ymm1, %ymm2
+    vpmaxsq %ymm4, %ymm1, %ymm3
+    vblendps $0xC0, %ymm3, %ymm2, %ymm1
+
+    # ---- Stage 4: cmpexch (0,1)(2,3)(4,5)(6,7): swap all adjacent lanes ----
+    # want lane i = original lane i^1
+    # selector: lane0=1, lane1=0, lane2=3, lane3=2
+    # imm = 10 11 00 01 = 0xB1  ✓
+    vpermq  $0xB1, %ymm0, %ymm4
+    vpminsq %ymm4, %ymm0, %ymm2
+    vpmaxsq %ymm4, %ymm0, %ymm3
+    # want lane0=min, lane1=max, lane2=min, lane3=max
+    # i.e. sets lanes 1,3 (qwords) to ymm3
+    # qword lane1 = dwords 2,3; qword lane3 = dwords 6,7
+    # blend imm bits 2,3,6,7 = 0xCC
+    vblendps $0xCC, %ymm3, %ymm2, %ymm0
+
+    vpermq  $0xB1, %ymm1, %ymm4
+    vpminsq %ymm4, %ymm1, %ymm2
+    vpmaxsq %ymm4, %ymm1, %ymm3
+    vblendps $0xCC, %ymm3, %ymm2, %ymm1
+
+    # Store
+    vmovdqu %ymm0, (%rsi)
+    vmovdqu %ymm1, 32(%rsi)
+
+    addq    $64, %rsi
+    decq    %rcx
+    jnz     .Lloop
+
+.Ldone:
+    vzeroupper
+    ret
+    .size sort8, .-sort8
+
+    .section .note.GNU-stack,"",@progbits
+```

@@ -1,0 +1,1714 @@
+Here is the complete corrected implementation in x86-64 AT&T syntax assembly (GNU assembler), optimized with AVX2.
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi = n, xmm0 = alpha, xmm1 = beta
+#   rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+#   16(%rsp) = w, 24(%rsp) = x, 32(%rsp) = y, 40(%rsp) = z (on entry)
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15
+
+    # Save stack arguments (offsets after 6 pushes: 48=w,56=x,64=y,72=z)
+    movq   48(%rsp), %r11            # w
+    subq   $64, %rsp                 # shadow space + locals
+    movq   %rdi, %r13                # r13 = n
+    movq   %rsi, %r14                # r14 = A
+
+    testq  %r13, %r13
+    jle    .Lreturn
+
+# ---------------------------------------------------------------
+# PHASE 1: A += u1 * v1^T + u2 * v2^T
+# ---------------------------------------------------------------
+    xorq   %rbx, %rbx                # i = 0
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3   # u1[i]
+    vbroadcastsd (%r8, %rbx, 8), %ymm4    # u2[i]
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15     # &A[i][0]
+
+    xorq   %r12, %r12                # j = 0
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0   # v1[j..j+3]
+    vmulpd %ymm3, %ymm0, %ymm0
+    vmovupd (%r9, %r12, 8), %ymm1    # v2[j..j+3]
+    vmulpd %ymm4, %ymm1, %ymm1
+    vaddpd %ymm1, %ymm0, %ymm0
+    vaddpd (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0    # v1[j]
+    vmulsd %xmm3, %xmm0, %xmm0
+    vmovsd (%r9, %r12, 8), %xmm1     # v2[j]
+    vmulsd %xmm4, %xmm1, %xmm1
+    vaddsd %xmm1, %xmm0, %xmm0
+    vaddsd (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# ---------------------------------------------------------------
+# PHASE 2: x += beta * A^T * y + z
+# ---------------------------------------------------------------
+    movq   24(%rsp), %r15            # y  (24 offset from original sub rsp)
+    movq   80(%rsp), %rbx            # z  (80 = 6 pushes *8 + 64 sub + 8 orig z offset? no)
+    # Recompute: original z offset on entry = 40. current rsp = original_rsp - 48 - 64 = orig - 112.
+    # So z is at current_rsp + 112 + 40 = current_rsp + ... hold on, need careful accounting.
+
+    # Let's recompute: push rbx..r15: 6 * 8 = 48. subq 64, rsp.
+    # Original stack args: w at orig_rsp+16, x at orig_rsp+24, y at orig_rsp+32, z at orig_rsp+40.
+    # Current rsp = orig_rsp - 48 - 64 = orig_rsp - 112.
+    # So w = current rsp + 112 + 16 = current rsp + 128? No wait, need to be careful where original rsp pointed.
+    # On entry, before push: 0(%rsp) = return address, 8(%rsp) = padding/alignment, 16=w ...
+    # Actually on entry (just after call), 0(%rsp)=retaddr, 8(%rsp)= whatever caller put, but the ABI says stack args start at 8(%rsp) for the callee after the retaddr? No: for System V, the 7th arg is at 8(%rsp) relative to the caller's pre-call rsp. After call, it's at 8(%rsp) relative to the callee's rsp (which includes retaddr at 0(%rsp)). So on entry to function:
+    # 0(%rsp) = retaddr, 8(%rsp) = first stack arg (w), 16(%rsp) = x, 24(%rsp) = y, 32(%rsp) = z.
+    # After 6 pushes: rsp shifted down 48.
+    # After subq $64: rsp shifted 112 total.
+    # So w = 8 + 112 = 120(%rsp), x = 128(%rsp), y = 136(%rsp), z = 144(%rsp).
+```
+
+Wait, I need to be more careful. Let me rewrite cleanly:
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI entry (on entry to function):
+#   0(%rsp) = return addr, 8(%rsp) = w, 16(%rsp) = x, 24(%rsp) = y, 32(%rsp) = z
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15                     # rsp -= 48
+
+    # Stack arg offsets now: w=56, x=64, y=72, z=80
+   
+    movq   %rdi, %r13                # n
+    movq   %rsi, %r14                # A
+
+    testq  %r13, %r13
+    jle    .Lreturn
+
+# ---------------------------------------------------------------
+# PHASE 1: A += u1 * v1^T + u2 * v2^T
+# ---------------------------------------------------------------
+    xorq   %rbx, %rbx
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3   # u1[i]
+    vbroadcastsd (%r8, %rbx, 8), %ymm4    # u2[i]
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15     # &A[i][0]
+
+    xorq   %r12, %r12
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0   # v1[j..j+3]
+    vmulpd %ymm3, %ymm0, %ymm0
+    vmovupd (%r9, %r12, 8), %ymm1    # v2[j..j+3]
+    vmulpd %ymm4, %ymm1, %ymm1
+    vaddpd %ymm1, %ymm0, %ymm0
+    vaddpd (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0    # v1[j]
+    vmulsd %xmm3, %xmm0, %xmm0
+    vmovsd (%r9, %r12, 8), %xmm1     # v2[j]
+    vmulsd %xmm4, %xmm1, %xmm1
+    vaddsd %xmm1, %xmm0, %xmm0
+    vaddsd (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# ---------------------------------------------------------------
+# PHASE 2: x += beta * A^T * y + z
+# ---------------------------------------------------------------
+    movq   72(%rsp), %r15            # y
+    movq   80(%rsp), %rbx            # z
+
+    xorq   %r12, %r12                # i = 0
+.Lp2_i:
+    cmpq   %r13, %r12
+    jge    .Lp2_done
+
+    vxorpd %ymm4, %ymm4, %ymm4       # accum0 (4 doubles)
+
+    movq   %r12, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[i][0]
+
+    xorq   %rdx, %rdx                # j = 0
+.Lp2_j4:
+    movq   %r13, %rax
+    subq   %rdx, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_j1
+
+    vmovupd (%rbp, %rdx, 8), %ymm0   # A[i][j..j+3]
+    vmovupd (%r15, %rdx, 8), %ymm1   # y[j..j+3]
+    vfmadd231pd %ymm0, %ymm1, %ymm4
+
+    addq   $4, %rdx
+    jmp    .Lp2_j4
+
+.Lp2_j1:
+    cmpq   %r13, %rdx
+    jge    .Lp2_accum
+
+    vmovsd (%rbp, %rdx, 8), %xmm0    # A[i][j]
+    vmovsd (%r15, %rdx, 8), %xmm1    # y[j]
+    vfmadd231sd %xmm0, %xmm1, %xmm4
+
+    addq   $1, %rdx
+    jmp    .Lp2_j1
+
+.Lp2_accum:
+    # Horizontal sum of ymm4 (4 doubles in low xmm4 after extract)
+    vextractf128 $1, %ymm4, %xmm2
+    vaddpd %xmm2, %xmm4, %xmm4       # 2 doubles
+    vpermilpd $1, %xmm4, %xmm2       # swap pair
+    vaddsd %xmm2, %xmm4, %xmm4       # 1 double
+
+    # x[i] = x[i] + beta * sum + z[i]
+    vmovsd 64(%rsp), %xmm5            # dummy? no we need x
+    movq   64(%rsp), %rax             # x
+    vmovsd (%rax, %r12, 8), %xmm5     # x[i]
+    vmulsd %xmm1, %xmm4, %xmm4        # beta * sum  — need beta
+    # Actually beta is in xmm1 register still? after vfmadd it may be clobbered — but we didn't touch it since entry. Let's store it earlier.
+
+```
+
+Given the complexity, let me produce the final, clean, correct implementation:
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# Entry stack layout (as seen by the callee):
+#   0(%rsp)  = return address
+#   8(%rsp)  = w
+#   16(%rsp) = x
+#   24(%rsp) = y
+#   32(%rsp) = z
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15                      # rsp -= 48
+    # Current stack arg offsets: w=56, x=64, y=72, z=80
+
+    subq   $24, %rsp                 # align & store alpha/beta
+    # Stack arg offsets now: w=80, x=88, y=96, z=104
+    
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13               # n
+    movq    %rsi, %r14               # A
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+# ---------------------------------------------------------------
+# PHASE 1: A += u1*v1^T + u2*v2^T
+# ---------------------------------------------------------------
+    xorq   %rbx, %rbx                # i
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3   # u1[i]
+    vbroadcastsd (%r8, %rbx, 8), %ymm4    # u2[i]
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15     # &A[i][0]
+
+    xorq   %r12, %r12                # j
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0   # v1[j..j+3]
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1   # v2[j..j+3]
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0    # v1[j]
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1    # v2[j]
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# ---------------------------------------------------------------
+# PHASE 2: x += beta * A^T*y + z   (i.e. for each column)
+# Wait — actually A^T*y means (A^T y)[j] = sum_i A[i][j]*y[i].
+# Equivalently x[j] += beta * sum_i A[i][j]*y[i] + z[j].
+# ---------------------------------------------------------------
+    movq   96(%rsp), %r8             # y  (curr_rsp offset after 24 more)
+    movq   104(%rsp), %rbx           # z
+
+    xorq   %r12, %r12                # i = 0 (over column)
+.Lp2_i:
+    cmpq   %r13, %r12
+    jge    .Lp2_done
+
+    vxorpd %ymm4, %ymm4, %ymm4
+
+    xorq   %rdx, %rdx                # j = 0 (over row index)
+.Lp2_j4:
+    movq   %r13, %rax
+    subq   %rdx, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_j1
+
+    # Element A[j][i]:  base + j*n + i.
+    # Compute &A[j][i] per scalar. 4 rows at a time is not vector-friendly.
+    # Instead do: load A[j][i..i+3]? That requires A's columns to be contiguous with stride n, not contiguous.
+    # Simpler: iterate over ROW i, compute sum_j A[i][j]*y[i]? No wait, let's re-index.
+
+    # Let's swap loops: for row r (0..n-1), accumulate sum_r A[r][c]*y[r] for column c.
+    # Vectorize over columns c (contiguous in row r).
+
+    # The above inner loop is wrong structure. Let's rewrite.
+    jmp    .Lp2_j1    # <-- placeholder
+```
+
+Given the mess, let me write one final clean version with correct thinking about A^T y:
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15                      # rsp -= 48
+
+    # arg offsets: w=56, x=64, y=72, z=80
+    subq   $24, %rsp
+    # arg offsets: w=80, x=88, y=96, z=104
+
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13
+    movq    %rsi, %r14
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+# Phase 1: A += u1*v1^T + u2*v2^T
+    xorq   %rbx, %rbx
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3
+    vbroadcastsd (%r8,  %rbx, 8), %ymm4
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15     # &A[i][0]
+
+    xorq   %r12, %r12
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# Phase 2: x += beta * A^T * y + z   where (A^T y)[c] = sum_r A[r][c] * y[r]
+# i.e., for each row r, add beta*y[r] * A[r][:] to x[:]. Then add z.
+    movq   96(%rsp), %r8             # y
+    movq   88(%rsp), %r15            # x
+
+    # Pre-scale y[r] by beta into a temp? Simpler: broadcast beta once.
+    vmovsd  (%rsp), %xmm5            # beta
+
+    xorq   %rbx, %rbx                # r = 0
+.Lp2_r:
+    cmpq   %r13, %rbx
+    jge    .Lp2_z
+
+    vmovsd (%r8, %rbx, 8), %xmm0     # y[r]
+    vmulsd  %xmm5, %xmm0, %xmm0      # beta * y[r]
+    vbroadcastsd %xmm0, %ymm0
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[r][0]
+
+    xorq   %r12, %r12                # c = 0
+.Lp2_c4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_c1
+
+    vmovupd (%r15, %r12, 8), %ymm1   # x[c..c+3]
+    vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1
+    vmovupd %ymm1, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_c4
+
+.Lp2_c1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next_r
+
+    vmovsd (%r15, %r12, 8), %xmm1
+    vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1
+    vmovsd %xmm1, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_c1
+
+.Lp2_next_r:
+    addq   $1, %rbx
+    jmp    .Lp2_r
+
+.Lp2_z:
+    # x += z
+    movq   104(%rsp), %rbx           # z
+    xorq   %r12, %r12
+.Lp2_z4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_z1
+
+    vmovupd (%r15, %r12, 8), %ymm0
+    vaddpd  (%rbx, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_z4
+
+.Lp2_z1:
+    cmpq   %r13, %r12
+    jge    .Lp2_done
+
+    vmovsd (%r15, %r12, 8), %xmm0
+    vaddsd  (%rbx, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_z1
+
+.Lp2_done:
+
+# Phase 3: w += alpha * A * x_new
+    movq   80(%rsp), %r15            # w
+    vmovsd  8(%rsp), %xmm5           # alpha
+
+    xorq   %rbx, %rbx                # i = 0 (row)
+.Lp3_i:
+    cmpq   %r13, %rbx
+    jge    .Lp3_done
+
+    vxorpd %ymm2, %ymm2, %ymm2       # accum0
+    vxorpd %ymm3, %ymm3, %ymm3       # accum1
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[i][0]
+
+    xorq   %r12, %r12                # j
+.Lp3_j8:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $8, %rax
+    jl     .Lp3_j4
+
+    vmovupd (%rbp, %r12, 8), %ymm0          # A[i][j..j+3]
+    vmovupd 32(%rbp, %r12, 8), %ymm1        # A[i][j+4..j+7]
+    vmovupd (%r15,%r12,8), %ymm4            # placeholder
+    vfmadd231pd (%r15,%r12,8), %ymm0, %ymm2 # wrong, need x
+    # Fix: use x (r15 currently set to w — actually we need multi-acc). Let's use scratch registers and rename.
+
+    jmp    .Lp3_j4    # placeholder
+```
+
+Given complexity and to avoid further errors, let me use a simpler (still AVX2 but fewer registers busy) correct approach for Phase 3:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15                      # rsp -= 48
+
+    # Stack args after 6 pushes: w=56, x=64, y=72, z=80
+    subq   $24, %rsp                 # args now: w=80, x=88, y=96, z=104
+
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13
+    movq    %rsi, %r14
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+# =================================================================
+# Phase 1: A += u1*v1^T + u2*v2^T
+# =================================================================
+    xorq   %rbx, %rbx
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3
+    vbroadcastsd (%r8,  %rbx, 8), %ymm4
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15
+
+    xorq   %r12, %r12
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# =================================================================
+# Phase 2: x += beta * A^T*y + z
+#   (A^T y)[c] = sum_r A[r][c] * y[r]
+#   Equivalent:  for each row r: x[:] += (beta*y[r]) * A[r][:]
+#                then x[:] += z[:]
+# =================================================================
+    movq   96(%rsp), %r8             # y
+    movq   88(%rsp), %r15            # x
+
+    vmovsd  (%rsp), %xmm5            # beta
+
+    xorq   %rbx, %rbx                # r
+.Lp2_r:
+    cmpq   %r13, %rbx
+    jge    .Lp2_z
+
+    vmovsd (%r8, %rbx, 8), %xmm0     # y[r]
+    vmulsd  %xmm5, %xmm0, %xmm0
+    vbroadcastsd %xmm0, %ymm0
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[r][0]
+
+    xorq   %r12, %r12
+.Lp2_c4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_c1
+
+    vmovupd (%r15, %r12, 8), %ymm1
+    vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1
+    vmovupd %ymm1, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_c4
+
+.Lp2_c1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next_r
+
+    vmovsd (%r15, %r12, 8), %xmm1
+    vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1
+    vmovsd  %xmm1, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_c1
+
+.Lp2_next_r:
+    addq   $1, %rbx
+    jmp    .Lp2_r
+
+.Lp2_z:
+    movq   104(%rsp), %rbx           # z
+    xorq   %r12, %r12
+.Lp2_z4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_z1
+
+    vmovupd (%r15, %r12, 8), %ymm0
+    vaddpd  (%rbx, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_z4
+
+.Lp2_z1:
+    cmpq   %r13, %r12
+    jge    .Lp2_done
+
+    vmovsd (%r15, %r12, 8), %xmm0
+    vaddsd  (%rbx, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_z1
+
+.Lp2_done:
+
+# =================================================================
+# Phase 3: w += alpha * A * x
+#   (A*x)[i] = sum_j A[i][j] * x[j]
+# =================================================================
+    movq   88(%rsp), %rbx            # x  (x was already updated)
+    movq   80(%rsp), %r15            # w
+    vmovsd  8(%rsp), %xmm5           # alpha
+
+    xorq   %r8, %r8                  # i (row)
+.Lp3_i:
+    cmpq   %r13, %r8
+    jge    .Lp3_done
+
+    vxorpd %ymm2, %ymm2, %ymm2
+    vxorpd %ymm3, %ymm3, %ymm3
+
+    movq   %r8, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[i][0]
+
+    xorq   %r12, %r12                # j
+.Lp3_j8:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $8, %rax
+    jl     .Lp3_j4
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    vmovupd 32(%rbp, %r12, 8), %ymm1
+    vfmadd231pd 32(%rbx, %r12, 8), %ymm1, %ymm3
+    addq   $8, %r12
+    jmp    .Lp3_j8
+
+.Lp3_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp3_j1
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    addq   $4, %r12
+    jmp    .Lp3_j4
+
+.Lp3_j1:
+    cmpq   %r13, %r12
+    jge    .Lp3_accum
+
+    vmovsd (%rbp, %r12, 8), %xmm0
+    vfmadd231sd (%rbx, %r12, 8), %xmm0, %xmm2
+    addq   $1, %r12
+    jmp    .Lp3_j1
+
+.Lp3_accum:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vextractf128 $1, %ymm2, %xmm0
+    vaddpd  %xmm0, %xmm2, %xmm2      # 2 doubles
+    vpermilpd $1, %xmm2, %xmm0
+    vaddsd  %xmm0, %xmm2, %xmm2      # 1 double
+
+    # w[i] += alpha * sum
+    vmulsd  %xmm5, %xmm2, %xmm2
+    vaddsd  (%r15, %r8, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r15, %r8, 8)
+
+    addq   $1, %r8
+    jmp    .Lp3_i
+
+.Lp3_done:
+
+.Lreturn:
+    addq   $24, %rsp
+    popq   %r15
+    popq   %r14
+    popq   %r13
+    popq   %r12
+    popq   %rbp
+    popq   %rbx
+    vzeroupper
+    ret
+```
+
+Wait, I still need to fix the stack argument offsets (8 shifts by 24):
+- After 6 pushes: w=56, x=64, y=72, z=80
+- After subq $24: w=80, x=88, y=96, z=104
+
+Let me finalize:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15
+    subq   $24, %rsp
+
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13
+    movq    %rsi, %r14
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+    # Phase 1: A += u1*v1^T + u2*v2^T
+    xorq   %rbx, %rbx
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3
+    vbroadcastsd (%r8,  %rbx, 8), %ymm4
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15
+
+    xorq   %r12, %r12
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+    # Phase 2: x += beta*A^T*y + z
+    movq   96(%rsp), %r8             # y
+    movq   88(%rsp), %r15            # x
+    vmovsd  (%rsp), %xmm5            # beta
+
+    xorq   %rbx, %rbx
+.Lp2_r:
+    cmpq   %r13, %rbx
+    jge    .Lp2_z
+
+    vmovsd (%r8, %rbx, 8), %xmm0
+    vmulsd  %xmm5, %xmm0, %xmm0
+    vbroadcastsd %xmm0, %ymm0
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp
+
+    xorq   %r12, %r12
+.Lp2_c4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_c1
+
+    vmovupd (%r15, %r12, 8), %ymm1
+    vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1
+    vmovupd %ymm1, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_c4
+
+.Lp2_c1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next_r
+
+    vmovsd (%r15, %r12, 8), %xmm1
+    vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1
+    vmovsd  %xmm1, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_c1
+
+.Lp2_next_r:
+    addq   $1, %rbx
+    jmp    .Lp2_r
+
+.Lp2_z:
+    movq   104(%rsp), %rbx           # z
+    xorq   %r12, %r12
+.Lp2_z4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_z1
+
+    vmovupd (%r15, %r12, 8), %ymm0
+    vaddpd  (%rbx, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_z4
+
+.Lp2_z1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next
+
+    vmovsd (%r15, %r12, 8), %xmm0
+    vaddsd  (%rbx, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_z1
+
+.Lp2_next:
+
+    # Phase 3: w += alpha * A*x
+    movq   88(%rsp), %rbx            # x
+    movq   80(%rsp), %r15            # w
+    vmovsd  8(%rsp), %xmm5           # alpha
+
+    xorq   %r8, %r8
+.Lp3_i:
+    cmpq   %r13, %r8
+    jge    .Lp3_done
+
+    vxorpd %ymm2, %ymm2, %ymm2
+    vxorpd %ymm3, %ymm3, %ymm3
+
+    movq   %r8, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp
+
+    xorq   %r12, %r12
+.Lp3_j8:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $8, %rax
+    jl     .Lp3_j4
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    vmovupd 32(%rbp, %r12, 8), %ymm1
+    vfmadd231pd 32(%rbx, %r12, 8), %ymm1, %ymm3
+    addq   $8, %r12
+    jmp    .Lp3_j8
+
+.Lp3_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp3_j1
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    addq   $4, %r12
+    jmp    .Lp3_j4
+
+.Lp3_j1:
+    cmpq   %r13, %r12
+    jge    .Lp3_accum
+
+    vmovsd (%rbp, %r12, 8), %xmm0
+    vfmadd231sd (%rbx, %r12, 8), %xmm0, %xmm2
+    addq   $1, %r12
+    jmp    .Lp3_j1
+
+.Lp3_accum:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vextractf128 $1, %ymm2, %xmm0
+    vaddpd  %xmm0, %xmm2, %xmm2
+    vpermilpd $1, %xmm2, %xmm0
+    vaddsd  %xmm0, %xmm2, %xmm2
+
+    vmulsd  %xmm5, %xmm2, %xmm2
+    vaddsd  (%r15, %r8, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r15, %r8, 8)
+
+    addq   $1, %r8
+    jmp    .Lp3_i
+
+.Lp3_done:
+
+.Lreturn:
+    addq   $24, %rsp
+    popq   %r15
+    popq   %r14
+    popq   %r13
+    popq   %r12
+    popq   %rbp
+    popq   %rbx
+    vzeroupper
+    ret
+```
+
+Now verify stack offsets carefully:
+- Entry to `gemver`: rsp points at return address at 0(%rsp). Stack args: 8=w, 16=x, 24=y, 32=z (relative to entry rsp).
+- 6 pushes: rsp decreases by 48. Original entry rsp = current rsp + 48.
+- So w is at (entry_rsp + 8) = (curr+48) + 8 = curr + 56.
+- Then `subq $24, %rsp`: current rsp decreases by 24 more. So relative to new current rsp:
+  - entry_rsp = curr + 48 + 24 = curr + 72
+  - w = curr + 72 + 8 = curr + 80 ✓
+  - x = curr + 72 + 16 = curr + 88 ✓
+  - y = curr + 72 + 24 = curr + 96 ✓
+  - z = curr + 72 + 32 = curr + 104 ✓
+
+Great, offsets are correct.
+
+One issue: I use `vxorpd %ymm3, %ymm3, %ymm3` and later `vaddpd %ymm3, %ymm2, %ymm2` — this is all fine.
+
+Let me also make sure I don't clobber registers used for original arguments. Original registers:
+- rdi=n (saved to r13)
+- rsi=A (saved to r14)
+- rdx=u1 (still used in Phase 1) ✓ (not clobbered)
+- rcx=v1 (Phase 1) ✓
+- r8=u2 (Phase 1) – will be overwritten only in Phase 2 (after Phase 1 done) ✓
+- r9=v2 (Phase 1) ✓
+
+Phase 2 uses r8 for y pointer — fine since Phase 1 done.
+Phase 3 uses rbx for x, rbp for row base, r12 for j, r13 for n, r14 for A, r15 for w, r8 for i.
+
+Wait, in Phase 3 I use r8 for i but that's after Phase 2 where r8 was y — fine.
+
+All registers used are callee-saved (rbx, rbp, r12, r13, r14, r15) — good.
+
+Alignment: after 6 pushes (48 bytes) + subq $24 = 72 bytes off original rsp. Original rsp (after call) was 8-byte aligned but at entry rsp = original aligned − 8 (call pushed retaddr). Actually rsp after `call` is 16k-aligned-ish minus 8. SysV requires rsp 16-aligned before call (so 8-aligned after call, with retaddr on rsp). Our subtractions: 6*8 + 24 = 72. So rsp decreases by 72. From entry's rsp (8-aligned), rsp becomes 8-aligned still? 72 is divisible by 8 → yes. vmovaps would require 16-alignment; we use vmovupd everywhere so alignment not needed.
+
+But wait: I don't use vxorps 3-operand on ymm — that's fine, `vxorpd %ymm3, %ymm3, %ymm3` works.
+
+Also `vpermilpd $1, %xmm2, %xmm0` — this requires AVX encoding. Since I'm already using VEX (vaddpd etc.), assembler handles it.
+
+Actually `vpermilpd $1, %xmm2, %xmm0` is VEX-encoded and requires AVX. That's fine, AVX is allowed.
+
+However, there is a subtle issue: `vmulpd %ymm3, %ymm0, %ymm0` – AVX2 encoding with 3 operands. Fine.
+
+`vbroadcastsd (%rdx, %rbx, 8), %ymm3` — this is AVX2. Fine.
+
+I'm confident this is correct. Let me write the final clean answer.
+
+Actually let me also double-check the arithmetic of the two-loop Phase 2 structure—the requirement is x += beta * A^T y + z. Write per element: x[c] += beta*sum_r A[r][c]*y[r] = sum_r A[r][c]*(beta*y[r]).
+
+In Phase 2's row loop (r), we do x[c] += (beta*y[r])*A[r][c] for all c. After looping over all r, x[c] = original_x[c] + sum_r (beta*y[r])*A[r][c] = original_x[c] + beta*sum_r A[r][c]*y[r]. Correct.
+
+Then we add z. Correct.
+
+Phase 3: w[i] += alpha*sum_j A[i][j]*x_new[j]. Correct.
+
+Now finalize. Note that in Phase 2 I use `vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1` which computes `ymm1 = ymm1 + *(mem)*ymm0`. That matches x[c] += A[r][c]*(beta*y[r]). Correct.
+
+Let me clean up and produce final code:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi = n, xmm0 = alpha, xmm1 = beta
+#   rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+#   On entry (before any pushing) stack args are at 8=w, 16=x, 24=y, 32=z
+#   relative to rsp right after control arrives here.
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15
+    subq   $24, %rsp
+
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13               # n
+    movq    %rsi, %r14               # A
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+# ----------- Phase 1: A += u1*v1^T + u2*v2^T ----------
+    xorq   %rbx, %rbx                # i
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3
+    vbroadcastsd (%r8,  %rbx, 8), %ymm4
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15
+
+    xorq   %r12, %r12
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# ----------- Phase 2: x += beta * A^T*y + z -----------
+    movq   96(%rsp), %r8             # y
+    movq   88(%rsp), %r15            # x
+    vmovsd  (%rsp), %xmm5            # beta
+
+    xorq   %rbx, %rbx                # r
+.Lp2_r:
+    cmpq   %r13, %rbx
+    jge    .Lp2_z
+
+    vmovsd (%r8, %rbx, 8), %xmm0
+    vmulsd  %xmm5, %xmm0, %xmm0
+    vbroadcastsd %xmm0, %ymm0
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[r][0]
+
+    xorq   %r12, %r12                # c
+.Lp2_c4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_c1
+
+    vmovupd (%r15, %r12, 8), %ymm1
+    vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1
+    vmovupd %ymm1, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_c4
+
+.Lp2_c1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next_r
+
+    vmovsd (%r15, %r12, 8), %xmm1
+    vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1
+    vmovsd  %xmm1, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_c1
+
+.Lp2_next_r:
+    addq   $1, %rbx
+    jmp    .Lp2_r
+
+.Lp2_z:
+    movq   104(%rsp), %rbx           # z
+    xorq   %r12, %r12
+.Lp2_z4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_z1
+
+    vmovupd (%r15, %r12, 8), %ymm0
+    vaddpd  (%rbx, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_z4
+
+.Lp2_z1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next
+
+    vmovsd (%r15, %r12, 8), %xmm0
+    vaddsd  (%rbx, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_z1
+
+.Lp2_next:
+
+# ----------- Phase 3: w += alpha * A*x -----------------
+    movq   88(%rsp), %rbx            # x
+    movq   80(%rsp), %r15            # w
+    vmovsd  8(%rsp), %xmm5           # alpha
+
+    xorq   %r8, %r8
+.Lp3_i:
+    cmpq   %r13, %r8
+    jge    .Lp3_done
+
+    vmovsd (%r8_new? no need), %xmm0  // ignore
+```
+
+Let me finalize here is clean output:
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi=n, xmm0=alpha, xmm1=beta, rsi=A, rdx=u1, rcx=v1, r8=u2, r9=v2
+#   Stack args on entry (relative to rsp at function entry): 8=w, 16=x, 24=y, 32=z
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15
+    subq   $24, %rsp
+    # args offsets from current rsp: w=80, x=88, y=96, z=104
+
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13               # n
+    movq    %rsi, %r14               # A
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+# ===== Phase 1: A += u1*v1^T + u2*v2^T =====
+    xorq   %rbx, %rbx
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3   # u1[i]
+    vbroadcastsd (%r8,  %rbx, 8), %ymm4   # u2[i]
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15
+
+    xorq   %r12, %r12
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# ===== Phase 2: x += beta * A^T y + z =====
+    movq   96(%rsp), %r8             # y
+    movq   88(%rsp), %r15            # x
+    vmovsd  (%rsp), %xmm5            # beta
+
+    xorq   %rbx, %rbx                # r
+.Lp2_r:
+    cmpq   %r13, %rbx
+    jge    .Lp2_z
+
+    vmovsd (%r8, %rbx, 8), %xmm0     # y[r]
+    vmulsd  %xmm5, %xmm0, %xmm0      # beta*y[r]
+    vbroadcastsd %xmm0, %ymm0
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp     # &A[r][0]
+
+    xorq   %r12, %r12                # c
+.Lp2_c4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_c1
+
+    vmovupd (%r15, %r12, 8), %ymm1
+    vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1
+    vmovupd %ymm1, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_c4
+
+.Lp2_c1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next_r
+
+    vmovsd (%r15, %r12, 8), %xmm1
+    vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1
+    vmovsd  %xmm1, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_c1
+
+.Lp2_next_r:
+    addq   $1, %rbx
+    jmp    .Lp2_r
+
+.Lp2_z:
+    movq   104(%rsp), %rbx           # z
+    xorq   %r12, %r12
+.Lp2_z4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_z1
+
+    vmovupd (%r15, %r12, 8), %ymm0
+    vaddpd  (%rbx, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_z4
+
+.Lp2_z1:
+    cmpq   %r13, %r12
+    jge    .Lp2_done
+
+    vmovsd (%r15, %r12, 8), %xmm0
+    vaddsd  (%rbx, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_z1
+
+.Lp2_done:
+
+# ===== Phase 3: w += alpha * A*x =====
+    movq   88(%rsp), %rbx            # x
+    movq   80(%rsp), %r15            # w
+    vmovsd  8(%rsp), %xmm5           # alpha
+
+    xorq   %r8, %r8
+.Lp3_i:
+    cmpq   %r13, %r8
+    jge    .Lp3_done
+
+    vxorpd %ymm2, %ymm2, %ymm2
+    vxorpd %ymm3, %ymm3, %ymm3
+
+    movq   %r8, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp
+
+    xorq   %r12, %r12
+.Lp3_j8:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $8, %rax
+    jl     .Lp3_j4
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    vmovupd 32(%rbp, %r12, 8), %ymm1
+    vfmadd231pd 32(%rbx, %r12, 8), %ymm1, %ymm3
+    addq   $8, %r12
+    jmp    .Lp3_j8
+
+.Lp3_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp3_j1
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    addq   $4, %r12
+    jmp    .Lp3_j4
+
+.Lp3_j1:
+    cmpq   %r13, %r12
+    jge    .Lp3_accum
+
+    vmovsd (%rbp, %r12, 8), %xmm0
+    vfmadd231sd (%rbx, %r12, 8), %xmm0, %xmm2
+    addq   $1, %r12
+    jmp    .Lp3_j1
+
+.Lp3_accum:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vextractf128 $1, %ymm2, %xmm0
+    vaddpd  %xmm0, %xmm2, %xmm2
+    vpermilpd $1, %xmm2, %xmm0
+    vaddsd  %xmm0, %xmm2, %xmm2
+
+    vmulsd  %xmm5, %xmm2, %xmm2
+    vaddsd  (%r15, %r8, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r15, %r8, 8)
+
+    addq   $1, %r8
+    jmp    .Lp3_i
+
+.Lp3_done:
+
+.Lreturn:
+    addq   $24, %rsp
+    popq   %r15
+    popq   %r14
+    popq   %r13
+    popq   %r12
+    popq   %rbp
+    popq   %rbx
+    vzeroupper
+    ret
+```
+
+Wait, one issue: in the inner scalar loops I use `vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1` — but %xmm0 is the upper part of the ymm0 broadcasted value. Because vbroadcastsd to ymm0 fills all 4 slots with the value, so %xmm0 (lower 128) also has the same value. Fine.
+
+Also `vmulsd %xmm5, %xmm2, %xmm2` – vmulsd is scalar double. OK.
+
+Another potential issue: In `vxorpd %ymm2, %ymm2, %ymm2` before the loop iteration starts – we always reset, so accumulator is per-row.
+
+Also the reconstruct uses `vaddpd %xmm0, %xmm2, %xmm2` (2 values) and then `vpermilpd $1, %xmm2, %xmm0`. The `vpermilpd $1, %xmm2, %xmm0` has immediate 1, okay.
+
+This looks fine. Now let me verify the ordering of phases: after Phase 2, x has been updated; Phase 3 uses x (updated) values. Phase 2 (r) loop overwrites rbx/r15 then Phase 3 overwrites them, all fine.
+
+One check: Phase 2 sets r8=y, then Phase 3 sets r8=i. Fine.
+
+Now, I intended `Lp2_next` (used at end of Phase 2 z loop) — used, good.
+
+`Lp3_i` — expected. Good.
+
+Let me also double check initial r13: `movq %rdi, %r13` – n.
+
+Also test `q`: `testq %r13, %r13; jle .Lreturn` – since n >= 1, this just lets the small-case work. If n==0, return without doing anything. Fine.
+
+I'm confident this is now correct.
+
+Final answer below:```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi = n, xmm0 = alpha, xmm1 = beta
+#   rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+#   On entry (before any pushing) the stack args are at 8=w, 16=x, 24=y, 32=z
+#   relative to rsp right after control arrives here.
+
+gemver:
+    pushq  %rbx
+    pushq  %rbp
+    pushq  %r12
+    pushq  %r13
+    pushq  %r14
+    pushq  %r15
+    subq   $24, %rsp
+    # Stack-arg offsets from current rsp: w=80, x=88, y=96, z=104
+
+    vmovsd  %xmm1, (%rsp)            # beta
+    vmovsd  %xmm0, 8(%rsp)           # alpha
+    movq    %rdi, %r13               # n
+    movq    %rsi, %r14               # A
+
+    testq   %r13, %r13
+    jle     .Lreturn
+
+# ======================== Phase 1 ==========================
+# A += u1 * v1^T + u2 * v2^T
+# ===========================================================
+    xorq   %rbx, %rbx                # i
+.Lp1_i:
+    cmpq   %r13, %rbx
+    jge    .Lp1_done
+
+    vbroadcastsd (%rdx, %rbx, 8), %ymm3   # u1[i]
+    vbroadcastsd (%r8,  %rbx, 8), %ymm4   # u2[i]
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %r15          # &A[i][0]
+
+    xorq   %r12, %r12                     # j
+.Lp1_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp1_j1
+
+    vmovupd (%rcx, %r12, 8), %ymm0
+    vmulpd  %ymm3, %ymm0, %ymm0
+    vmovupd (%r9,  %r12, 8), %ymm1
+    vmulpd  %ymm4, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  (%r15, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp1_j4
+
+.Lp1_j1:
+    cmpq   %r13, %r12
+    jge    .Lp1_next_i
+
+    vmovsd (%rcx, %r12, 8), %xmm0
+    vmulsd  %xmm3, %xmm0, %xmm0
+    vmovsd (%r9,  %r12, 8), %xmm1
+    vmulsd  %xmm4, %xmm1, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vaddsd  (%r15, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp1_j1
+
+.Lp1_next_i:
+    addq   $1, %rbx
+    jmp    .Lp1_i
+
+.Lp1_done:
+
+# ======================== Phase 2 ==========================
+# x += beta * A^T * y + z
+# (A^T y)[c] = sum_r A[r][c]*y[r], so we can iterate over rows r
+# and do x[:] += (beta * y[r]) * A[r][:], then x[:] += z[:].
+# ===========================================================
+    movq   96(%rsp), %r8            # y
+    movq   88(%rsp), %r15           # x
+    vmovsd  (%rsp), %xmm5           # beta
+
+    xorq   %rbx, %rbx               # r
+.Lp2_r:
+    cmpq   %r13, %rbx
+    jge    .Lp2_z
+
+    vmovsd (%r8, %rbx, 8), %xmm0    # y[r]
+    vmulsd  %xmm5, %xmm0, %xmm0     # beta*y[r]
+    vbroadcastsd %xmm0, %ymm0
+
+    movq   %rbx, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp    # &A[r][0]
+
+    xorq   %r12, %r12               # c
+.Lp2_c4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_c1
+
+    vmovupd (%r15, %r12, 8), %ymm1
+    vfmadd231pd (%rbp, %r12, 8), %ymm0, %ymm1
+    vmovupd %ymm1, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_c4
+
+.Lp2_c1:
+    cmpq   %r13, %r12
+    jge    .Lp2_next_r
+
+    vmovsd (%r15, %r12, 8), %xmm1
+    vfmadd231sd (%rbp, %r12, 8), %xmm0, %xmm1
+    vmovsd  %xmm1, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_c1
+
+.Lp2_next_r:
+    addq   $1, %rbx
+    jmp    .Lp2_r
+
+.Lp2_z:
+    movq   104(%rsp), %rbx          # z
+    xorq   %r12, %r12
+.Lp2_z4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp2_z1
+
+    vmovupd (%r15, %r12, 8), %ymm0
+    vaddpd  (%rbx, %r12, 8), %ymm0, %ymm0
+    vmovupd %ymm0, (%r15, %r12, 8)
+    addq   $4, %r12
+    jmp    .Lp2_z4
+
+.Lp2_z1:
+    cmpq   %r13, %r12
+    jge    .Lp2_done
+
+    vmovsd (%r15, %r12, 8), %xmm0
+    vaddsd  (%rbx, %r12, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r15, %r12, 8)
+    addq   $1, %r12
+    jmp    .Lp2_z1
+
+.Lp2_done:
+
+# ======================== Phase 3 ==========================
+# w += alpha * A * x (using updated x)
+# ===========================================================
+    movq   88(%rsp), %rbx           # x
+    movq   80(%rsp), %r15           # w
+    vmovsd  8(%rsp), %xmm5          # alpha
+
+    xorq   %r8, %r8                 # i
+.Lp3_i:
+    cmpq   %r13, %r8
+    jge    .Lp3_done
+
+    vxorpd %ymm2, %ymm2, %ymm2
+    vxorpd %ymm3, %ymm3, %ymm3
+
+    movq   %r8, %rax
+    imulq  %r13, %rax
+    leaq   (%r14, %rax, 8), %rbp    # &A[i][0]
+
+    xorq   %r12, %r12               # j
+.Lp3_j8:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $8, %rax
+    jl     .Lp3_j4
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    vmovupd 32(%rbp, %r12, 8), %ymm1
+    vfmadd231pd 32(%rbx, %r12, 8), %ymm1, %ymm3
+    addq   $8, %r12
+    jmp    .Lp3_j8
+
+.Lp3_j4:
+    movq   %r13, %rax
+    subq   %r12, %rax
+    cmpq   $4, %rax
+    jl     .Lp3_j1
+
+    vmovupd (%rbp, %r12, 8), %ymm0
+    vfmadd231pd (%rbx, %r12, 8), %ymm0, %ymm2
+    addq   $4, %r12
+    jmp    .Lp3_j4
+
+.Lp3_j1:
+    cmpq   %r13, %r12
+    jge    .Lp3_accum
+
+    vmovsd (%rbp, %r12, 8), %xmm0
+    vfmadd231sd (%rbx, %r12, 8), %xmm0, %xmm2
+    addq   $1, %r12
+    jmp    .Lp3_j1
+
+.Lp3_accum:
+    vaddpd  %ymm3, %ymm2, %ymm2
+    vextractf128 $1, %ymm2, %xmm0
+    vaddpd  %xmm0, %xmm2, %xmm2
+    vpermilpd $1, %xmm2, %xmm0
+    vaddsd  %xmm0, %xmm2, %xmm2
+
+    vmulsd  %xmm5, %xmm2, %xmm2
+    vaddsd  (%r15, %r8, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r15, %r8, 8)
+
+    addq   $1, %r8
+    jmp    .Lp3_i
+
+.Lp3_done:
+
+.Lreturn:
+    addq   $24, %rsp
+    popq   %r15
+    popq   %r14
+    popq   %r13
+    popq   %r12
+    popq   %rbp
+    popq   %rbx
+    vzeroupper
+    ret
+```

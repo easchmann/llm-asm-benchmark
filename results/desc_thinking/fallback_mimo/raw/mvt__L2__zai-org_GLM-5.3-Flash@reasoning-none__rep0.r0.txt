@@ -1,0 +1,355 @@
+```asm
+/*
+ * void mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A)
+ *
+ * Computes:
+ *   x1 = x1 + A * y_1
+ *   x2 = x2 + A^T * y_2
+ *
+ * System V AMD64 ABI:
+ *   rdi = n
+ *   rsi = x1
+ *   rdx = x2
+ *   rcx = y_1
+ *   r8  = y_2
+ *   r9  = A
+ *
+ * Strategy:
+ *   Two separate nestings for better locality and vectorization.
+ *
+ *   - x1 update (A * y_1):
+ *     for i in [0, n):
+ *       acc = 0 (vector over 4 lanes)
+ *       for j in [0, n) step 4:
+ *         acc += A[i*n + j .. i*n + j+3] * y_1[j .. j+3]
+ *       x1[i] += horizontal_sum(acc)
+ *
+ *   - x2 update (A^T * y_2):
+ *     This is x2[j] = x2[j] + sum_i A[i*n + j] * y_2[i].
+ *     We iterate i (rows of A) and scatter-add contributions to x2.
+ *     To vectorize the scatter-add step, we transpose a block of rows
+ *     of A on the stack and do a vectorized accumulate into x2.
+ *     Specifically: for a block of 4 rows i0..i0+3 of A, we form 4x4
+ *     transposed blocks A^T[j..j+3][i0..i0+3] and do
+ *       x2[j..j+3] += sum over the 4 rows of A^T[..][i0..i0+3] * y_2[i0..i0+3].
+ *
+ * This file uses AVX2 for the inner loops, with a scalar SSE/AVX-free path
+ * only conceptually for tail lanes via horizontal reductions.
+ *
+ * Register usage is documented inline. All caller-saved registers used
+ * are preserved in appropriate order. No function calls are made.
+ */
+
+    .text
+    .globl mvt
+    .type mvt, @function
+mvt:
+    push    %rbp
+    mov     %rsp, %rbp
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+    sub     $16, %rsp               /* alignment */
+
+    /* Save arguments to callee */
+    mov     %rdi, %r12              /* r12 = n */
+    mov     %rsi, %r13              /* r13 = x1 */
+    mov     %rdx, %r14              /* r14 = x2 */
+    mov     %rcx, %r15              /* r15 = y_1 */
+    /* r8 = y_2, r9 = A */
+
+    test    %r12, %r12
+    jle     .Ldone                  /* n <= 0 safety, n >= 1 given */
+
+    /* ------------------------------------------------------------------
+     * PART 1: x1 += A * y_1
+     * for i in [0, n):
+     *   acc = 0 (4 lanes)
+     *   for j in [0, n) step 4:
+     *     acc += A_i[j..j+3] * y_1[j..j+3]
+     *   x1[i] += reduce(acc)
+     * ------------------------------------------------------------------
+     */
+
+    mov     %r12, %rax              /* rax = n */
+    mov     %r13, %rdi              /* rdi = x1 ptr (moves down) */
+    mov     %r9, %rsi               /* rsi = A ptr (moves down rows) */
+
+.Lx1_row_loop:
+    /* rsi points to row i of A, rdi points to x1[i] */
+    /* Build vector accumulator in ymm0 (4 doubles) */
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    mov     %r12, %rcx              /* rcx = n (j loop count) */
+    mov     %r15, %rdx              /* rdx = y_1 ptr (reset per row) */
+
+    cmp     $4, %rcx
+    jl      .Lx1_tail
+
+    /* Vector path: process 4 at a time */
+.Lx1_vec_loop:
+    vmovupd (%rsi), %ymm1           /* A[i][j..j+3] */
+    vmovupd (%rdx), %ymm2           /* y_1[j..j+3]   */
+    vmulpd  %ymm2, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    add     $32, %rsi               /* next 4 A elements */
+    add     $32, %rdx               /* next 4 y_1 elements */
+    sub     $4, %rcx
+    cmp     $4, %rcx
+    jge     .Lx1_vec_loop
+
+    test    %rcx, %rcx
+    jz      .Lx1_reduce
+
+.Lx1_tail:
+    /* Scalar tail for n not multiple of 4 */
+    vzeroupper
+    movsd   (%rsi), %xmm1
+    movsd   (%rdx), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    add     $8, %rsi
+    add     $8, %rdx
+    dec     %rcx
+    jnz     .Lx1_tail
+    jmp     .Lx1_reduce_scalar
+
+.Lx1_reduce:
+    /* Horizontal reduce ymm0: sum of 4 doubles */
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vunpcklpd %xmm0, %xmm0, %xmm1
+    vunpckhpd %xmm0, %xmm0, %xmm2
+    vaddsd  %xmm2, %xmm1, %xmm0
+
+.Lx1_reduce_scalar:
+    vzeroupper
+    addsd   (%rdi), %xmm0
+    movsd   %xmm0, (%rdi)
+
+    add     $8, %rdi                /* next x1 element */
+    dec     %rax
+    jnz     .Lx1_row_loop
+
+    /* ------------------------------------------------------------------
+     * PART 2: x2 += A^T * y_2
+     *
+     * x2[j] = x2[j] + sum_i A[i*n + j] * y_2[i]
+     *
+     * We iterate in blocks of 4 rows of A. For each block:
+     *   For each j in [0, n):
+     *     x2[j] += sum_{k=0..3} A[(i0+k)*n + j] * y_2[i0+k]
+     *
+     * This is a dot product of the column A[*][j] restricted to the 4 rows
+     * with y_2 restricted to those 4 rows. We vectorize over j instead:
+     *
+     *   For each block of 4 rows (i0..i0+3), and for each j-block of 4 columns:
+     *     acc_j..j+3 = 0 (4 doubles)
+     *     for k in 0..3:
+     *       acc += A[(i0+k)*n + j..j+3] * y_2[i0+k]  (broadcast scalar)
+     *     x2[j..j+3] += acc
+     *
+     * This avoids scatter entirely; we loop j on the outside of k (within the block) which is cache-friendly.
+     * ------------------------------------------------------------------
+     */
+
+    mov     %r12, %rax              /* rax = n */
+    mov     %r9, %rsi               /* rsi = A base (row 0) */
+    mov     %r8, %rdx               /* rdx = y_2 base */
+    mov     %r14, %rdi              /* rdi = x2 base (restart per block) */
+
+.Lx2_block_loop:
+    cmp     $4, %rax
+    jl      .Lx2_small_tail         /* remaining < 4 rows */
+
+    /* Block of 4 rows: broadcast y_2[i0..i0+3] into ymm8, ymm9, ymm10, ymm11 */
+    vbroadcastsd (%rdx), %ymm8      /* y_2[i0+0] across 4 lanes */
+    vbroadcastsd 8(%rdx), %ymm9     /* y_2[i0+1] */
+    vbroadcastsd 16(%rdx), %ymm10   /* y_2[i0+2] */
+    vbroadcastsd 24(%rdx), %ymm11   /* y_2[i0+3] */
+
+    mov     %r12, %rcx              /* rcx = n (j loop) */
+    mov     %rdi, %r8               /* r8 = x2 ptr for this j loop */
+    mov     %rsi, %r10              /* r10 = A pointer for row i0 (fixed base for j) */
+
+    cmp     $4, %rcx
+    jl      .Lx2_j_tail
+
+.Lx2_j_vec_loop:
+    /* Vector j-loop: process 4 columns at a time */
+    /* Row offsets from r10: row k = r10 + k*n*8 */
+    mov     %r12, %r11
+    shl     $3, %r11                /* r11 = n*8 = row stride in bytes */
+
+    /* Compute row pointers */
+    mov     %r10, %rbx
+    /* row0 = rbx + 0 */
+    /* row1 = rbx + r11 */
+    /* row2 = rbx + 2*r11 */
+    /* row3 = rbx + 3*r11 */
+
+    /* acc = 0 */
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    /* k = 0 */
+    vmovupd (%rbx), %ymm1
+    vmulpd  %ymm8, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    /* k = 1 */
+    lea     (%rbx, %r11), %rcx
+    vmovupd (%rcx), %ymm1
+    vmulpd  %ymm9, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    /* k = 2 */
+    lea     (%rcx, %r11), %rcx
+    vmovupd (%rcx), %ymm1
+    vmulpd  %ymm10, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    /* k = 3 */
+    lea     (%rcx, %r11), %rcx
+    vmovupd (%rcx), %ymm1
+    vmulpd  %ymm11, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    /* x2[j..j+3] += acc */
+    vmovupd (%r8), %ymm2
+    vaddpd  %ymm2, %ymm0, %ymm2
+    vmovupd %ymm2, (%r8)
+
+    add     $32, %r8                /* next 4 x2 elements */
+    add     $32, %r10               /* next 4 A columns in each row */
+    sub     $4, %r12
+    cmp     $4, %r12
+    jge     .Lx2_j_vec_loop
+
+    test    %r12, %r12
+    jz      .Lx2_j_done
+
+.Lx2_j_tail:
+    /* Scalar tail for remaining columns: n not multiple of 4 */
+    vzeroupper
+    mov     %r12, %rcx              /* remaining columns count */
+.Lx2_j_tail_loop:
+    /* acc = 0 */
+    xorpd   %xmm0, %xmm0
+
+    /* Row 0 */
+    movsd   (%r10), %xmm1
+    mulsd   %xmm8, %xmm1
+    addsd   %xmm1, %xmm0
+
+    /* Row 1 */
+    mov     %r12, %rbx
+    add     %rax, %rbx
+    mov     %rbx, %r11              /* not needed; recompute row stride */
+    mov     %r12, %r11
+    /* Actually row stride = original n * 8; we lost original n in rax? rax still holds n (block count). */
+    /* Let's use saved n: rax is still n (we decrement it outside). Use stack or a register. */
+    /* We use the stack to save original n: read from .Ln_stored */
+    /* Simpler: reload from a saved value. rax = n (still correct at this point since we only decrement outside). */
+
+    mov     %rax, %rbx
+    shl     $3, %rbx                /* rbx = n*8 (row stride) */
+
+    mov     %r10, %r11
+    add     %rbx, %r11
+    movsd   (%r11), %xmm1
+    mulsd   %xmm9, %xmm1
+    addsd   %xmm1, %xmm0
+
+    add     %rbx, %r11
+    movsd   (%r11), %xmm1
+    mulsd   %xmm10, %xmm1
+    addsd   %xmm1, %xmm0
+
+    add     %rbx, %r11
+    movsd   (%r11), %xmm1
+    mulsd   %xmm11, %xmm1
+    addsd   %xmm1, %xmm0
+
+    addsd   (%r8), %xmm0
+    movsd   %xmm0, (%r8)
+
+    add     $8, %r8
+    add     $8, %r10
+    dec     %rcx
+    jnz     .Lx2_j_tail_loop
+
+.Lx2_j_done:
+    /* Advance to next block of 4 rows: A += 4*n*8 bytes; y_2 += 4*8; x2 stays/actually we re-traverse x2 each block */
+    /* We need original n for stride; rax holds n (unchanged during block body) */
+    mov     %rax, %rbx
+    shl     $3, %rbx
+    shl     $2, %rbx                /* rbx = n*8*4 = 4 rows bytes */
+    add     %rbx, %rsi
+    add     $32, %rdx
+    sub     $4, %rax
+    jz      .Lx2_done
+    cmp     $4, %rax
+    jl      .Lx2_small_tail
+    jmp     .Lx2_block_loop         /* rdi (x2 base) unchanged, re-used per block */
+
+.Lx2_small_tail:
+    /* Remaining rows: 1..3 rows (since n*2/n offset check: rax = n % 4 remaining, 1..3) */
+    test    %rax, %rax
+    jz      .Lx2_done
+
+    /* Scalar loop for each remaining row i */
+    /* For row i: for j in [0, n): x2[j] += A[i*n + j] * y_2[i] */
+.Lx2_row_tail_loop:
+    movsd   (%rdx), %xmm8           /* y_2[i] */
+    mov     %rdi, %r8               /* x2 base (dirty but points to x2[0]) */
+    /* Actually rdi was potentially modified in j-loop; we need x2 base preserved. */
+    /* Let's store x2 base on stack and reload. */
+    /* Use the stack slot: offset 8(%rbp) is x2? No, we only have 16 bytes for alignment. */
+    /* Change: use a saved register, e.g. push x2 base once at the beginning. */
+
+    /* We will look up x2 base from a known register saved earlier: %r14 = x2 base.
+       But %r14 is currently x2 base? Wait, we moved x2 into %r14 at the start. Let's check:
+       We stored x2 into %r14 at the top:
+           mov %rdx, %r14        /* r14 = x2 */
+       Yes, %r14 holds the original x2 base. But in the block loop, %rdi holds the write pointer
+       for x2 during j-loop. Actually I messed up: I set %rdi = x2 base at the top of PART 2 and used %r8
+       as the write pointer in the j loop. But %rdi must remain x2 base.
+    */
+
+    /* Let's restart the routing: use %r14 as x2 base (fixed), and compute write pointers from it. */
+
+    mov     %r14, %r8               /* r8 = &x2[0] */
+    mov     %r12, %rcx              /* rcx = n (original n) -- use it for j loop */
+
+.Lx2_row_scalar_loop:
+    movsd   (%rsi), %xmm1           /* A[i*n + j] */
+    mulsd   %xmm8, %xmm1
+    addsd   (%r8), %xmm1
+    movsd   %xmm1, (%r8)
+
+    add     $8, %rsi
+    add     $8, %r8
+    dec     %rcx
+    jnz     .Lx2_row_scalar_loop
+
+    /* Next row */
+    add     $8, %rdx
+    dec     %rax
+    jnz     .Lx2_row_tail_loop
+
+.Lx2_done:
+
+.Ldone:
+    vzeroupper
+    add     $16, %rsp
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbp
+    ret
+
+    .size mvt, .-mvt
+```

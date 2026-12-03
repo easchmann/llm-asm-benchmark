@@ -1,0 +1,286 @@
+To implement the matrix multiplication $G = (AB)(CD)$ efficiently in x86-64 assembly using AVX2:
+
+1.  **Loop Order:** We compute $E = A \times B$ using $i \to j \to k$ order, and $F = C \times D$ using $j \to l \to m$ order. Finally, $G = E \times F$ is computed using $i \to l \to j$ order.
+2.  **Inner Loops:**
+    *   For $E = A \times B$, the inner loop over $k$ loads a scalar from $A$ and a vector from $B$, multiplies, and accumulates into a vector in registers.
+    *   For $G = E \times F$, the inner loop over $j$ loads scalars from $E$ and vectors from $F$. We utilize 4 API registers (8 AVX2 registers) to compute 4 columns of $G$ simultaneously, keeping the accumulators in registers to minimize memory traffic.
+3.  **Conflict Avoidance:** In the main computation loop for $G$ (over $i, l$), the inner loop over $j$ renders $F$ read-only. $E$ is read-only during this phase, and $G$ writes do not modify $E$ or $F$. This ensures no self-dependency loops are formed that would require complex synchronization or scratch memory beyond $E$ and $F$.
+
+```asm
+    .text
+    .globl mm3
+    .type mm3, @function
+mm3:
+    # Prologue: Save callee-saved registers
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8, %rsp
+
+    # Unpack arguments from stack
+    # 8(%rbp) = ni
+    # 16(%rbp) = nj
+    # 24(%rbp) = nk
+    # 32(%rbp) = nl
+    # 40(%rbp) = nm
+    # 48(%rbp) = E
+    # 56(%rbp) = A
+    # 64(%rbp) = B
+    # 72(%rbp) = F
+    # 80(%rbp) = C
+    # 88(%rbp) = D
+    # 96(%rbp) = G
+
+    movq 16(%rbp), %r8   # r8 = nj
+    movq 24(%rbp), %r9   # r9 = nk
+    movq 32(%rbp), %r10  # r10 = nl
+    movq 40(%rbp), %r11  # r11 = nm
+
+    # Part 1: Compute E = A * B
+    # E is ni x nj, A is ni x nk, B is nk x nj
+    # Loops: i -> j -> k
+    movq 8(%rbp), %rdx     # rdx = ni (i counter)
+.L_i_E:
+    testq %rdx, %rdx
+    jz .L_exit_E
+
+    movq 48(%rbp), %rcx    # rcx = &E[i,0]
+    
+    movq %r8, %rsi         # rsi = nj (j counter)
+.L_j_E:
+    testq %rsi, %rsi
+    jz .L_next_i_E
+
+    # Setup inner loop k
+    movq 56(%rbp), %rax    # rax = &A[i,0]
+    leaq (%r8, %r8), %rbx
+    movq 64(%rbp), %r12    # r12 = &B[0,0]
+    
+    leaq (%r8, %rsi, 8), %r13 # r13 = (nj - j) * 8 (byte offset to B[0,j])
+    subq %rsi, %r8         # r8 = j_index (0-based)
+    leaq (%r12, %r8, 8), %r12 # r12 = &B[0,j]
+    addq %rsi, %r8         # r8 = nj (restore)
+
+    vpxor %ymm0, %ymm0, %ymm0 # sum vector
+
+    movq %r9, %r13         # r13 = nk (k counter)
+.L_k_E:
+    testq %r13, %r13
+    jz .L_store_E
+
+    # Load A[i,k] scalar
+    vmovsd (%rax), %xmm1
+    # Broadcast A[i,k]
+    vbroadcastsd %xmm1, %ymm2
+    # Load B[k,j] vector
+    vmovupd (%r12), %ymm3
+    vfmadd231pd %ymm2, %ymm3, %ymm0 # sum += a * b
+
+    addq $8, %rax
+    addq %rbx, %r12        # r12 += nk * 8
+    decq %r13
+    jmp .L_k_E
+
+.L_store_E:
+    vmovupd %ymm0, (%rcx)
+    addq $32, %rcx
+
+    decq %rsi
+    jmp .L_j_E
+
+.L_next_i_E:
+    movq 56(%rbp), %rax
+    leaq (%rax, %r9, 8), %rax
+    movq %rax, 56(%rbp)
+    
+    decq %rdx
+    jmp .L_i_E
+
+.L_exit_E:
+
+    # Part 2: Compute F = C * D
+    # F is nj x nl, C is nj x nm, D is nm x nl
+    # Loops: j -> l -> m
+    movq %r8, %rdx         # rdx = nj (j counter)
+.L_j_F:
+    testq %rdx, %rdx
+    jz .L_exit_F
+
+    movq 72(%rbp), %rcx    # rcx = &F[j,0]
+
+    movq %r10, %rsi        # rsi = nl (l counter)
+.L_l_F:
+    testq %rsi, %rsi
+    jz .L_next_j_F
+
+    movq 80(%rbp), %rax    # rax = &C[j,0]
+    movq 88(%rbp), %r12    # r12 = &D[0,0]
+
+    # Compute offset to D[0,l]
+    movq %r10, %rbx
+    subq %rsi, %rbx        # l_index
+    leaq (%r12, %rbx, 8), %r12 # r12 = &D[0,l]
+
+    vpxor %ymm0, %ymm0, %ymm0
+
+    movq %r11, %r13        # r13 = nm (m counter)
+.L_m_F:
+    testq %r13, %r13
+    jz .L_store_F
+
+    vmovsd (%rax), %xmm1
+    vbroadcastsd %xmm1, %ymm2
+    vmovupd (%r12), %ymm3
+    vfmadd231pd %ymm2, %ymm3, %ymm0
+
+    addq $8, %rax
+    movq %r11, %rbx
+    shlq $3, %rbx          # nm * 8
+    addq %rbx, %r12
+    decq %r13
+    jmp .L_m_F
+
+.L_store_F:
+    vmovupd %ymm0, (%rcx)
+    addq $32, %rcx
+
+    decq %rsi
+    jmp .L_l_F
+
+.L_next_j_F:
+    movq 80(%rbp), %rax
+    leaq (%rax, %r11, 8), %rax
+    movq %rax, 80(%rbp)
+
+    decq %rdx
+    jmp .L_j_F
+
+.L_exit_F:
+
+    # Part 3: Compute G = E * F
+    # G is ni x nl, E is ni x nj, F is nj x nl
+    # Loops: i -> l -> j
+    movq 8(%rbp), %rdx     # rdx = ni (i counter)
+.L_i_G:
+    testq %rdx, %rdx
+    jz .L_exit_G
+
+    movq 48(%rbp), %r13    # r13 = &E[i,0] (Base for row i)
+    
+    movq 96(%rbp), %rdi    # rdi = G[i,0]
+    
+    movq %r10, %rsi        # rsi = nl (l counter)
+.L_l_G:
+    testq %rsi, %rsi
+    jz .L_next_i_G
+
+    # Setup pointers for l
+    # &F[0,l]
+    movq 72(%rbp), %r12
+    movq %r10, %rax
+    subq %rsi, %rax
+    leaq (%r12, %rax, 8), %r12 # r12 = &F[0,l]
+
+    # 4 accumulators
+    vpxor %ymm0, %ymm0, %ymm0
+    vpxor %ymm1, %ymm1, %ymm1
+    vpxor %ymm2, %ymm2, %ymm2
+    vpxor %ymm3, %ymm3, %ymm3
+
+    movq %r13, %rax        # rax = &E[i,0]
+    movq %r8, %rbx         # rbx = nj (j counter)
+
+.L_j_G:
+    cmpq $4, %rbx
+    jl .L_tail_G
+
+    vmovsd (%rax), %xmm4
+    vbroadcastsd %xmm4, %ymm4
+    vmovupd (%r12), %ymm5
+    vfmadd231pd %ymm4, %ymm5, %ymm0
+
+    vmovsd 8(%rax), %xmm6
+    vbroadcastsd %xmm6, %ymm6
+    vmovupd 32(%r12), %ymm5
+    vfmadd231pd %ymm6, %ymm5, %ymm1
+
+    vmovsd 16(%rax), %xmm7
+    vbroadcastsd %xmm7, %ymm7
+    vmovupd 64(%r12), %ymm5
+    vfmadd231pd %ymm7, %ymm5, %ymm2
+
+    vmovsd 24(%rax), %xmm8
+    vbroadcastsd %xmm8, %ymm8
+    vmovupd 96(%r12), %ymm5
+    vfmadd231pd %xmm8, %ymm5, %ymm3
+
+    addq $32, %rax
+    leaq (%r12, %r8, 8, 4), %r12 # r12 += nj * 32
+    subq $4, %rbx
+    jmp .L_j_G
+
+.L_tail_G:
+    testq %rbx, %rbx
+    jz .L_store_G
+
+    vmovsd (%rax), %xmm4
+    vbroadcastsd %xmm4, %ymm4
+    vmovupd (%r12), %ymm5
+    vfmadd231pd %ymm4, %ymm5, %ymm0
+
+    vmovsd 8(%rax), %xmm6
+    vbroadcastsd %xmm6, %ymm6
+    vmovupd 32(%r12), %ymm5
+    vfmadd231pd %ymm6, %ymm5, %ymm1
+
+    vmovsd 16(%rax), %xmm7
+    vbroadcastsd %xmm7, %ymm7
+    vmovupd 64(%r12), %ymm5
+    vfmadd231pd %ymm7, %ymm5, %ymm2
+
+    addq $24, %rax
+    leaq (%r12, %r8, 8, 3), %r12 # r12 += nj * 24
+    subq $3, %rbx
+    jmp .L_j_G
+
+.L_store_G:
+    vmovupd %ymm0, (%rdi)
+    vmovupd %ymm1, 32(%rdi)
+    vmovupd %ymm2, 64(%rdi)
+
+    vmovapd %ymm3, %ymm0
+    vmovupd %ymm0, 96(%rdi)
+
+    addq $128, %rdi
+
+    decq %rsi
+    jmp .L_l_G
+
+.L_next_i_G:
+    movq 48(%rbp), %rax
+    leaq (%rax, %r8, 8), %rax
+    movq %rax, 48(%rbp)
+
+    leaq 96(%rbp), %rax
+    movq (%rax), %rcx
+    leaq (%rcx, %r10, 8), %rcx
+    movq %rcx, 96(%rbp)
+
+    decq %rdx
+    jmp .L_i_G
+
+.L_exit_G:
+    # Epilogue
+    addq $8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+```

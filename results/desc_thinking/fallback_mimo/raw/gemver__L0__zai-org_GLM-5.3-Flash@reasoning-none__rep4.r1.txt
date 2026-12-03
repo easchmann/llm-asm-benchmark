@@ -1,0 +1,175 @@
+```asm
+        .text
+        .globl  gemver
+        .type   gemver, @function
+gemver:
+        # System V arguments:
+        # rdi = n, xmm0 = alpha, xmm1 = beta
+        # rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+        # stack: +8 = w, +16 = x, +24 = y, +32 = z
+
+        pushq   %rbp
+        pushq   %rbx
+        pushq   %r12
+        pushq   %r13
+        pushq   %r14
+        pushq   %r15
+
+        # x86-64 mode: SIGFPE on n <= 0 works, but guard anyway
+        testq   %rdi, %rdi
+        jle     .Lend
+
+        # allocate 8*8 = 64-byte aligned scratch for locals
+        subq    $64, %rsp
+
+        # store floating args to scratch
+        movsd   %xmm0, 0(%rsp)          # alpha
+        movsd   %xmm1, 8(%rsp)          # beta
+
+        # scratch: 16 = A, 24 = n, 32 = w, 40 = x, 48 = y, 56 = z
+        movq    %rsi, 16(%rsp)          # A
+        movq    %rdi, 24(%rsp)          # n
+        movq    %rdx, %rbx              # u1
+        movq    %rcx, %r12              # v1
+        movq    %r8,  %r13              # u2
+        movq    %r9,  %r14              # v2
+
+        # load stack args (offset by 8 from ret-addr + 48 of our pushes + 64 of sub)
+        # after pushes (48 bytes) and sub (64), stack args are at rsp+64+48+8 = rsp+120
+        movq    120(%rsp), %rax         # w
+        movq    %rax, 32(%rsp)
+        movq    128(%rsp), %rax         # x
+        movq    %rax, 40(%rsp)
+        movq    136(%rsp), %rax         # y
+        movq    %rax, 48(%rsp)
+        movq    144(%rsp), %rax         # z
+        movq    %rax, 56(%rsp)
+
+        # =================================================================
+        # Phase 1: A[i][j] += u1[i]*v1[j] + u2[i]*v2[j]
+        # =================================================================
+        movq    16(%rsp), %r10          # A
+        movq    24(%rsp), %r11          # n
+
+        xorq    %rdi, %rdi
+.Li1:
+        # row base A + i*n*8
+        movq    %rdi, %rcx
+        imulq   %r11, %rcx
+        leaq    (%r10,%rcx,8), %r15     # row pointer
+
+        # load u1[i], u2[i] and broadcast
+        vbroadcastsd (%rbx,%rdi,8), %ymm2
+        vbroadcastsd (%r13,%rdi,8), %ymm3
+
+        xorq    %rsi, %rsi
+        movq    %r15, %rcx
+.Lj1:
+        cmpq    %r11, %rsi
+        jge     .Lj1done
+
+        vbroadcastsd (%r12,%rsi,8), %ymm4
+        vbroadcastsd (%r14,%rsi,8), %ymm5
+
+        vmulpd  %ymm2, %ymm4, %ymm6    # u1[i]*v1[j]
+        vmulpd  %ymm3, %ymm5, %ymm7    # u2[i]*v2[j]
+        vaddpd  %ymm7, %ymm6, %ymm6
+        vaddpd  (%rcx), %ymm6, %ymm6
+        vmovupd %ymm6, (%rcx)
+
+        addq    $4, %rsi
+        addq    $32, %rcx
+        jmp     .Lj1
+.Lj1done:
+        addq    $1, %rdi
+        cmpq    %r11, %rdi
+        jl      .Li1
+
+        # =================================================================
+        # Phase 2 + 3: x[i] += beta*A[j][i]*y[j], then x[i] += z[i]
+        # =================================================================
+        movq    16(%rsp), %r10          # A
+        movq    24(%rsp), %r11          # n
+        movq    40(%rsp), %r15          # x
+        movq    48(%rsp), %rax          # y
+        movq    56(%rsp), %r8           # z
+        movsd   0(%rsp), %xmm15         # beta
+
+        xorq    %rdi, %rdi
+.Li2:
+        movsd   (%r15,%rdi,8), %xmm2    # x[i] accumulator
+        xorq    %rsi, %rsi
+.Lj2:
+        cmpq    %r11, %rsi
+        jge     .Lj2done
+
+        # A[j][i] = A[j*n + i]
+        movq    %rsi, %rcx
+        imulq   %r11, %rcx
+        addq    %rdi, %rcx
+        movsd   (%r10,%rcx,8), %xmm3    # A[j][i]
+        mulsd   (%rax,%rsi,8), %xmm3    # * y[j]
+        mulsd   %xmm15, %xmm3           # * beta
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rsi
+        jmp     .Lj2
+.Lj2done:
+        addsd   (%r8,%rdi,8), %xmm2     # + z[i]
+        movsd   %xmm2, (%r15,%rdi,8)
+
+        addq    $1, %rdi
+        cmpq    %r11, %rdi
+        jl      .Li2
+
+        # =================================================================
+        # Phase 4: w[i] += alpha * A[i][j] * x[j]
+        # =================================================================
+        movq    16(%rsp), %r10          # A
+        movq    24(%rsp), %r11          # n
+        movq    32(%rsp), %rbp          # w
+        movq    40(%rsp), %r15          # x
+        movsd   0(%rsp), %xmm15         # alpha
+
+        xorq    %rdi, %rdi
+.Li4:
+        movsd   (%rbp,%rdi,8), %xmm2    # w[i] accumulator
+
+        # row base A + i*n*8
+        movq    %rdi, %rcx
+        imulq   %r11, %rcx
+        leaq    (%r10,%rcx,8), %rcx
+
+        xorq    %rsi, %rsi
+.Lj4:
+        cmpq    %r11, %rsi
+        jge     .Lj4done
+
+        movsd   (%rcx,%rsi,8), %xmm3    # A[i][j]
+        mulsd   (%r15,%rsi,8), %xmm3    # * x[j]
+        mulsd   %xmm15, %xmm3           # * alpha
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rsi
+        jmp     .Lj4
+.Lj4done:
+        movsd   %xmm2, (%rbp,%rdi,8)
+
+        addq    $1, %rdi
+        cmpq    %r11, %rdi
+        jl      .Li4
+
+        # cleanup scratch space
+        addq    $64, %rsp
+
+.Lend:
+        vzeroupper
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+        popq    %rbp
+        ret
+        .size   gemver, .-gemver
+```

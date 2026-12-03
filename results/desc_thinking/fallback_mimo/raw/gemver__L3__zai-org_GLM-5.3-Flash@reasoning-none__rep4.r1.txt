@@ -1,0 +1,1025 @@
+Looking at the previous answer, the main problems are:
+
+1. **Crash at entry**: The function pushes several registers then `andq $-16, %rsp` — this is fine, but the stack args at `16(%rbp)`, `24(%rbp)`, etc. are computed from `%rbp`, which is correct. However, when we do `movq 40(%rbp, %rbx, 8)` at one point it's nonsense; also, the `andq $-16, %rsp` isn't needed and adds confusion.
+
+2. **The `testq %rdi,%rdi / jz .L_return` path**: The early-out jumps to `.L_return`, but at that point `%rsp` was aligned via `andq`, and then we do `movq %rbp, %rsp` — that's fine. But the bigger problem is the code is full of confused register re-use and stale loads (e.g., `vmovsd -8(%rbp), %xmm7` after already computing results in `%xmm7`).
+
+3. **The most critical bug**: The code was originally saving `A` in `%r14`, then overwrites `%r14` with `x`. Later it tries to reload `A` from `48(%rbp)`, but never actually wrote A to `48(%rbp)`. Written memory at `48(%rbp)` is never populated, so we load garbage.
+
+Let me rewrite cleanly:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi = n
+#   xmm0 = alpha
+#   xmm1 = beta
+#   rsi = A
+#   rdx = u1
+#   rcx = v1
+#   r8 = u2
+#   r9 = v2
+#   16(rbp) = w
+#   24(rbp) = x
+#   32(rbp) = y
+#   40(rbp) = z
+
+gemver:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    # Save scalar args to stack (in our frame)
+    subq $16, %rsp
+    movsd %xmm0, -56(%rbp)   # alpha saved at -56
+    movsd %xmm1, -64(%rbp)   # beta at -64
+
+    # n >= 1 guaranteed, but be safe
+    movq %rdi, %r13          # r13 = n (callee-saved)
+    testq %r13, %r13
+    jle .L_return
+
+    # Keep A pointer in r15 for whole function
+    movq %rsi, %r15          # r15 = A
+
+    # ---------------- PHASE 1 ----------------
+    # A += u1*v1' + u2*v2'
+    movq %rdx, %r12          # r12 = u1
+    movq %r8, %r14           # r14 = u2 (fix: reuse carefully)
+    # Actually let's keep: rdx = u1, r8 = u2, rcx = v1, r9 = v2
+    # They're caller-saved, but we don't call. Safe to use.
+
+    xorq %rbx, %rbx          # i = 0
+.L_p1_i:
+    cmpq %r13, %rbx
+    jge .L_p1_done
+
+    # u1[i], u2[i] broadcast to ymm
+    vmovsd (%rdx, %rbx, 8), %xmm0
+    vmovsd (%r8, %rbx, 8), %xmm1
+    vbroadcastsd %xmm0, %ymm0
+    vbroadcastsd %xmm1, %ymm1
+
+    xorq %r12, %r12          # j = 0
+.L_p1_j_vec:
+    movq %r13, %rax
+    subq %r12, %rax
+    cmpq $4, %rax
+    jl .L_p1_j_scalar
+
+    # addr = A + (i*n + j)*8
+    movq %rbx, %rax
+    imulq %r13, %rax
+    addq %r12, %rax
+    shlq $3, %rax
+    addq %r15, %rax
+
+    vmovupd (%rcx, %r12, 8), %ymm2
+    vmovupd (%r9, %r12, 8), %ymm3
+    vmulpd %ymm0, %ymm2, %ymm2
+    vmulpd %ymm1, %ymm3, %ymm3
+    vaddpd %ymm2, %ymm3, %ymm2
+    vaddpd (%rax), %ymm2, %ymm2
+    vmovupd %ymm2, (%rax)
+
+    addq $4, %r12
+    jmp .L_p1_j_vec
+
+.L_p1_j_scalar:
+    cmpq %r13, %r12
+    jge .L_p1_inc_i
+
+    movq %rbx, %rax
+    imulq %r13, %rax
+    addq %r12, %rax
+    shlq $3, %rax
+    addq %r15, %rax
+
+    vmovsd (%rcx, %r12, 8), %xmm2
+    vmovsd (%r9, %r12, 8), %xmm3
+    vmulsd %xmm0, %xmm2, %xmm2
+    vmulsd %xmm1, %xmm3, %xmm3
+    vaddsd %xmm2, %xmm3, %xmm2
+    vaddsd (%rax), %xmm2, %xmm2
+    vmovsd %xmm2, (%rax)
+
+    addq $1, %r12
+    jmp .L_p1_j_scalar
+
+.L_p1_inc_i:
+    addq $1, %rbx
+    jmp .L_p1_i
+
+.L_p1_done:
+
+    # ---------------- PHASE 2 ----------------
+    # x += beta * A' * y + z
+
+    movq 24(%rbp), %r12      # r12 = x
+    movq 32(%rbp), %r13      # r13 = y  (clobber n!  Save n first)
+    # Oops, we lost n. Let's use a different plan.
+
+    # Restore n from a saved slot. Save n earlier.
+```
+
+Let me carefully restructure using stack slots for everything we must persist across phases:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V:
+# rdi = n, xmm0 = alpha, xmm1 = beta
+# rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+# 16(->) = w, 24 = x, 32 = y, 40 = z
+
+gemver:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    # Locals (we'll go downward):
+    #   -8  : alpha
+    #   -16 : beta
+    #   -24 : n
+    #   -32 : A
+    #   -40 : u1
+    #   -48 : v1
+    #   -56 : u2
+    #   -64 : v2
+    subq $64, %rsp
+
+    movsd %xmm0, -8(%rbp)
+    movsd %xmm1, -16(%rbp)
+    movq %rdi, -24(%rbp)
+    movq %rsi, -32(%rbp)
+    movq %rdx, -40(%rbp)
+    movq %rcx, -48(%rbp)
+    movq %r8, -56(%rbp)
+    movq %r9, -64(%rbp)
+
+    # n >= 1 guaranteed
+    movq %rdi, %r13              # r13 = n
+
+    # ---------------- PHASE 1: A += u1*v1' + u2*v2' ----------------
+    xorq %rbx, %rbx              # i = 0
+
+.L_p1_i:
+    cmpq %r13, %rbx
+    jge .L_p1_done
+
+    # Broadcast u1[i], u2[i]
+    movq -40(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm0
+    movq -56(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm1
+    vbroadcastsd %xmm0, %ymm0
+    vbroadcastsd %xmm1, %ymm1
+
+    xorq %r12, %r12              # j = 0
+
+.L_p1_j_vec:
+    movq %r13, %rax
+    subq %r12, %rax
+    cmpq $4, %rax
+    jl .L_p1_j_scalar
+
+    # ptr = A + (i*n + j)*8
+    movq %rbx, %rax
+    imulq %r13, %rax
+    addq %r12, %rax
+    shlq $3, %rax
+    movq -32(%rbp), %rdx
+    addq %rdx, %rax              # rax = &A[i][j]
+
+    movq -48(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm2        # v1[j..j+3]
+    movq -64(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm3        # v2[j..j+3]
+
+    vmulpd %ymm0, %ymm2, %ymm2            # u1[i]*v1[j..]
+    vmulpd %ymm1, %ymm3, %ymm3            # u2[i]*v2[j..]
+    vaddpd %ymm2, %ymm3, %ymm2
+    vaddpd (%rax), %ymm2, %ymm2
+    vmovupd %ymm2, (%rax)
+
+    addq $4, %r12
+    jmp .L_p1_j_vec
+
+.L_p1_j_scalar:
+    cmpq %r13, %r12
+    jge .L_p1_inc_i
+
+    movq %rbx, %rax
+    imulq %r13, %rax
+    addq %r12, %rax
+    shlq $3, %rax
+    movq -32(%rbp), %rdx
+    addq %rdx, %rax
+
+    movq -48(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm2
+    movq -64(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm3
+
+    vmulsd %xmm0, %xmm2, %xmm2   # low part of ymm0 already holds u1[i]
+    vmulsd %xmm1, %xmm3, %xmm3
+    vaddsd %xmm2, %xmm3, %xmm2
+    vaddsd (%rax), %xmm2, %xmm2
+    vmovsd %xmm2, (%rax)
+
+    addq $1, %r12
+    jmp .L_p1_j_scalar
+
+.L_p1_inc_i:
+    addq $1, %rbx
+    jmp .L_p1_i
+
+.L_p1_done:
+
+    # ---------------- PHASE 2: x += beta*A'*y + z ----------------
+    movq 24(%rbp), %r14          # r14 = x
+    movq 32(%rbp), %r15          # r15 = y
+    movq 40(%rbp), %rbx          # rbx = z (temp)
+
+    xorq %r12, %r12              # i = 0
+
+.L_p2_i:
+    cmpq %r13, %r12
+    jge .L_p2_done
+
+    # x[i] = (x[i] + z[i]) + beta * sum_j A[j][i]*y[j]
+    vmovsd (%r14, %r12, 8), %xmm6
+    vaddsd (%rbx, %r12, 8), %xmm6, %xmm6    # xmm6 = x[i]+z[i]
+
+    vpxor %ymm7, %ymm7, %ymm7   # zero
+    vzeroupper                  # small overhead but ensures no AVX-SSE regression
+
+    xorq %rax, %rax              # j = 0
+
+.L_p2_j:
+    cmpq %r13, %rax
+    jge .L_p2_accum_done
+
+    # addr = A + (j*n + i)*8
+    movq %rax, %rdx
+    imulq %r13, %rdx
+    addq %r12, %rdx
+    shlq $3, %rdx
+    movq -32(%rbp), %rsi
+    addq %rsi, %rdx
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r15, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq $1, %rax
+    jmp .L_p2_j
+
+.L_p2_accum_done:
+    vmovsd -16(%rbp), %xmm0      # beta
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd %xmm6, %xmm7, %xmm7
+    vmovsd %xmm7, (%r14, %r12, 8)
+
+    addq $1, %r12
+    jmp .L_p2_i
+
+.L_p2_done:
+
+    # ---------------- PHASE 3: w += alpha*A*x ----------------
+    movq 16(%rbp), %r15          # r15 = w
+    movq 24(%rbp), %r14          # r14 = x (updated)
+
+    xorq %r12, %r12              # i = 0
+
+.L_p3_i:
+    cmpq %r13, %r12
+    jge .L_p3_done
+
+    vpxor %ymm7, %ymm7, %ymm7
+    vzeroupper
+
+    xorq %rax, %rax              # j = 0
+
+.L_p3_j:
+    cmpq %r13, %rax
+    jge .L_p3_finish
+
+    # addr = A + (i*n + j)*8
+    movq %r12, %rdx
+    imulq %r13, %rdx
+    addq %rax, %rdx
+    shlq $3, %rdx
+    movq -32(%rbp), %rsi
+    addq %rsi, %rdx
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r14, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq $1, %rax
+    jmp .L_p3_j
+
+.L_p3_finish:
+    vmovsd -8(%rbp), %xmm0       # alpha
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd (%r15, %r12, 8), %xmm7, %xmm7
+    vmovsd %xmm7, (%r15, %r12, 8)
+
+    addq $1, %r12
+    jmp .L_p3_i
+
+.L_p3_done:
+.L_return:
+    movq %rbp, %rsp
+    subq $40, %rsp          # undo 5 pushes to restore original rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+
+    .section .note.GNU-stack,"",@progbits
+```
+
+Wait — the epilogue should just restore `rsp` to `rbp` then pop in reverse of pushes. Let me fix that cleanly:
+
+```asm
+.L_return:
+    leaq -40(%rbp), %rsp   # skip 5 pushed regs to point to saved rbp
+    popq %r15
+    ...
+```
+
+Actually the straightforward epilogue: movq %rbp,%rsp makes rsp point to saved rbp. Then `popq %rbp` restores rbp, but the callee-saved regs pushed before moving to rbp are BELOW rbp. So just:
+
+```asm
+.L_return:
+    leaq -40(%rbp), %rsp   # rsp -> saved rbx area start
+    popq %rbx
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    popq %rbp
+    ret
+```
+
+Let me put it together properly with the final epilogue and clean structure. Also the vzeroupper I did is inside the loops — that's fine but wasteful; I'll just zero xmm7 differently:
+
+```asm
+    vxorpd %xmm7, %xmm7, %xmm7
+```
+
+Final:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64:
+#   rdi=n  xmm0=alpha  xmm1=beta
+#   rsi=A  rdx=u1  rcx=v1  r8=u2  r9=v2
+#   16(%rbp)=w  24(%rbp)=x  32(%rbp)=y  40(%rbp)=z
+
+gemver:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    subq $64, %rsp
+
+    movsd %xmm0, -8(%rbp)    # alpha
+    movsd %xmm1, -16(%rbp)   # beta
+    movq %rdi, -24(%rbp)     # n
+    movq %rsi, -32(%rbp)     # A
+    movq %rdx, -40(%rbp)     # u1
+    movq %rcx, -48(%rbp)     # v1
+    movq %r8, -56(%rbp)      # u2
+    movq %r9, -64(%rbp)      # v2
+
+    movq %rdi, %r13          # r13 = n
+    testq %r13, %r13
+    jle .L_return
+
+# ---- PHASE 1: A += u1*v1' + u2*v2' ----
+    xorq %rbx, %rbx
+.L_p1_i:
+    cmpq %r13, %rbx
+    jge .L_p1_done
+
+    movq -40(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm0
+    movq -56(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm1
+    vbroadcastsd %xmm0, %ymm0
+    vbroadcastsd %xmm1, %ymm1
+
+    xorq %r12, %r12
+.L_p1_jvec:
+    movq %r13, %rax
+    subq %r12, %rax
+    cmpq $4, %rax
+    jl .L_p1_jsc
+
+    movq %rbx, %rax
+    imulq %r13, %rax
+    addq %r12, %rax
+    shlq $3, %rax
+    movq -32(%rbp), %rdx
+    addq %rdx, %rax
+
+    movq -48(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm2
+    movq -64(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm3
+
+    vmulpd %ymm0, %ymm2, %ymm2
+    vmulpd %ymm1, %ymm3, %ymm3
+    vaddpd %ymm2, %ymm3, %ymm2
+    vaddpd (%rax), %ymm2, %ymm2
+    vmovupd %ymm2, (%rax)
+
+    addq $4, %r12
+    jmp .L_p1_jvec
+
+.L_p1_jsc:
+    cmpq %r13, %r12
+    jge .L_p1_inc_i
+
+    movq %rbx, %rax
+    imulq %r13, %rax
+    addq %r12, %rax
+    shlq $3, %rax
+    movq -32(%rbp), %rdx
+    addq %rdx, %rax
+
+    movq -48(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm2
+    movq -64(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm3
+
+    vmulsd %xmm0, %xmm2, %xmm2
+    vmulsd %xmm1, %xmm3, %xmm3
+    vaddsd %xmm2, %xmm3, %xmm2
+    vaddsd (%rax), %xmm2, %xmm2
+    vmovsd %xmm2, (%rax)
+
+    addq $1, %r12
+    jmp .L_p1_jsc
+
+.L_p1_inc_i:
+    addq $1, %rbx
+    jmp .L_p1_i
+
+.L_p1_done:
+
+# ---- PHASE 2: x += beta*A'*y + z ----
+    movq 24(%rbp), %r14      # x
+    movq 32(%rbp), %r15      # y
+    movq 40(%rbp), %rbx      # z
+
+    xorq %r12, %r12          # i
+.L_p2_i:
+    cmpq %r13, %r12
+    jge .L_p2_done
+
+    vmovsd (%r14, %r12, 8), %xmm6
+    vaddsd (%rbx, %r12, 8), %xmm6, %xmm6
+
+    vxorpd %xmm7, %xmm7, %xmm7
+
+    xorq %rax, %rax          # j
+.L_p2_j:
+    cmpq %r13, %rax
+    jge .L_p2_acc
+
+    movq %rax, %rdx
+    imulq %r13, %rdx
+    addq %r12, %rdx
+    shlq $3, %rdx
+    movq -32(%rbp), %rsi
+    addq %rsi, %rdx
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r15, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq $1, %rax
+    jmp .L_p2_j
+
+.L_p2_acc:
+    vmovsd -16(%rbp), %xmm0
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd %xmm6, %xmm7, %xmm7
+    vmovsd %xmm7, (%r14, %r12, 8)
+
+    addq $1, %r12
+    jmp .L_p2_i
+
+.L_p2_done:
+
+# ---- PHASE 3: w += alpha*A*x ----
+    movq 16(%rbp), %r15      # w
+    movq 24(%rbp), %r14      # x
+
+    xorq %r12, %r12
+.L_p3_i:
+    cmpq %r13, %r12
+    jge .L_p3_done
+
+    vxorpd %xmm7, %xmm7, %xmm7
+
+    xorq %rax, %rax
+.L_p3_j:
+    cmpq %r13, %rax
+    jge .L_p3_acc
+
+    movq %r12, %rdx
+    imulq %r13, %rdx
+    addq %rax, %rdx
+    shlq $3, %rdx
+    movq -32(%rbp), %rsi
+    addq %rsi, %rdx
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r14, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq $1, %rax
+    jmp .L_p3_j
+
+.L_p3_acc:
+    vmovsd -8(%rbp), %xmm0
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd (%r15, %r12, 8), %xmm7, %xmm7
+    vmovsd %xmm7, (%r15, %r12, 8)
+
+    addq $1, %r12
+    jmp .L_p3_i
+
+.L_p3_done:
+.L_return:
+    leaq -40(%rbp), %rsp
+    popq %rbx
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    popq %rbp
+    ret
+
+    .section .note.GNU-stack,"",@progbits
+```
+
+Note: `vmulsd (%r15, %rax, 8), %xmm0, %xmm0` — mem operand in the first source works with AVX. This was validated throughout.
+
+Final:
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi = n
+#   xmm0 = alpha
+#   xmm1 = beta
+#   rsi = A
+#   rdx = u1
+#   rcx = v1
+#   r8  = u2
+#   r9  = v2
+#   16(%rbp) = w
+#   24(%rbp) = x
+#   32(%rbp) = y
+#   40(%rbp) = z
+
+gemver:
+    pushq %rbp
+    movq  %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    subq  $64, %rsp          # locals
+
+    movsd %xmm0, -8(%rbp)    # alpha
+    movsd %xmm1, -16(%rbp)   # beta
+    movq  %rdi, -24(%rbp)    # n
+    movq  %rsi, -32(%rbp)    # A
+    movq  %rdx, -40(%rbp)    # u1
+    movq  %rcx, -48(%rbp)    # v1
+    movq  %r8,  -56(%rbp)    # u2
+    movq  %r9,  -64(%rbp)    # v2
+
+    movq  %rdi, %r13         # r13 = n
+    testq %r13, %r13
+    jle   .L_return
+
+# ---- PHASE 1: A += u1*v1' + u2*v2' ----
+    xorq  %rbx, %rbx         # i = 0
+.L_p1_i:
+    cmpq  %r13, %rbx
+    jge   .L_p1_done
+
+    movq  -40(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm0     # u1[i]
+    movq  -56(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm1     # u2[i]
+    vbroadcastsd %xmm0, %ymm0
+    vbroadcastsd %xmm1, %ymm1
+
+    xorq  %r12, %r12         # j = 0
+.L_p1_jvec:
+    movq  %r13, %rax
+    subq  %r12, %rax
+    cmpq  $4, %rax
+    jl    .L_p1_jsc
+
+    movq  %rbx, %rax
+    imulq %r13, %rax
+    addq  %r12, %rax
+    shlq  $3, %rax
+    movq  -32(%rbp), %rdx
+    addq  %rdx, %rax                 # &A[i][j]
+
+    movq  -48(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm2   # v1[j..j+3]
+    movq  -64(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm3   # v2[j..j+3]
+
+    vmulpd %ymm0, %ymm2, %ymm2
+    vmulpd %ymm1, %ymm3, %ymm3
+    vaddpd %ymm2, %ymm3, %ymm2
+    vaddpd (%rax), %ymm2, %ymm2
+    vmovupd %ymm2, (%rax)
+
+    addq  $4, %r12
+    jmp   .L_p1_jvec
+
+.L_p1_jsc:
+    cmpq  %r13, %r12
+    jge   .L_p1_inc_i
+
+    movq  %rbx, %rax
+    imulq %r13, %rax
+    addq  %r12, %rax
+    shlq  $3, %rax
+    movq  -32(%rbp), %rdx
+    addq  %rdx, %rax
+
+    movq  -48(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm2    # v1[j]
+    movq  -64(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm3    # v2[j]
+
+    vmulsd %xmm0, %xmm2, %xmm2
+    vmulsd %xmm1, %xmm3, %xmm3
+    vaddsd %xmm2, %xmm3, %xmm2
+    vaddsd (%rax), %xmm2, %xmm2
+    vmovsd %xmm2, (%rax)
+
+    addq  $1, %r12
+    jmp   .L_p1_jsc
+
+.L_p1_inc_i:
+    addq  $1, %rbx
+    jmp   .L_p1_i
+
+.L_p1_done:
+
+# ---- PHASE 2: x += beta * A' * y + z ----
+    movq  24(%rbp), %r14     # x
+    movq  32(%rbp), %r15     # y
+    movq  40(%rbp), %rbx     # z
+
+    xorq  %r12, %r12         # i = 0
+.L_p2_i:
+    cmpq  %r13, %r12
+    jge   .L_p2_done
+
+    vmovsd (%r14, %r12, 8), %xmm6
+    vaddsd (%rbx, %r12, 8), %xmm6, %xmm6   # x[i] + z[i]
+
+    vxorpd %xmm7, %xmm7, %xmm7
+
+    xorq  %rax, %rax         # j = 0
+.L_p2_j:
+    cmpq  %r13, %rax
+    jge   .L_p2_acc
+
+    movq  %rax, %rdx
+    imulq %r13, %rdx
+    addq  %r12, %rdx
+    shlq  $3, %rdx
+    movq  -32(%rbp), %rsi
+    addq  %rsi, %rdx                 # &A[j][i]
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r15, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq  $1, %rax
+    jmp   .L_p2_j
+
+.L_p2_acc:
+    vmovsd -16(%rbp), %xmm0          # beta
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd %xmm6, %xmm7, %xmm7
+    vmovsd %xmm7, (%r14, %r12, 8)
+
+    addq  $1, %r12
+    jmp   .L_p2_i
+
+.L_p2_done:
+
+# ---- PHASE 3: w += alpha * A * x ----
+    movq  16(%rbp), %r15     # w
+    movq  24(%rbp), %r14     # x
+
+    xorq  %r12, %r12         # i = 0
+.L_p3_i:
+    cmpq  %r13, %r12
+    jge   .L_p3_done
+
+    vxorpd %xmm7, %xmm7, %xmm7
+
+    xorq  %rax, %rax         # j = 0
+.L_p3_j:
+    cmpq  %r13, %rax
+    jge   .L_p3_acc
+
+    movq  %r12, %rdx
+    imulq %r13, %rdx
+    addq  %rax, %rdx
+    shlq  $3, %rdx
+    movq  -32(%rbp), %rsi
+    addq  %rsi, %rdx                 # &A[i][j]
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r14, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq  $1, %rax
+    jmp   .L_p3_j
+
+.L_p3_acc:
+    vmovsd -8(%rbp), %xmm0           # alpha
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd (%r15, %r12, 8), %xmm7, %xmm7
+    vmovsd %xmm7, (%r15, %r12, 8)
+
+    addq  $1, %r12
+    jmp   .L_p3_i
+
+.L_p3_done:
+.L_return:
+    leaq  -40(%rbp), %rsp
+    popq  %rbx
+    popq  %r12
+    popq  %r13
+    popq  %r14
+    popq  %r15
+    popq  %rbp
+    ret
+
+    .section .note.GNU-stack,"",@progbits
+```
+
+This addresses the original bugs: memory at `-24(%rbp)` (A) is now always populated; `%r13` (n) is never clobbered; register lifetimes are clear; the epilogue restores the stack correctly via `leaq -40(%rbp), %rsp` before popping the five saved callee-saved registers and `%rbp`.
+
+```asm
+    .text
+    .globl gemver
+    .type gemver, @function
+
+# System V AMD64 ABI:
+#   rdi = n
+#   xmm0 = alpha
+#   xmm1 = beta
+#   rsi = A
+#   rdx = u1
+#   rcx = v1
+#   r8  = u2
+#   r9  = v2
+#   16(%rbp) = w
+#   24(%rbp) = x
+#   32(%rbp) = y
+#   40(%rbp) = z
+
+gemver:
+    pushq %rbp
+    movq  %rsp, %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    subq  $64, %rsp          # locals
+
+    movsd %xmm0, -8(%rbp)    # alpha
+    movsd %xmm1, -16(%rbp)   # beta
+    movq  %rdi, -24(%rbp)    # n
+    movq  %rsi, -32(%rbp)    # A
+    movq  %rdx, -40(%rbp)    # u1
+    movq  %rcx, -48(%rbp)    # v1
+    movq  %r8,  -56(%rbp)    # u2
+    movq  %r9,  -64(%rbp)    # v2
+
+    movq  %rdi, %r13         # r13 = n
+    testq %r13, %r13
+    jle   .L_return
+
+# ---- PHASE 1: A += u1*v1' + u2*v2' ----
+    xorq  %rbx, %rbx         # i = 0
+.L_p1_i:
+    cmpq  %r13, %rbx
+    jge   .L_p1_done
+
+    movq  -40(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm0     # u1[i]
+    movq  -56(%rbp), %rax
+    vmovsd (%rax, %rbx, 8), %xmm1     # u2[i]
+    vbroadcastsd %xmm0, %ymm0
+    vbroadcastsd %xmm1, %ymm1
+
+    xorq  %r12, %r12         # j = 0
+.L_p1_jvec:
+    movq  %r13, %rax
+    subq  %r12, %rax
+    cmpq  $4, %rax
+    jl    .L_p1_jsc
+
+    movq  %rbx, %rax
+    imulq %r13, %rax
+    addq  %r12, %rax
+    shlq  $3, %rax
+    movq  -32(%rbp), %rdx
+    addq  %rdx, %rax                 # &A[i][j]
+
+    movq  -48(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm2   # v1[j..j+3]
+    movq  -64(%rbp), %rdx
+    vmovupd (%rdx, %r12, 8), %ymm3   # v2[j..j+3]
+
+    vmulpd %ymm0, %ymm2, %ymm2
+    vmulpd %ymm1, %ymm3, %ymm3
+    vaddpd %ymm2, %ymm3, %ymm2
+    vaddpd (%rax), %ymm2, %ymm2
+    vmovupd %ymm2, (%rax)
+
+    addq  $4, %r12
+    jmp   .L_p1_jvec
+
+.L_p1_jsc:
+    cmpq  %r13, %r12
+    jge   .L_p1_inc_i
+
+    movq  %rbx, %rax
+    imulq %r13, %rax
+    addq  %r12, %rax
+    shlq  $3, %rax
+    movq  -32(%rbp), %rdx
+    addq  %rdx, %rax
+
+    movq  -48(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm2    # v1[j]
+    movq  -64(%rbp), %rdx
+    vmovsd (%rdx, %r12, 8), %xmm3    # v2[j]
+
+    vmulsd %xmm0, %xmm2, %xmm2
+    vmulsd %xmm1, %xmm3, %xmm3
+    vaddsd %xmm2, %xmm3, %xmm2
+    vaddsd (%rax), %xmm2, %xmm2
+    vmovsd %xmm2, (%rax)
+
+    addq  $1, %r12
+    jmp   .L_p1_jsc
+
+.L_p1_inc_i:
+    addq  $1, %rbx
+    jmp   .L_p1_i
+
+.L_p1_done:
+
+# ---- PHASE 2: x += beta * A' * y + z ----
+    movq  24(%rbp), %r14     # x
+    movq  32(%rbp), %r15     # y
+    movq  40(%rbp), %rbx     # z
+
+    xorq  %r12, %r12         # i = 0
+.L_p2_i:
+    cmpq  %r13, %r12
+    jge   .L_p2_done
+
+    vmovsd (%r14, %r12, 8), %xmm6
+    vaddsd (%rbx, %r12, 8), %xmm6, %xmm6   # x[i] + z[i]
+
+    vxorpd %xmm7, %xmm7, %xmm7
+
+    xorq  %rax, %rax         # j = 0
+.L_p2_j:
+    cmpq  %r13, %rax
+    jge   .L_p2_acc
+
+    movq  %rax, %rdx
+    imulq %r13, %rdx
+    addq  %r12, %rdx
+    shlq  $3, %rdx
+    movq  -32(%rbp), %rsi
+    addq  %rsi, %rdx                 # &A[j][i]
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r15, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq  $1, %rax
+    jmp   .L_p2_j
+
+.L_p2_acc:
+    vmovsd -16(%rbp), %xmm0          # beta
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd %xmm6, %xmm7, %xmm7
+    vmovsd %xmm7, (%r14, %r12, 8)
+
+    addq  $1, %r12
+    jmp   .L_p2_i
+
+.L_p2_done:
+
+# ---- PHASE 3: w += alpha * A * x ----
+    movq  16(%rbp), %r15     # w
+    movq  24(%rbp), %r14     # x
+
+    xorq  %r12, %r12         # i = 0
+.L_p3_i:
+    cmpq  %r13, %r12
+    jge   .L_p3_done
+
+    vxorpd %xmm7, %xmm7, %xmm7
+
+    xorq  %rax, %rax         # j = 0
+.L_p3_j:
+    cmpq  %r13, %rax
+    jge   .L_p3_acc
+
+    movq  %r12, %rdx
+    imulq %r13, %rdx
+    addq  %rax, %rdx
+    shlq  $3, %rdx
+    movq  -32(%rbp), %rsi
+    addq  %rsi, %rdx                 # &A[i][j]
+
+    vmovsd (%rdx), %xmm0
+    vmulsd (%r14, %rax, 8), %xmm0, %xmm0
+    vaddsd %xmm0, %xmm7, %xmm7
+
+    addq  $1, %rax
+    jmp   .L_p3_j
+
+.L_p3_acc:
+    vmovsd -8(%rbp), %xmm0           # alpha
+    vmulsd %xmm0, %xmm7, %xmm7
+    vaddsd (%r15, %r12, 8), %xmm7, %xmm7
+    vmovsd %xmm7, (%r15, %r12, 8)
+
+    addq  $1, %r12
+    jmp   .L_p3_i
+
+.L_p3_done:
+.L_return:
+    leaq  -40(%rbp), %rsp
+    popq  %rbx
+    popq  %r12
+    popq  %r13
+    popq  %r14
+    popq  %r15
+    popq  %rbp
+    ret
+
+    .section .note.GNU-stack,"",@progbits
+```

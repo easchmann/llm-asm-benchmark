@@ -1,0 +1,492 @@
+```asm
+.globl mvt
+.text
+mvt:
+    // Arguments:
+    // rdi = n
+    // rsi = x1
+    // rdx = x2
+    // rcx = y_1
+    // r8  = y_2
+    // r9  = A
+
+    // rdi = n
+    // rsi = x1
+    // rdx = x2
+    // rcx = y_1
+    // r8  = y_2
+    // r9  = A
+
+    // Keep n in rbx (callee-saved) if we want, but we can use other registers
+    // Since we are leaf function and only need registers, we can use r10, r11, etc.
+
+    // The function computes two matrix-vector products.
+    // First loop: x1[i] += sum_j A[i*n + j] * y_1[j]
+    // Second loop: x2[i] += sum_j A[j*n + i] * y_2[j]
+
+    // We'll implement this efficiently using vectorized inner loops.
+
+    // Plan:
+    // For fixed i (row of A, column of A for x2), we iterate j in chunks of 4 (for AVX2 double).
+    // Load A block and y vector block, multiply, accumulate in a vector register, then add.
+
+    // We have enough registers to keep pointers.
+
+    // Breakdown:
+    // rdi = n (load into rax for loops, but keep in rdi or r12)
+    // Save nothing? We modify rdi, rsi, rdx, rcx, r8, r9, rax, r10, r11 (caller-save)
+    // We can use them freely.
+
+    // We'll use:
+    // rdi = n
+    // rsi = x1 base / pointer
+    // rdx = x2 base / pointer
+    // rcx = y_1 base
+    // r8  = y_2 base
+    // r9  = A base
+    // r10 = loop counter i
+    // r11 = j counter
+
+    // Since we do two separate nested loops, we need to reset pointers each time.
+
+    // --- First loop: x1[i] += sum_j A[i*n + j] * y_1[j] ---
+
+    xor r10, r10          // i = 0
+
+.loop_i_x1:
+    cmp r10, rdi
+    jge .loop_i_x1_done
+
+    // Compute &A[i*n]
+    mov rax, r10
+    mul rdi               // rdx:rax = i * n
+    // But mul overwrites rdx! We need rdx for x2 later, but we'll rewrite it.
+    // Actually, we can't use mul because it clobbers rdx. Let's use imul.
+    // Correct approach: imul rax, rdi, r10  or  mov rax, r10; imul rax, rdi
+    // We already did mul. Let's undo and restart this step.
+
+    // Actually, rdx is currently x2. We must not destroy it in the first loop's j-progress.
+    // Let's use r12 for x2 pointer instead, and r13 for something? No, we are not allowed to clobber r12-r15 without saving.
+    // Wait, we are not allowed to clobber r12-r15 without saving. Since it's a function we can save them on stack.
+
+    // Let's save r12, r13, r14, r15 to be safe if we want. Actually we can just use caller-save registers only: rax, rcx, rdx, rsi, rdi, r8-r11.
+
+    // Rework:
+
+    // Registers:
+    // rdi = n
+    // rsi = x1 ptr (current row)
+    // rdx = x2 ptr (current row)
+    // rcx = y_1 base
+    // r8  = y_2 base
+    // r9  = A base
+    // r10 = i
+    // r11 = j
+
+    // We need one more register for A pointer or base index. Use rax.
+
+    // Let's just use stack to save nothing since we only use caller-saves.
+
+    // First loop (x1):
+    // for i in 0..n-1:
+    //   acc_vec = 0 (zeroed ymm)
+    //   for j in 0..3: leftover handled at end
+    //     ymm0 = A[i*n+j] and A[i*n+j+1], etc.
+    //     ymm1 = y_1[j]
+    //     acc += ymm0 * ymm1
+    //   sum acc -> scalar
+    //   x1[i] += scalar
+
+    // Implementation:
+
+    xor r10, r10           // i = 0
+
+.i_loop_x1:
+    cmp r10, rdi
+    jge .i_loop_x1_done
+
+    // rax = A + i*n*8
+    mov rax, r10
+    imul rax, rdi          // rax = i * n
+    shl rax, 3             // rax = i * n * 8 (byte offset)
+    add rax, r9            // rax = &A[i*n]
+
+    // acc vector = 0
+    vpxor ymm0, ymm0, ymm0 // acc vec
+
+    // j loop
+    xor r11, r11           // j = 0
+
+.j_loop_x1:
+    cmp r11, rdi
+    jge .j_loop_x1_done
+
+    // Check remaining length
+    mov rcx, rdi           // rcx = n
+    sub rcx, r11           // rcx = n - j (remaining)
+    cmp rcx, 4
+    jl .j_loop_x1_vec_end
+
+    // Vector path (4 doubles)
+    vmovupd ymm1, [rax]            // A[i*n+j .. j+3]
+    vmovupd ymm2, [r8 + r11*8 + (y_1_base?)] // Wait, y_1 is in some register.
+
+    // We need y_1 base. It was in rcx but we clobbered rcx with remaining count.
+    // Shift registers around.
+
+    // Let's instruct register allocation more carefully.
+    // Alloc:
+    // rdi = n
+    // rsi = x1 (output first)
+    // rdx = x2 (output second)
+    // rcx = y_1 (input)
+    // r8 = y_2 (input)
+    // r9 = A (input)
+
+    // First loop x1:
+    // rax = A ptr (row i, col j)
+    // r10 = i
+    // r11 = j
+    // We need y_1 pointer. We can just use rcx directly (it is y_1 base).
+    // To compute y_1[j], it is [rcx + r11*8].
+
+    // Correction of vector line above:
+    // vmovupd ymm2, [rcx + r11*8]
+
+    // Let's rewrite the whole logic cleanly.
+
+    // Total plan reset:
+    // We will implement the two loops sequentially.
+
+    // --- Loop 1 (x1) ---
+    xor r10, r10                 // i = 0
+.loop1_i:
+    cmp r10, rdi
+    jge .loop1_i_done
+
+    // A_ptr = A + i * n * 8
+    mov rax, r10
+    imul rax, rdi
+    lea rax, [r9 + rax*8]
+
+    // Accumulator vec = 0
+    vpxor ymm0, ymm0, ymm0
+
+    xor r11, r11                 // j = 0
+.loop1_j:
+    // remaining = n - j
+    mov rax_tmp... wait, rax is A_ptr. Don't clobber.
+    // Use another register for remaining.
+    // Use rcx for y_1, but we can compute remaining with rsp? No.
+
+    // Since we are at the start of j loop, n - j = n - r11.
+    // We can just check r11 + 4 <= n using lea and compare.
+
+    lea rax_chk, [r11 + 4]
+    cmp rax_chk, rdi
+    jg .loop1_j_tail
+
+    // Vector load 4 doubles of A
+    vmovupd ymm1, [rA_ptr + 0]
+    // ymm2 = y_1[j .. j+3]
+    vmovupd ymm2, [rcx + r11*8]
+
+    vfmadd231pd ymm0, ymm1, ymm2
+
+    add r11, 4
+    add rA_ptr, 32
+    jmp .loop1_j
+
+.loop1_j_tail:
+    cmp r11, rdi
+    jge .loop1_j_done
+
+    vmovsd xmm1, [rA_ptr]
+    vmovsd xmm2, [rcx + r11*8]
+    vfmadd231sd xmm0, xmm1, xmm2
+
+    add r11, 1
+    add rA_ptr, 8
+    jmp .loop1_j_tail
+
+.loop1_j_done:
+    // Horizontal add ymm0
+    vextractf128 xmm3, ymm0, 1
+    vaddpd xmm3, xmm3, xmm0
+    vhaddpd xmm3, xmm3, xmm3
+
+    // x1[i] += scalar sum
+    vmovsd xmm4, [rsi + r10*8]
+    vaddsd xmm4, xmm4, xmm3
+    vmovsd [rsi + r10*8], xmm4
+
+    add r10, 1
+    jmp .loop1_i
+
+.loop1_i_done:
+
+    // --- Loop 2 (x2) ---
+    // for i = 0; i < n; i++
+    //   for j = 0; j < n; j++
+    //     x2[i] += A[j*n + i] * y_2[j]
+
+    // This one is a column access of A. Rows of A are n*8 bytes apart.
+    // For fixed i, j goes from 0 to n-1. A[j*n + i] is A_base + j*n*8 + i*8.
+    // The stride between iterations of j is n*8.
+
+    xor r10, r10                 // i = 0
+.loop2_i:
+    cmp r10, rdi
+    jge .loop2_i_done
+
+    // A_ptr = A + i*8 (this is the start of column i at row 0)
+    lea rAx, [r9 + r10*8]
+
+    // Accumulator scalar (can't vectorize easily due to stride, but we can unroll scalar)
+    // Actually vectorizing strided access needs gathers (AVX2).
+    // We can use gathers, but it might be slow. Or just scalar unrolled.
+
+    // Let's do scalar accumulation in xmm0.
+    vpxor xmm0, xmm0, xmm0
+
+    xor r11, r11                 // j = 0
+.loop2_j:
+    cmp r11, rdi
+    jge .loop2_j_done
+
+    // A[j*n + i] = [rAx + r11 * n * 8]
+    // Compute offset index: r11 * n * 8.
+    // We can just increment a pointer by n*8 at each step.
+
+    // Let's just use indexing:
+    // vmulsd ... looks like:
+    // vmovsd xmm1, [rAx + r11 * rdi * 8]  -- No scaled by variable index is not allowed.
+    // We have to use rax to compute index.
+
+    // Let's maintain running pointer rA_col in a register.
+    // But rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11 taken or needed.
+    // Let's use rax for the running pointer.
+
+    // Revised allocations for loop 2:
+    // rdi = n
+    // rdx = x2 base/ptr
+    // r8 = y_2 base
+    // r9 = A base
+    // r10 = i
+    // r11 = j
+    // rax = running pointer to A[j*n + i]
+
+    // At start of loop2_j, set rax = r9 + r10*8 + j*n*8. But we increment j.
+    // Offset step is n*8. We can compute rdi*8 in a register.
+
+    // Use rcx for stride = n*8
+
+    // At .loop2_i start:
+    lea rcx, [rdi*8]            // rcx = n * 8 (row stride in bytes)
+    lea rax, [r9 + r10*8]       // rax = &A[0*n + i]
+
+    xor r11, r11                 // j = 0
+.loop2_j:
+    cmp r11, rdi
+    jge .loop2_j_done
+
+    vmovsd xmm1, [rax]
+    vmovsd xmm2, [r8 + r11*8]
+    vfmadd231sd xmm0, xmm1, xmm2
+
+    add rax, rcx                 // ptr += n*8
+    add r11, 1
+    jmp .loop2_j
+
+.loop2_j_done:
+    // x2[i] += scalar sum
+    vmovsd xmm4, [rdx + r10*8]
+    vaddsd xmm4, xmm4, xmm0
+    vmovsd [rdx + r10*8], xmm4
+
+    add r10, 1
+    jmp .loop2_i
+
+.loop2_i_done:
+    ret
+
+.data
+// None
+```
+Because this is getting messy in line-by-line comments, here is the clean implementation.
+
+```asm
+.globl mvt
+.text
+mvt:
+	// Arguments:
+	// rdi = n
+	// rsi = x1
+	// rdx = x2
+	// rcx = y_1
+	// r8  = y_2
+	// r9  = A
+
+    // We will preserve rcx (y_1) and r8 (y_2) by using them as bases.
+    // Registers:
+    // rdi = n
+    // rsi = x1 pointer
+    // rdx = x2 pointer
+    // rcx = y_1 pointer
+    // r8  = y_2 pointer
+    // r9  = A pointer
+    // r10 = i (outer loop)
+    // r11 = j (inner loop)
+    // rax = running pointer for A
+    // r8 is y_2, we can use rax for A running.
+    // For the loops, we'll use rax, r10, r11.
+
+    // --- Loop 1 (x1) ---
+    // x1[i] += sum_j A[i*n + j] * y_1[j]
+
+    xor r10, r10                 // i = 0
+
+.L_i_1:
+    cmp r10, rdi
+    jge .L_i_1_done
+
+    // rax = &A[i*n]
+    mov rax, r10
+    imul rax, rdi
+    lea rax, [r9 + rax*8]
+
+    // Accumulator vec = 0
+    vpxor ymm0, ymm0, ymm0
+
+    xor r11, r11                 // j = 0
+
+.L_j_1:
+    // check if 4 elements fit: j + 4 <= n
+    lea rax_chk, [r11 + 4]
+    cmp rax_chk, rdi
+    jg .L_j_1_tail
+
+    vmovupd ymm1, [rax]          // A row chunk
+    vmovupd ymm2, [rcx + r11*8]  // y_1 chunk
+
+    vfmadd231pd ymm0, ymm1, ymm2
+
+    add r11, 4
+    add rax, 32
+    jmp .L_j_1
+
+.L_j_1_tail:
+    cmp r11, rdi
+    jge .L_j_1_done
+
+    vmovsd xmm1, [rax]
+    vmovsd xmm2, [rcx + r11*8]
+    vfmadd231sd xmm0, xmm1, xmm2
+
+    add r11, 1
+    add rax, 8
+    jmp .L_j_1_tail
+
+.L_j_1_done:
+    // Horizontal add ymm0
+    vextractf128 xmm3, ymm0, 1
+    vaddpd xmm3, xmm3, xmm0
+    vhaddpd xmm3, xmm3, xmm3
+
+    // x1[i] += scalar sum
+    vmovsd xmm4, [rsi + r10*8]
+    vaddsd xmm4, xmm4, xmm3
+    vmovsd [rsi + r10*8], xmm4
+
+    add r10, 1
+    jmp .L_i_1
+
+.L_i_1_done:
+
+    // --- Loop 2 (x2) ---
+    // x2[i] += sum_j A[j*n + i] * y_2[j]
+
+    xor r10, r10                 // i = 0
+
+.L_i_2:
+    cmp r10, rdi
+    jge .L_i_2_done
+
+    // rcx = stride = n * 8
+    lea rcx_, [rdi*8]   // Hmm we need a free register.
+    // We can just use rax as the running pointer and compute the step each time
+    // or just compute offset.
+    // Let's use rax as running pointer for A column.
+    // rax = &A[i] (which is &A[0*n + i])
+    lea rax, [r9 + r10*8]
+
+    // stride register. We can use r12? No, callee save.
+    // Let's use rbx? No, callee save.
+    // Let's use a caller save register that's free. r8 is used as y_2 base.
+    // What about rdx? It's x2 base (needed every time i increments).
+    // What about rsi? x1 base (not needed anymore).
+    // BUT we want to be clean. Let's just use [r9 + rax_idx * rdi * 8].
+    // We only have one variable scaling for index.
+
+    // Simplify: compute distance in bytes = rdi * 8. Use r8 as y_2 base, so keep it.
+    // Use rdi as n.
+    // Use r12 temporarily? Or better, compute JSR...
+
+    // Actually, we can do scalar unrolled inner loop with pointer arithmetic, using an increment.
+    // We can pass the increment in xmm, or just calculate `r11 * rdi * 8`.
+
+    // Correct instruction to do A[j*n + i]:
+    // Since j is an integer count, we can offset rax by `n*8` each iteration.
+    // Representation:
+    //   offset = j * n * 8
+    // We can use `lea` but it only scales by 1, 2, 4, 8.
+
+    // Let's do a scalar inner loop but accumulators unrolled.
+    // Even better: use gather! AVX2 gathers.
+    // vgatherqpd ymm1, [rax + r11*8]... no, gather takes index vector.
+    // Indices are j*n + i.
+    // ymm indices = [0*n, 1*n, 2*n, 3*n] + i.
+    // We can generate indices easily.
+    // But gather is usually slow.
+
+    // Let's just do scalar.
+    // We need a register for stride (n*8).
+    // Save rsi (x1 pointer) to stack if we need it, or just use it.
+    // Since we are done with x1 loop, rsi is free!
+    // We can use rsi to hold the row stride `n*8`.
+
+    // Save rsi to stack just in case we respect strict ABI about rsi being preserved??
+    // rsi is caller-save! We don't need to save it.
+
+    // So use rsi = n * 8.
+
+    lea rsi, [rdi*8]            // rsi = n * 8 (stride)
+    lea rax, [r9 + r10*8]       // rax = &A[i]
+
+    vpxor xmm0, xmm0, xmm0      // acc scalar
+
+    xor r11, r11                // j = 0
+
+.L_j_2:
+    cmp r11, rdi
+    jge .L_j_2_done
+
+    vmovsd xmm1, [rax]
+    vmovsd xmm2, [r8 + r11*8]
+    vfmadd231sd xmm0, xmm1, xmm2
+
+    add rax, rsi
+    add r11, 1
+    jmp .L_j_2
+
+.L_j_2_done:
+    vmovsd xmm4, [rdx + r10*8]
+    vaddsd xmm4, xmm4, xmm0
+    vmovsd [rdx + r10*8], xmm4
+
+    add r10, 1
+    jmp .L_i_2
+
+.L_i_2_done:
+    ret
+```

@@ -1,0 +1,391 @@
+```asm
+    .text
+    .globl sort8
+    .type sort8, @function
+sort8:
+    # Arguments:
+    # rdi = n (number of elements)
+    # rsi = a (pointer to the array)
+
+    # Check if n is zero (though problem states it's positive multiple of 8)
+    test rdi, rdi
+    jz .Ldone
+
+    # We need a counter for the number of groups (n / 8)
+    mov rcx, rdi
+    shr rcx, 3
+
+    # rsi will be our iterator pointer 'aptr'
+    # rcx is the loop counter
+
+.Lloop:
+    # Load 8 longs into YMM registers
+    # We use two YMM registers (256-bit) to hold 8 x 32-bit integers? 
+    # Wait, 8 x 64-bit longs = 512 bits. We need 4 YMM registers (8 x 32-bit) or 2 XMM? 
+    # To hold 8 x 64-bit, we need 4 XMM or 2 YMM registers.
+    # Actually, let's use 4 XMM registers to hold 8 x 64-bit values?
+    # Or better, let's treat them as 8 x 32-bit if possible... no, they are long (64-bit).
+    # Actually, to sort 8 items, we can use a sorting network.
+    # Let's store the 8 items in YMM registers. 
+    # Since long is 64-bit, we can load 4 into ymm0 and 4 into ymm1.
+
+    vmovdqu ymm0, [rsi]        # Load a[0..3]
+    vmovdqu ymm1, [rsi+32]     # Load a[4..7]
+
+    # Sorting Network for 8 elements (BATCHER's Network)
+    # We have 8 elements in ymm0 (0,1,2,3) and ymm1 (4,5,6,7).
+    # But AVX2 integer operations on 64-bit are limited to add/sub/min/max/comparisons.
+    # We can use vpminsq/vpmaxsq (AVX512) -> NOT ALLOWED.
+    # AVX2 has vpminsd/vpmaxsd (32-bit signed) but NO 64-bit signed min/max.
+    # We must use comparisons and blends.
+    # Comparison: vpcmpgtq (AVX2). If a > b, mask all 1s.
+
+    # Helper macro concept:
+    # Swap(a, b) where indices are in registers.
+    # Let's denote registers: 
+    # ymm0: z0, z1, z2, z3 (64-bit lanes)
+    # ymm1: z4, z5, z6, z7
+
+    # Compare and Swap elements in ymm0 (z0, z1, z2, z3)
+    # We need to permute lanes to compare z0 vs z1, z2 vs z3.
+    # Permutation: vpermq ymm, ymm, imm. 
+    # To put z1 in pos 0, z0 in pos 1, z3 in pos 2, z2 in pos 3: 
+    # Indices: 1, 0, 3, 2. Imm: 00 01 11 10 -> 0x1E (2);
+
+    # 1. Compare z0 vs z1 and z2 vs z3.
+    vpermq ymm2, ymm0, 0x1E  # ymm2 = [1, 0, 3, 2] of ymm0
+    vpcmpgtq ymm3, ymm0, ymm2 # mask = ymm0 > ymm2
+    # z0 > z1? If mask bit is set, we swap.
+    vmovdqa ymm4, ymm0       # save old
+    vblendvpd ymm0, ymm2, ymm4, ymm3 # min
+    vblendvpd ymm2, ymm4, ymm2, ymm3 # max (currently in ymm2 at swapped pos)
+    # Actually, we want:
+    # new_a = min(a, perm(a))
+    # new_b = max(a, perm(a)) but in original perm(a) position.
+    # Let's refine.
+    # mask = (z0 > z1) at P0, (z1 > z0) at P1, ...
+    # vpcmpgtq compares elementwise. 
+    # ymm3[0] = z0 > z1. ymm3[1] = z1 > z0.
+    # ymm2[0] = z1. ymm2[1] = z0.
+    # We want new ymm0[0] = min(z0, z1), new ymm0[1] = max(z0, z1).
+    # The mask logic:
+    # If we compare ymm0 vs ymm2:
+    # P0: z0 vs z1. If z0 > z1 (1), take z1 (from ymm2). Else take z0.
+    # P1: z1 vs z0. If z1 > z0 (1), take z0 (from ymm2). Else take z1.
+    # This sorts (P0, P1) and (P2, P3).
+    vmovdqa ymm5, ymm2       # ymm5 holds swapped values (1,0,3,2)
+    vblendvpd ymm0, ymm0, ymm5, ymm3 # new ymm0 = min order (0,1,2,3) appropriately
+    # Now we need to fill ymm2 with the max values in swapped positions.
+    # Max is the inverse of min.
+    # If we cross over: vpermq ymm2, ymm2, 0x1E (back to 0,1,2,3 pos) then compare? 
+    # Easier: We already have ymm5 (swapped) and ymm3 (mask).
+    # We want to put the larger element at the "swapped" position? 
+    # Actually, let's just sort the whole block locally.
+    # After step 1:
+    # ymm0 has [min01, max01, min23, max23].
+    # ymm1 needs same treatment. ymm1: [min45, max45, min67, max67].
+    
+    vpermq ymm2, ymm1, 0x1E
+    vpcmpgtq ymm3, ymm1, ymm2
+    vmovdqa ymm5, ymm2
+    vblendvpd ymm1, ymm1, ymm5, ymm3 # ymm1 sorted pairs.
+
+    # Now we have 8 sorted pairs.
+    # ymm0: a0<=a1, a2<=a3
+    # ymm1: a4<=a5, a6<=a7
+    # We need to sort 4 sub-groups of 2: (a0,a1) vs (a2,a3).
+    # Compare a0 vs a2, a1 vs a3.
+    # Permute ymm0 to get [a2, a3, a0, a1].
+    vpermq ymm2, ymm0, 0x4E # 0b01_00_11_10 = 0x4E (indices 0,1 -> 2,3; 2,3 -> 0,1)
+    vpcmpgtq ymm3, ymm0, ymm2
+    vmovdqa ymm5, ymm2
+    vblendvpd ymm0, ymm0, ymm5, ymm3 # Sorted 2x2 -> ymm0: [min02, min13, ... wait]
+    # This logic sorts (a0,a2) and (a1,a3) into (pos0, pos1) and (pos2, pos3).
+    # Resulting ymm0: [min02, min13, max02, max13] ? 
+    # No. ymm2 is [a2, a3, a0, a1].
+    # pos0: min(a0, a2). pos1: min(a1, a3).
+    # pos2: max(a2, a0). pos3: max(a3, a1).
+    # This is a bit mixed up.
+
+    # Correct 4-element sort approach using SIMD:
+    # 1. Compare adjacent (0,1), (2,3)
+    # 2. Compare (0,2), (1,3) -> Sort 0,1,2,3 into 0,3,1,2? 
+    # Standard Bitonic/Monic network on 4 lanes.
+    
+    # Let's restart the network logic to be precise.
+    # 8 elements in ymm0, ymm1.
+    # Step 1: Compare adj 1s. (0,1), (2,3), (4,5), (6,7).
+    # Step 2: Compare 2s diff. (0,2), (1,3), ...
+    # Step 3: Compare adj 1s again. (0,1), (2,3)...
+    
+    # Let's stick to the 8-element sorting network using integer ops on 64-bit.
+    # Since we can't use min/max 64-bit, we use compares + blends.
+    
+    # Let's map:
+    # ymm0: q0, q1, q2, q3
+    # ymm1: q4, q5, q6, q7
+    
+    # Macro-less implementation for one swap pair (P0, P1) inside a register X
+    # P0: index 0, P1: index 1
+    # Perm helper: vpermq x2, x, 0x4E (swap 64-bit halves) or 0x1E (swap adjacent)?
+    # 64-bit lanes in ymm: 0, 1, 2, 3.
+    # Swap 0,1,2,3 -> 1,0,3,2 : imm 0x1E.
+    
+    # Let's process ymm0 (q0..q3):
+    # 1. Compare q0 vs q1, q2 vs q3
+    vpermq ymm2, ymm0, 0x1E
+    vpcmpgtq ymm2, ymm0, ymm2   # MASK: 0>1, 1>0, 2>3, 3>2
+    vmovdqa ymm3, ymm0
+    # Min (at 0,1,2,3): blend ymm0 (original) and ymm2 (swapped) based on mask?
+    # Wait, if 0>1, we want 1 at pos 0.
+    # Mask bit 0 is 1. We need to select 1. 1 is at pos 0 of the permuted register (ymm2_originally_used).
+    # Let's keep permuted in ymm4.
+    vpermq ymm4, ymm0, 0x1E # ymm4 = [1, 0, 3, 2]
+    vpcmpgtq ymm2, ymm0, ymm4
+    # Min logic:
+    # Blend ymm3(0,1,2,3) and ymm4(1,0,3,2) using ymm2.
+    # If mask=1 (0>1), take ymm4[0] which is q1. Correct.
+    # If mask=0 (0<=1), take ymm3[0] which is q0. Correct.
+    # Result in ymm3 (Min sorted):
+    vblendvpd ymm3, ymm3, ymm4, ymm2  # ymm3 = [min01, max01, min23, max23]
+    # Max logic:
+    # We want Max at swapped positions? No, standard sort puts them in correct lane.
+    # ymm3 now has sorted pairs in (0,1) and (2,3) order.
+    # We can proceed with ymm3 as the new ymm0.
+    vmovdqa ymm0, ymm3
+    
+    # Process ymm1 (q4..q7) similarly
+    vpermq ymm4, ymm1, 0x1E
+    vpcmpgtq ymm2, ymm1, ymm4
+    vblendvpd ymm1, ymm1, ymm4, ymm2  # ymm1 = sorted 4 pairs (4,5), (6,7)
+
+    # State:
+    # ymm0: [min01, max01, min23, max23]
+    # ymm1: [min45, max45, min67, max67]
+    
+    # Step 2: Compare (0,2), (1,3) and (4,6), (5,7)
+    # We need to compare q0 vs q2, q1 vs q3.
+    # Permutation to swap (0,2) and (1,3)? No, we want to bring 2 to 0.
+    # We want to compare [a0, a1, a2, a3] with [a2, a3, a0, a1].
+    # Imm 0x4E (00 11 10 01) ? 
+    # 0->2, 1->3, 2->0, 3->1. Imm: 0b00_11_10_01 = 0x39 (9).
+    # Wait, vpermq imm8 is 4 x 2 bits. 0, 1, 2, 3.
+    # Perm ymm2 = ymm0. Want z2, z3, z0, z1.
+    # Indices: 2, 3, 0, 1. Binary: 00_11_10_01 = 0x39.
+    vpermq ymm4, ymm0, 0x4E # 0b01_00_11_10 (0<->2, 1<->3) -> z2, z3, z0, z1
+    vpcmpgtq ymm2, ymm0, ymm4
+    vblendvpd ymm0, ymm0, ymm4, ymm2
+    # Now ymm0 is:
+    # [min02, min13, max02, max13] ?
+    # Let's trace: pos0 = min(a0, a2). pos2 = max(a2, a0).
+    # pos1 = min(a1, a3). pos3 = max(a3, a1).
+    # This is NOT fully sorted 0..3 yet.
+    # We have "sorted" (0,2) and (1,3) into (0,2) and (1,3).
+    # Standard bitonic step 2 on 4 lanes:
+    # After sorting pairs (0,1) (2,3):
+    # Sort (0,2) (1,3).
+    # Then sort adj (0,1) (2,3).
+    
+    # Do the same for ymm1
+    vpermq ymm4, ymm1, 0x4E
+    vpcmpgtq ymm2, ymm1, ymm4
+    vblendvpd ymm1, ymm1, ymm4, ymm2
+
+    # Step 3: Sort adj (0,1) (2,3) again inside ymm0
+    vpermq ymm4, ymm0, 0x1E
+    vpcmpgtq ymm2, ymm0, ymm4
+    vblendvpd ymm0, ymm0, ymm4, ymm2
+    # ymm0 is now fully sorted q0..q3.
+    
+    # Step 3: Sort adj (0,1) (2,3) inside ymm1
+    vpermq ymm4, ymm1, 0x1E
+    vpcmpgtq ymm2, ymm1, ymm4
+    vblendvpd ymm1, ymm1, ymm4, ymm2
+    # ymm1 is now fully sorted q4..q7.
+    
+    # Now we have two sorted halves (4 elements each).
+    # We need to merge them.
+    # Merge 4 + 4 = 8.
+    # 1. Compare (0,4), (1,5), (2,6), (3,7).
+    # Direct compare ymm0 vs ymm1.
+    vpcmpgtq ymm2, ymm0, ymm1
+    # ymm0 has low candidates, ymm1 has high candidates?
+    # Min: blend ymm0, ymm1, mask. If 0>1, take 1.
+    vmovdqa ymm3, ymm0
+    vmovdqa ymm4, ymm1
+    vblendvpd ymm3, ymm3, ymm4, ymm2 # Min register ymm3
+    # Max: inverse blend
+    vblendvpd ymm4, ymm4, ymm3, ymm2 # Error here. ymm3 changed.
+    # Let's restart merge logic.
+    # We want to form 2 sorted lists of 4 to merge?
+    # Actually, simpler: sort 8.
+    # Comparators:
+    # (0,1) (2,3) (4,5) (6,7)  -> Done in steps 1-3.
+    # (0,2) (1,3) (4,6) (5,7)  -> Done in steps 2-3.
+    
+    # Current state:
+    # ymm0: sorted a,b,c,d
+    # ymm1: sorted e,f,g,h
+    
+    # We need to merge [a,b,c,d] and [e,f,g,h].
+    # Compare (0,4) (1,5) (2,6) (3,7).
+    # Creates bitonic sequences?
+    # Standard 8-element sort:
+    # 1. Compare (0,4), (1,5), (2,6), (3,7)
+    # 2. Compare (0,2), (1,3), (4,6), (5,7)
+    # 3. Compare (0,1), (2,3), (4,5), (6,7)
+    # This assumes we have 8 lanes. We have two registers.
+    
+    # Let's do the "Interleaved" logic.
+    # Keep a in ymm0 and ymm1.
+    # Compare ymm0 vs ymm1 bitwise.
+    
+    vmovdqa ymm3, ymm0 # save 0
+    vmovdqa ymm4, ymm1 # save 1
+    vpcmpgtq ymm2, ymm3, ymm4 # Mask: 0 > 1
+    # Min pairs (0,4), (1,5)...
+    vblendvpd ymm5, ymm3, ymm4, ymm2 # ymm5 = mins (m0, m1, m2, m3)
+    # Max pairs (4,0), (5,1)...
+    vblendvpd ymm6, ymm4, ymm3, ymm2 # ymm6 = maxs (M0, M1, M2, M3)
+    
+    # Now we have 4 min pairs and 4 max pairs.
+    # ymm5: [min04, min15, min26, min37] -> these should be the first 4 sorted elements?
+    # ymm6: [max04, max15, max26, max37] -> the last 4 sorted elements?
+    # Not quite. The smallest of 8 must be min(a, e).
+    # The largest of 8 must be max(d, h).
+    # But min(a, e) and min(b, f) are not necessarily sorted.
+    
+    # We need to sort ymm5 (4 elems) and ymm6 (4 elems).
+    # Sort ymm5:
+    vpermq ymm4, ymm5, 0x1E
+    vpcmpgtq ymm2, ymm5, ymm4
+    vblendvpd ymm5, ymm5, ymm4, ymm2
+    vpermq ymm4, ymm5, 0x4E
+    vpcmpgtq ymm2, ymm5, ymm4
+    vblendvpd ymm5, ymm5, ymm4, ymm2
+    vpermq ymm4, ymm5, 0x1E
+    vpcmpgtq ymm2, ymm5, ymm4
+    vblendvpd ymm5, ymm5, ymm4, ymm2
+    # ymm5 sorted (4 lowest).
+    
+    # Sort ymm6:
+    vpermq ymm4, ymm6, 0x1E
+    vpcmpgtq ymm2, ymm6, ymm4
+    vblendvpd ymm6, ymm6, ymm4, ymm2
+    vpermq ymm4, ymm6, 0x4E
+    vpcmpgtq ymm2, ymm6, ymm4
+    vblendvpd ymm6, ymm6, ymm4, ymm2
+    vpermq ymm4, ymm6, 0x1E
+    vpcmpgtq ymm2, ymm6, ymm4
+    vblendvpd ymm6, ymm6, ymm4, ymm2
+    # ymm6 sorted (4 highest).
+    
+    # ymm5 contains lowest 4. ymm6 contains highest 4.
+    # But is the boundary correct?
+    # Min(a,e) ... Min(d,h) :: Max(a,e) ... Max(d,h).
+    # The algorithm "Sort min(a_i, b_i) and Sort max(a_i, b_i)" works for merging 2 sorted arrays
+    # ONLY IF the arrays were constructed such that A and B are bitonic or properly sized?
+    # Wait. Merging two sorted arrays of size 4.
+    # min(a,e) ... min(d,h) gives the Smallest set at the bottom...
+    # Actually, the standard SIMD bitonic merge for 4+4 is:
+    # 1. Compare (0,4)... (3,7).
+    # 2. Compare (0,2), (1,3) in Min set? No.
+    # The "Min/Max" split creates a bitonic sequence if inputs were bitonic.
+    # Here inputs are sorted. A sorted sequence is NOT bitonic.
+    
+    # Let's go back to the sorting network approach which is robust.
+    # 8 elements: A B C D E F G H.
+    # We have pairs (A,B)... (G,H) sorted -> ymm0, ymm1.
+    # Let's just implement the full network using explicit shuffles.
+    
+    # We have two registers holding the data. Let's call them R0 (A,B,C,D) and R1 (E,F,G,H).
+    # Step 1 (Done): Sort pairs (A,B), (C,D) in R0; (E,F) (G,H) in R1.
+    # Step 2: Compare (A,C) (B,D) in R0; (E,G) (F,H) in R1.
+    #   - Compare 0 vs 2, 1 vs 3. Perm 0x4E.
+    # Step 3: Sort pairs (A,B) (C,D); (E,F) (G,H).
+    #   - This sorts the quadrants.
+    # Result: R0 sorted 0..3. R1 sorted 4..7.
+    
+    # Step 4: MERGE 0..3 and 4..7.
+    # This requires specific permutations across registers.
+    # Compare (0,4) (1,5) (2,6) (3,7).
+    # Result: 0,1,2,3,4,5,6,7 -> 0<1<2<3... is not sorted.
+    # We need Alternating Min/Max or Bitonic.
+    
+    # Let's assume the inputs are sorted sets S0 (0..3) and S1 (4..7).
+    # Merging them:
+    # Compare 0 vs 4, 1 vs 5, 2 vs 6, 3 vs 7.
+    # Low set: 0/4, 1/5, 2/6, 3/7.
+    # High set: 4/0, 5/1, 6/2, 7/3.
+    # Now we have two sets of 4. These sets are bitonic!
+    # Why? Because S0 is sorted up, S1 is sorted down (if we reverse).
+    # But we have [min04, min15...] and [max04, max15...].
+    # The first set is NOT sorted.
+    # Example: 1, 2, 3, 4 and 5, 6, 7, 8.
+    # Compare 0 vs 4 (1 vs 5). Min=1.
+    # 1 vs 5, 2 vs 6...
+    # Low set: 1, 2, 3, 4. High set: 5, 6, 7, 8.
+    # This works IF they don't interleave much? No.
+    
+    # Correct Bitonic Merge for 4+4:
+    # 1. Compare (0,4), (1,5), (2,6), (3,7).
+    # Result: [0,1,2,3] becomes mins. [4,5,6,7] becomes maxs.
+    # Now we have two bitonic sequences of length 4.
+    # Sort these two bitonic sequences.
+    # Sorting a bitonic sequence of length 4:
+    # Compare (0,2) (1,3).
+    # Compare (0,1) (2,3).
+    
+    # Let's implement this.
+    
+    # Registers:
+    # ymm0: A B C D (sorted)
+    # ymm1: E F G H (sorted)
+    
+    # 1. Compare ymm0 vs ymm1.
+    vpcmpgtq ymm2, ymm0, ymm1   # mask
+    vmovdqa ymm3, ymm0
+    vmovdqa ymm4, ymm1
+    vblendvpd ymm0, ymm3, ymm4, ymm2 # Low bits (mins) in ymm0
+    vblendvpd ymm1, ymm4, ymm3, ymm2 # High bits (maxs) in ymm1
+    
+    # Now ymm0 and ymm1 hold bitonic sequences.
+    # We need to sort ymm0 (bitonic) and ymm1 (bitonic).
+    # Bitonic sort 4:
+    # 1. Compare (0,2) (1,3). (Distance 2).
+    # 2. Compare (0,1) (2,3). (Distance 1).
+    
+    # Sort ymm0:
+    vpermq ymm4, ymm0, 0x4E    # Swap 0<->2, 1<->3
+    vpcmpgtq ymm2, ymm0, ymm4
+    vblendvpd ymm0, ymm0, ymm4, ymm2  # Step 1 done
+    vpermq ymm4, ymm0, 0x1E    # Swap 0<->1, 2<->3
+    vpcmpgtq ymm2, ymm0, ymm4
+    vblendvpd ymm0, ymm0, ymm4, ymm2  # Step 2 done.
+    
+    # Sort ymm1:
+    vpermq ymm4, ymm1, 0x4E
+    vpcmpgtq ymm2, ymm1, ymm4
+    vblendvpd ymm1, ymm1, ymm4, ymm2
+    vpermq ymm4, ymm1, 0x1E
+    vpcmpgtq ymm2, ymm1, ymm4
+    vblendvpd ymm1, ymm1, ymm4, ymm2
+    
+    # Now ymm0 has 0..3 sorted, ymm1 has 4..7 sorted.
+    
+    # Store results
+    vmovdqu [rsi], ymm0
+    mov [rsi+32], rax # temp
+    vmovdqu [rsi+32], ymm1
+    
+    # Update pointers and counter
+    add rsi, 64
+    dec rcx
+    jnz .Lloop
+    
+    # Clear upper bits of YMM registers to avoid transition penalties
+    vzeroupper
+    
+.Ldone:
+    ret
+```

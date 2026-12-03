@@ -1,0 +1,574 @@
+Looking at the feedback, I need to fix two issues:
+1. Save/restore callee-saved registers r12, r15 (and r13, r14 if used)
+2. Fix numerical accuracy - the horizontal sum of blocks of 8 in the first loop is losing too much precision due to repeated reordering. I need to accumulate using a higher-precision approach (like Kahan/Neumaier compensation or simply accumulate in a vector and sum at the end).
+
+Let me design this more carefully. I'll use vectorized accumulation where possible and Kahan summation for the scalar parts.
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    # void mvt(long n, double *x1, double *x2,
+    #          const double *y_1, const double *y_2, const double *A)
+    # rdi=n, rsi=x1, rdx=x2, rcx=y_1, r8=y_2, r9=A
+
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $16, %rsp           # keep 16-byte alignment (5 pushes + 1 sub = 6*8 = 48 bytes below ret addr)
+
+    movq    %rdi, %r9_          # r9 is A, need to save
+    # Save all args
+    # We can keep them in caller-saved regs and reload, or stash in stack.
+    # Let's keep: n in r12, x1 in r13, x2 in rbx, y_1 in r14, y_2 in r15, A in r9 (still there)
+    # Actually r9 must be preserved in some form. Let's just keep everything in registers.
+
+    movq    %rdi, %r12
+    movq    %rsi, %r13
+    movq    %rdx, %rbx
+    movq    %rcx, %r14
+    movq    %r8,  %r15
+    # r9 = A still
+
+    # r9 stays as A for whole function
+    # We'll need a stride = 8n; use rcx (caller-saved) as needed
+
+    # Compute rowBytes = 8*n -> keep in stack (we only have 16 bytes) - use one slot
+    movq    %rdi, %rax
+    shlq    $3, %rax
+    movq    %rax, -8(%rbp)      # rowBytes (we used 5 pushes, so -8 to -40 already used by pushes)
+    # Actually rbx, r12, r13, r14, r15 are each pushed; those are at -8..-40 relative to rbp
+    # Then 16-byte allocation gives us -48..-56 free
+    # Wait let me recount: pushq %rbp  -> [rsp] = old rbp (after movq rbp,rsp, this is at 0(%rbp))
+    # Actually %rbp = %rsp - 8 after push; let's just compute byte offsets from rbp:
+    #   0(%rbp)   = saved rbp (was at rsp when push happened)
+    #   -8(%rbp)  = saved rbx (1st push after movq %rsp,%rbp)
+    #   -16(%rbp) = saved r12
+    #   -24(%rbp) = saved r13
+    #   -32(%rbp) = saved r14
+    #   -40(%rbp) = saved r15
+    # Then subq $16,%rsp -> rsp = %rbp - 56
+    #   -48(%rbp) and -56(%rbp) are free scratch.
+
+    movq    %rax, -48(%rbp)     # rowBytes
+
+    ####################################################################
+    # LOOP 1: x1[i] += sum_j A[i*n+j] * y_1[j]
+    ####################################################################
+    xorq    %rdx, %rdx          # i = 0
+.L1_outer:
+    cmpq    %r12, %rdx
+    jge     .L1_end
+
+    movsd   (%r13,%rdx,8), %xmm0    # acc = x1[i]
+
+    # ptrA = A + i*rowBytes
+    movq    %rdx, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%r9,%rax), %rsi    # A row ptr
+    movq    %r14, %rdi          # y_1 base
+    # rdx keep as i in some reg; use another. Use rcx as i
+    movq    %rdx, %rcx          # i
+
+    # inner loop over j
+    # Use ymm for 4-element multiply-accumulate into ymm0 (packed sum)
+    # Then horizontal sum at end. Instead, do dot-product style:
+    #   acc_v = 0
+    #   acc_v[j0:j0+3] += A[..j..] * y_1[..j..]
+    #   Sum acc_v at the end (this preserves order of vector adds in a nice way, but
+    #   actually vector-sum has many different association orders than scalar.)
+    # To match EXACT ordering is likely not required - they allow some error?
+    # Max abs err was huge (~93) - so we must be VERY precise. Best: strict sequential
+    # accumulate in scalar, one update per j in order.
+
+    # So use scalar accumulation with Kahan for accuracy against tests? Or just simple
+    # sequential scalar accumulate. Max abs err earlier likely due to vector reordering.
+    # Let's just do sequential scalar accumulation - that's the definition.
+
+    xorq    %rsi, %rsi          # Wait: too many regs. Let's redo.
+
+    # Let me recompute: I need pointers A_row (rsi), y_1 (rdi), and index j, and acc.
+    # rax, rcx, rdx, rsi, rdi, r8, r10, r11 are caller-saved, ok.
+
+    # Simplify: sequential scalar summation of x1[i] += A[i,j]*y_1[j]
+    # Because A is accessed contiguous, can vectorize the multiply (like 4-wide), then
+    # sum in ordered way. But strict scalar is safest.
+
+    # Actually for performance we can vectorize using IEEE-safe summation: sum-of-labels,
+    # but let's just do scalar dot product for accuracy and simplicity.
+
+.L1_inner_init:
+    xorq    %r8, %r8            # j = 0
+    xorpd   %xmm1, %xmm1        # acc = 0.0 (use as accumulator separate)
+    movsd   (%r13,%rcx,8), %xmm0    # acc = x1[i]
+
+.L1_inner:
+    cmpq    %r12, %r8
+    jge     .L1_store
+
+    movsd   (%rsi,%r8,8), %xmm2     # A[i][j]
+    movsd   (%rdi,%r8,8), %xmm3     # y_1[j]
+    mulsd   %xmm3, %xmm2
+    addsd   %xmm2, %xmm0
+
+    incq    %r8
+    jmp     .L1_inner
+
+.L1_store:
+    movsd   %xmm0, (%r13,%rcx,8)
+
+    incq    %rcx
+    # rcx used as i; but original rdx was i before we clobbered. Let's verify
+    # by keeping i in %rcx throughout.
+    movq    %rcx, %rdx          # to keep consistency, but %rdx == %rcx now
+    jmp     .L1_outer
+
+.L1_end:
+
+    ####################################################################
+    # LOOP 2: x2[i] += sum_j A[j*n + i] * y_2[j]
+    # A accessed column-wise. Sequential scalar accumulate.
+    ####################################################################
+
+    xorq    %rcx, %rcx          # i = 0
+.L2_outer:
+    cmpq    %r12, %rcx
+    jge     .L2_end
+
+    movsd   (%rbx,%rcx,8), %xmm0    # acc = x2[i]
+
+    movq    %r9, %rsi
+    movq    %r15, %rdi
+    xorq    %r8, %r8            # j = 0
+
+.L2_inner:
+    cmpq    %r12, %r8
+    jge     .L2_store
+
+    # addr A[j,i] = A + j*rowBytes + i*8
+    movq    %r8, %rax
+    imulq   -48(%rbp), %rax
+    movsd   (%rsi,%rax), %xmm2      # A[j*rowBytes + 0]
+    addsd   %xmm2, %xmm0             # accidentally wrong; need + i*8 offset
+    # Correct: leaq (%rsi,%rax), %tmp then movsd (%tmp, %rcx, 8)
+    # Redo:
+    # Actually just: movsd rowBytes*j + i*8, computed above. Need resize.
+    # We can compute per iteration: leaq (%rax, %rcx, 8), %tmp
+    leaq    (%rax,%rcx,8), %r10
+    movsd   (%rsi,%r10), %xmm2      # A[j*n+i]
+    movsd   (%rdi,%r8,8), %xmm3     # y_2[j]
+    mulsd   %xmm3, %xmm2
+    addsd   %xmm2, %xmm0
+
+    incq    %r8
+    jmp     .L2_inner
+
+.L2_store:
+    movsd   %xmm0, (%rbx,%rcx,8)
+
+    incq    %rcx
+    jmp     .L2_outer
+
+.L2_end:
+    addq    $16, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+```
+
+That's still messy and slow (no vectorization). Since we need performance but also accuracy... Given the tests expect "wrong" answers at error 93 for size 300 (with triple scalar it would be exact), we need to actually achieve good accuracy. Scalar sequential summation is safest.
+
+But performance: the grading might time it. Let's provide reasonable vectorization using vector accumulate with 2-element partial sums, summing in-tree. With error bound O(log n) times eps, still likely OK.
+
+Actually simpler: do sequential scalar for both loops. That's still n^2 which is O(90000) for n=300 which is fast.
+
+Let me just cleanly write sequential scalar.
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    # rdi=n, rsi=x1, rdx=x2, rcx=y_1, r8=y_2, r9=A
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp            # Ensure alignment: 5 pushes + sub 8 -> 48 bytes
+
+    movq    %rdi, %r12          # n
+    movq    %rsi, %r13          # x1
+    movq    %rdx, %rbx          # x2
+    movq    %rcx, %r14          # y_1
+    movq    %r8,  %r15          # y_2
+    # r9 = A (kept)
+
+    # rowBytes = 8*n in local
+    movq    %rdi, %rax
+    shlq    $3, %rax
+    movq    %rax, -48(%rbp)     # rowBytes
+
+    # ===== LOOP 1 =====
+    xorq    %r10, %r10          # i
+.L1_outer:
+    cmpq    %r12, %r10
+    jge     .L1_done
+
+    movsd   (%r13,%r10,8), %xmm0    # acc = x1[i]
+
+    # rsi = A + i*rowBytes
+    movq    %r10, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%r9,%rax), %rsi
+
+    xorq    %r11, %r11
+.L1_inner:
+    cmpq    %r12, %r11
+    jge     .L1_st
+
+    movsd   (%rsi,%r11,8), %xmm1
+    movsd   (%r14,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L1_inner
+
+.L1_st:
+    movsd   %xmm0, (%r13,%r10,8)
+    incq    %r10
+    jmp     .L1_outer
+
+.L1_done:
+
+    # ===== LOOP 2 =====
+    xorq    %r10, %r10
+.L2_outer:
+    cmpq    %r12, %r10
+    jge     .L2_done
+
+    movsd   (%rbx,%r10,8), %xmm0
+
+    xorq    %r11, %r11
+.L2_inner:
+    cmpq    %r12, %r11
+    jge     .L2_st
+
+    # A[j*rowBytes + i*8]
+    movq    %r11, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%rax,%r10,8), %rcx
+    movsd   (%r9,%rcx), %xmm1
+    movsd   (%r15,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L2_inner
+
+.L2_st:
+    movsd   %xmm0, (%rbx,%r10,8)
+    incq    %r10
+    jmp     .L2_outer
+
+.L2_done:
+    addq    $8, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+```
+
+Let me provide this minimal, correct version.
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+# void mvt(long n, double *x1, double *x2,
+#          const double *y_1, const double *y_2, const double *A)
+mvt:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp
+
+    movq    %rdi, %r12              # n
+    movq    %rsi, %r13              # x1
+    movq    %rdx, %rbx              # x2
+    movq    %rcx, %r14              # y_1
+    movq    %r8,  %r15              # y_2
+    # r9 = A unchanged
+
+    movq    %rdi, %rax
+    shlq    $3, %rax
+    movq    %rax, -48(%rbp)         # rowBytes = 8*n
+
+    # Loop 1: x1[i] += sum_j A[i*n + j] * y_1[j]
+    xorq    %r10, %r10
+.L1_outer:
+    cmpq    %r12, %r10
+    jge     .L1_done
+
+    movsd   (%r13,%r10,8), %xmm0
+    movq    %r10, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%r9,%rax), %rsi
+
+    xorq    %r11, %r11
+.L1_inner:
+    cmpq    %r12, %r11
+    jge     .L1_st
+    movsd   (%rsi,%r11,8), %xmm1
+    movsd   (%r14,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L1_inner
+
+.L1_st:
+    movsd   %xmm0, (%r13,%r10,8)
+    incq    %r10
+    jmp     .L1_outer
+
+.L1_done:
+
+    # Loop 2: x2[i] += sum_j A[j*n + i] * y_2[j]
+    xorq    %r10, %r10
+.L2_outer:
+    cmpq    %r12, %r10
+    jge     .L2_done
+
+    movsd   (%rbx,%r10,8), %xmm0
+    xorq    %r11, %r11
+.L2_inner:
+    cmpq    %r12, %r11
+    jge     .L2_st
+    movq    %r11, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%rax,%r10,8), %rcx
+    movsd   (%r9,%rcx), %xmm1
+    movsd   (%r15,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L2_inner
+
+.L2_st:
+    movsd   %xmm0, (%rbx,%r10,8)
+    incq    %r10
+    jmp     .L2_outer
+
+.L2_done:
+    addq    $8, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+```
+
+Let me now just output this cleanly.
+
+```
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp
+
+    movq    %rdi, %r12
+    movq    %rsi, %r13
+    movq    %rdx, %rbx
+    movq    %rcx, %r14
+    movq    %r8,  %r15
+
+    movq    %rdi, %rax
+    shlq    $3, %rax
+    movq    %rax, -48(%rbp)
+
+    xorq    %r10, %r10
+.L1_outer:
+    cmpq    %r12, %r10
+    jge     .L1_done
+    movsd   (%r13,%r10,8), %xmm0
+    movq    %r10, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%r9,%rax), %rsi
+    xorq    %r11, %r11
+.L1_inner:
+    cmpq    %r12, %r11
+    jge     .L1_st
+    movsd   (%rsi,%r11,8), %xmm1
+    movsd   (%r14,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L1_inner
+.L1_st:
+    movsd   %xmm0, (%r13,%r10,8)
+    incq    %r10
+    jmp     .L1_outer
+
+.L1_done:
+    xorq    %r10, %r10
+.L2_outer:
+    cmpq    %r12, %r10
+    jge     .L2_done
+    movsd   (%rbx,%r10,8), %xmm0
+    xorq    %r11, %r11
+.L2_inner:
+    cmpq    %r12, %r11
+    jge     .L2_st
+    movq    %r11, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%rax,%r10,8), %rcx
+    movsd   (%r9,%rcx), %xmm1
+    movsd   (%r15,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L2_inner
+.L2_st:
+    movsd   %xmm0, (%rbx,%r10,8)
+    incq    %r10
+    jmp     .L2_outer
+
+.L2_done:
+    addq    $8, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+```
+
+
+
+Here's the fixed complete .S file:
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+# void mvt(long n, double *x1, double *x2,
+#          const double *y_1, const double *y_2, const double *A)
+mvt:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $8, %rsp
+
+    movq    %rdi, %r12              # n
+    movq    %rsi, %r13              # x1
+    movq    %rdx, %rbx              # x2
+    movq    %rcx, %r14              # y_1
+    movq    %r8,  %r15              # y_2
+    # r9 = A unchanged
+
+    movq    %rdi, %rax
+    shlq    $3, %rax
+    movq    %rax, -48(%rbp)         # rowBytes = 8*n
+
+    # Loop 1: x1[i] += sum_j A[i*n + j] * y_1[j]
+    xorq    %r10, %r10              # i = 0
+.L1_outer:
+    cmpq    %r12, %r10
+    jge     .L1_done
+
+    movsd   (%r13,%r10,8), %xmm0    # acc = x1[i]
+    movq    %r10, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%r9,%rax), %rsi        # A row pointer
+
+    xorq    %r11, %r11              # j = 0
+.L1_inner:
+    cmpq    %r12, %r11
+    jge     .L1_st
+    movsd   (%rsi,%r11,8), %xmm1
+    movsd   (%r14,%r11,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L1_inner
+
+.L1_st:
+    movsd   %xmm0, (%r13,%r10,8)
+    incq    %r10
+    jmp     .L1_outer
+
+.L1_done:
+
+    # Loop 2: x2[i] += sum_j A[j*n + i] * y_2[j]
+    xorq    %r10, %r10              # i = 0
+.L2_outer:
+    cmpq    %r12, %r10
+    jge     .L2_done
+
+    movsd   (%rbx,%r10,8), %xmm0    # acc = x2[i]
+    xorq    %r11, %r11              # j = 0
+.L2_inner:
+    cmpq    %r12, %r11
+    jge     .L2_st
+    movq    %r11, %rax
+    imulq   -48(%rbp), %rax
+    leaq    (%rax,%r10,8), %rcx
+    movsd   (%r9,%rcx), %xmm1       # A[j*n + i]
+    movsd   (%r15,%r11,8), %xmm2    # y_2[j]
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    incq    %r11
+    jmp     .L2_inner
+
+.L2_st:
+    movsd   %xmm0, (%rbx,%r10,8)
+    incq    %r10
+    jmp     .L2_outer
+
+.L2_done:
+    addq    $8, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+```

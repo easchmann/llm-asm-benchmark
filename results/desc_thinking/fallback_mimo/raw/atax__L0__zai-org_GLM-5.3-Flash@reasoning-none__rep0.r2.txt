@@ -1,0 +1,894 @@
+Looking at the code, I can see the main bug: in the horizontal sum of the dot product, `vhaddpd %xmm12, %xmm12, %xmm12` produces the sum duplicated in both halves, and then `vmovsd %xmm12, (%r9)` stores the low 64 bits - but that's actually correct for THIS issue. The real bugs are subtle. Let me trace through more carefully.
+
+The bugs I found:
+1. `vhaddpd %xmm12, %xmm12, %xmm12` - after extracting and adding, we have [a0+a2, a1+a3, ...]. Then vhaddpd gives [(a0+a2)+(a1+a3), (a0+a2)+(a1+a3), ...]. The low double is the correct sum, so this is actually fine.
+
+2. The real issue: `vmulsd %xmm15, %xmm0, %xmm0` in the scalar tail - mixing 128-bit SSE with the 256-bit broadcast. But `vmovddup`+`vinsertf128` creates a valid broadcast. The scalar multiply uses `vmulsd` which only uses the low double of each operand - this should work for scalars.
+
+3. The actual critical bug: `vmovsd %xmm12, (%r9)` stores tmp[i], but then later `vmovsd (%r9), %xmm15` + `vmovddup` + `vinsertf128` - wait, after `vextractf128`, the high 128 bits of ymm remain zero from `vmovddup` (which is 128-bit). But `vinsertf128 $1, %xmm15, %ymm15, %ymm15` needs `%ymm15` as source which is fine.
+
+Actually, let me reconsider. The main issue is likely the **horizontal sum result being wrong** or the **broadcast not working correctly**.
+
+Let me rewrite with a cleaner, more careful approach, computing the dot product with a simpler reduction and avoiding mixed AVX/SSE.
+
+```asm
+    .text
+    .globl atax
+    .type atax, @function
+atax:
+    # %rdi = m, %rsi = n, %rdx = A, %rcx = x, %r8 = y, %r9 = tmp
+    
+    pushq   %rbx
+
+    # ---- Zero y[0..n-1] ----
+    movq    %r8, %r11
+    movq    %rsi, %r10
+    vpxor   %ymm0, %ymm0, %ymm0
+
+.zero_loop:
+    cmpq    $4, %r10
+    jb      .zero_tail
+    vmovupd %ymm0, (%r11)
+    addq    $32, %r11
+    subq    $4, %r10
+    jmp     .zero_loop
+
+.zero_tail:
+    testq   %r10, %r10
+    jz      .zero_done
+    movq    $0, (%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 8(%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 16(%r11)
+
+.zero_done:
+    # ---- Main loop setup ----
+    movq    %rsi, %r11
+    shlq    $3, %r11          # row stride in bytes
+
+.row_loop:
+    testq   %rdi, %rdi
+    jz      .done
+
+    # ===== Compute tmp[i] = dot(A_row, x) =====
+    # Use 2 accumulator vectors (4 doubles each) - 8 lanes
+    vpxor   %ymm8, %ymm8, %ymm8
+    vpxor   %ymm9, %ymm9, %ymm9
+    
+    movq    %rdx, %rbx        # save row start of A
+    movq    %rsi, %r10        # j counter
+    movq    %rcx, %rax        # x pointer
+
+.dot_vec:
+    cmpq    $8, %r10
+    jb      .dot_remain
+    vmovupd (%rdx), %ymm0     # A[j..j+3]
+    vmovupd 32(%rdx), %ymm1   # A[j+4..j+7]
+    vmulpd  (%rax), %ymm0, %ymm0
+    vmulpd  32(%rax), %ymm1, %ymm1
+    vaddpd  %ymm0, %ymm8, %ymm8
+    vaddpd  %ymm1, %ymm9, %ymm9
+    addq    $64, %rdx
+    addq    $64, %rax
+    subq    $8, %r10
+    jmp     .dot_vec
+
+.dot_remain:
+    cmpq    $4, %r10
+    jb      .dot_sse
+    vmovupd (%rdx), %ymm0
+    vmulpd  (%rax), %ymm0, %ymm0
+    vaddpd  %ymm0, %ymm8, %ymm8
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+
+.dot_sse:
+    # handle remaining 1-3 elements with scalar
+    testq   %r10, %r10
+    jz      .dot_reduce
+
+.dot_scalar:
+    vmovsd  (%rdx), %xmm0
+    vmulsd  (%rax), %xmm0, %xmm0
+    addsd   %xmm0, %xmm8      # accumulate in low of ymm8 (as xmm)
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .dot_scalar
+
+.dot_reduce:
+    # ymm8 = [a0,a1,a2,a3, a4,a5,a6,a7+scalar_in_low], ymm9 = [a8..a15]
+    # Actually scalar accumulated in xmm8 low = position 0 of ymm8
+    vaddpd  %ymm9, %ymm8, %ymm8   # 8 partial sums
+    # Horizontal sum of ymm8: 4 doubles
+    vextractf128 $1, %ymm8, %xmm1  # high 4 starts as 2 doubles x2
+    # Now reduce 4 doubles in xmm8 (low 128) -> but ymm8 has 4 doubles in low 128 now?
+    # Wait: after vaddpd, ymm8 = [s0,s1,s2,s3, s4,s5,s6,s7], all meaningful
+    # vextractf128 $1 gets [s4,s5] in xmm1
+    # low 128 of ymm8 = [s0,s1,s2,s3]... wait no, 128 bits = 2 doubles
+    
+    # Actually 128 bits = 2 doubles. ymm8 after vaddpd has 4 doubles total (32 bytes = 4 doubles).
+    # vextractf128 $1 gives [s2, s3] in xmm1.
+    # xmm8 low is [s0, s1].
+    vextractf128 $1, %ymm8, %xmm1  # xmm1 = [s2, s3]
+    vaddpd   %xmm1, %xmm8, %xmm0   # xmm0 = [s0+s2, s1+s3]
+    vunpcklpd %xmm0, %xmm0, %xmm0  # hmm, dup - not summing
+    
+    # Better approach: use shuffle + add to reduce to double
+    vmovlhps %xmm0, %xmm0, %xmm1   # xmm1 = [s0+s2, s0+s2, ...] - NOT summing
+    
+    # Let me just do it manually:
+    # xmm0 = [s0+s2, s1+s3]
+    # Need (s0+s2) + (s1+s3)
+    vmovhlps %xmm0, %xmm0, %xmm1   # xmm1 = [s1+s3, s0+s2] (movhlps moves high to low)
+    vaddsd   %xmm1, %xmm0, %xmm0   # xmm0 = (s0+s2) + (s1+s3)
+    
+    vmovsd   %xmm0, (%r9)          # store tmp[i]
+
+    # ===== Update y[j] += A_row[j] * tmp[i] =====
+    # Broadcast tmp[i]
+    vbroadcastsd (%r9), %ymm15     # ymm15 = [tmp_val]*4
+    
+    movq    %rbx, %rdx            # restore A row
+    movq    %rsi, %r10            # j counter
+    movq    %r8, %rax             # y pointer
+
+.upd_vec:
+    cmpq    $4, %r10
+    jb      .upd_tail
+    vmovupd (%rdx), %ymm0
+    vmulpd  %ymm15, %ymm0, %ymm0
+    vaddpd  (%rax), %ymm0, %ymm1
+    vmovupd %ymm1, (%rax)
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+    jmp     .upd_vec
+
+.upd_tail:
+    testq   %r10, %r10
+    jz      .upd_done
+    vmovsd  (%rdx), %xmm0
+    vmulsd  %xmm15, %xmm0, %xmm0
+    vaddsd  (%rax), %xmm0, %xmm1
+    vmovsd  %xmm1, (%rax)
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .upd_tail
+
+.upd_done:
+    addq    %r11, %rdx            # advance A to next row
+    addq    $8, %r9               # advance tmp
+    decq    %rdi                  # next i
+    jmp     .row_loop
+
+.done:
+    popq    %rbx
+    ret
+```
+
+Wait, I realize I need to reconsider the dot product reduce. After `vaddpd %ymm9, %ymm8, %ymm8`, we have 4 doubles in `ymm8` (since ymm is 256 bits = 4 doubles). But the scalar accumulation with `addsd %xmm0, %xmm8` adds to the LOW double of ymm8 (lane 0). That's fine - it'll be included in the sum.
+
+Actually wait - `addsd` with `%xmm8` might cause issues because `%ymm8` has the vector data. Let me think... `addsd %xmm0, %xmm8` will zero the upper bits of the ymm register in VEX encoding... Actually no. `addsd` is a SSE scalar instruction (VEX-encoded). VEX-encoded scalar SSE instructions zero the upper 128 bits of the destination in AVX. This WOULD destroy our accumulated data in ymm8!
+
+That's a major bug. I should use `vaddsd` with 3-operand form which also zeros the upper bits of the destination ymm register...
+
+Actually in AVX, ALL scalar SSE instructions in VEX form zero the upper 128 bits of the 256-bit destination. So `vaddsd %xmm0, %xmm8, %xmm8` would zero ymm8[128:255]!
+
+The fix: accumulate scalars into a separate register (e.g., `xmm2`), then add the low double at the end.
+
+Let me rewrite carefully:
+
+```asm
+    .text
+    .globl atax
+    .type atax, @function
+atax:
+    pushq   %rbx
+
+    # ---- Zero y[0..n-1] ----
+    movq    %r8, %r11
+    movq    %rsi, %r10
+    vpxor   %ymm0, %ymm0, %ymm0
+
+.zero_loop:
+    cmpq    $4, %r10
+    jb      .zero_tail
+    vmovupd %ymm0, (%r11)
+    addq    $32, %r11
+    subq    $4, %r10
+    jmp     .zero_loop
+
+.zero_tail:
+    testq   %r10, %r10
+    jz      .zero_done
+    movq    $0, (%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 8(%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 16(%r11)
+
+.zero_done:
+    movq    %rsi, %r11
+    shlq    $3, %r11        # row stride bytes
+
+.row_loop:
+    testq   %rdi, %rdi
+    jz      .done
+
+    # ==== dot product tmp[i] = dot(A_row, x) ====
+    vpxor   %ymm8, %ymm8, %ymm8
+    vpxor   %ymm9, %ymm9, %ymm9
+    vpxor   %ymm10, %ymm10, %ymm10  # scalar accumulator (use ymm10 low double)
+
+    movq    %rdx, %rbx
+    movq    %rsi, %r10
+    movq    %rcx, %rax
+
+.dot_vec:
+    cmpq    $8, %r10
+    jb      .dot_remain
+    vmovupd (%rdx), %ymm0
+    vmovupd 32(%rdx), %ymm1
+    vmulpd  (%rax), %ymm0, %ymm0
+    vmulpd  32(%rax), %ymm1, %ymm1
+    vaddpd  %ymm0, %ymm8, %ymm8
+    vaddpd  %ymm1, %ymm9, %ymm9
+    addq    $64, %rdx
+    addq    $64, %rax
+    subq    $8, %r10
+    jmp     .dot_vec
+
+.dot_remain:
+    cmpq    $4, %r10
+    jb      .dot_scalar
+    vmovupd (%rdx), %ymm0
+    vmulpd  (%rax), %ymm0, %ymm0
+    vaddpd  %ymm0, %ymm8, %ymm8
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+
+.dot_scalar:
+    testq   %r10, %r10
+    jz      .dot_reduce
+.dot_scalar_loop:
+    vmovsd  (%rdx), %xmm0
+    vmulsd  (%rax), %xmm0, %xmm0
+    vaddsd  %xmm0, %xmm10, %xmm10   # Accumulate in ymm10 low (safe, no vector data)
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .dot_scalar_loop
+
+.dot_reduce:
+    vaddpd  %ymm9, %ymm8, %ymm8     # 4 doubles
+    vaddsd  %xmm10, %xmm8, %xmm8    # add scalar to low double of ymm8
+                                  # But vaddsd zeros upper 128 bits of ymm8?? 
+                                  # Actually vaddsd Dst = xmm always. ymm8 upper is zeroed.
+                                  # But we only care about low 128 of ymm8 now...
+                                  # ymm8 after vaddpd has 4 doubles in lanes [0:3].
+                                  # Lane 0 is in low 128 bits. But lanes 2,3 are at bits [128:255].
+                                  # Using vaddsd DESTROYS lanes 2,3!
+```
+
+I need a different approach. Let me use a single ymm accumulator and accumulate scalars in xmm10, then combine at the reduce stage:
+
+```asm
+.dot_reduce:
+    # ymm8 = 4 double partial sums (from vaddpd of ymm8 and ymm9, but ymm9 has extra 4 doubles)
+    # Actually we have 8 doubles total between ymm8 and ymm9 (or 4 after merging with .dot_remain check)
+    vaddpd  %ymm9, %ymm8, %ymm8       # ymm8 = 4 summed partial doubles
+    # Now extract to xmm and reduce
+    vextractf128 $1, %ymm8, %xmm1     # xmm1 = lanes 2,3
+    vaddpd  %xmm1, %xmm8, %xmm0       # xmm0 = [l0+l2, l1+l3]
+    vaddsd  %xmm10, %xmm0, %xmm0     # add scalar sum to (l0+l2)
+                                      # xmm0 = [(l0+l2)+scalar, l1+l3]
+    vmovhlps %xmm0, %xmm0, %xmm1     # xmm1 = [l1+l3, (l0+l2)+scalar]
+    vaddsd  %xmm1, %xmm0, %xmm0     # xmm0 low = (l0+l2+scalar) + (l1+l3)
+    
+    vmovsd  %xmm0, (%r9)
+```
+
+Wait, `vaddsd %xmm10, %xmm0, %xmm0` - vaddsd is scalar, adds low doubles, and ZEROS the upper 128 bits of the DESTINATION ymm register. But `%xmm0` is the destination - since we're using `%xmm0` (not `%ymm0`), the upper 128 bits of the register `ymm0` are zeroed. But `xmm0` only holds 2 doubles normally from `vaddpd %xmm1, %xmm8, %xmm0` result... 
+
+Actually `vaddpd %xmm1, %xmm8, %xmm0` (128-bit VEX) only affects the low 128 bits of xmm0 and ZERO the upper 128 bits of ymm0. After this, xmm0 has [l0+l2, l1+l3] in the low 128 bits. Then `vaddsd %xmm10, %xmm0, %xmm0` adds scalar to low double: xmm0 = [(l0+l2)+sc, l1+l3]. The upper 128 bits get zeroed - but that's fine since we don't need them.
+
+Then `vmovhlps %xmm0, %xmm0, %xmm1` - move high double to low: xmm1 = [l1+l3, (l0+l2)+sc]. Wait, MOVLHPS/MOVHLPS: `MOVLHPS xmm1, xmm2` moves high quadword of xmm2 to...
+
+Actually `vmovhlps %xmm0, %xmm0, %xmm1` in AT&T: `vmovhlps src1, src2, dst` → `dst[63:0] = src2[127:64]`, `dst[64:] = ...`. Hmm, let me think about this instruction more carefully.
+
+`MOVHLPS xmm_dest, xmm_src`: dest[63:0] = src[127:64] (the high qword of src becomes the low qword of dest).
+
+In AT&T syntax: `vmovhlps %xmm0, %xmm0, %xmm1` becomes `movhlps xmm1, xmm0` where xmm1 is dest, xmm0 is src operands.
+
+Actually AVX VEX form `VMOVHLPS xmm1, xmm2, xmm3/m128`:
+- Intel: `VMOVHLPS xmm_dest, xmm_src1, xmm_src2`
+- AT&T: `vmovhlps %xmm3, %xmm2, %xmm1` (reversed operands)
+
+In AT&T, `vmovhlps %xmm_src2, %xmm_src1, %xmm_dest`. So `vmovhlps %xmm0, %xmm0, %xmm1` has both srcs = xmm0, dest = xmm1. Result: xmm1[63:0] = xmm0[127:64], xmm1[127:64] = xmm0[127:64].
+
+Actually wait, I need to double-check Intel's VMOVHLPS:
+`VMOVHLPS xmm1, xmm2, xmm3` : `xmm1[63:0] = xmm2[127:64]`, `xmm1[127:64] = xmm3[127:64]`
+
+So in AT&T `vmovhlps %xmm3, %xmm2, %xmm1`:
+- xmm1[63:0] = xmm2[127:64]  (second operand's high to first operand's low = src2[63:0] position in AT&T reversal)
+- This is confusing with AT&T syntax inversion.
+
+Let me just use a different approach to avoid confusion. After we have `xmm0 = [sum_low, l1+l3]`, I'll do:
+
+```
+vmovhlps %xmm0, %xmm0, %xmm1   # move high double to low: xmm1[63:0] = xmm0[127:64] = l1+l3
+```
+
+In AT&T: `vmovhlps %xmm_src2, %xmm_src1, %xmm_dest`. With both src = xmm0 and dest = xmm1:
+- Intel would write: `vmovhlps xmm1, xmm0, xmm0` → xmm1[63:0] = xmm0[127:64] = l1+l3. Yes.
+
+So `vmovhlps %xmm0, %xmm0, %xmm1` gives xmm1[63:0] = the second double of xmm0 (which is l1+l3).
+
+Then `vaddsd %xmm1, %xmm0, %xmm0` gives xmm0[63:0] = (l0+l2+sc) + (l1+l3). Correct!
+
+OK let me now think about the update loop bug more carefully. In the previous code, the scalar tail uses `vmulsd %xmm15, %xmm0, %xmm0` - this uses xmm15 which was broadcast using `vmovddup`/`vinsertf128`. But since `vmovddup` is a 128-bit operation, the `vinsertf128` should work correctly. However! The previous code's main update vector loop uses `vmovupd (%rax), %ymm1` for loading y and then storing `vmovupd %ymm1, (%rax)` - that looks correct.
+
+Let me look at the scalar tail in update more carefully:
+```
+vmovsd  (%rdx), %xmm0     # xmm0 = A[j]
+vmulsd  %xmm15, %xmm0, %xmm0  # xmm0 = A[j] * xmm15[low] = A[j] * tmp[i]
+vaddsd  (%rax), %xmm0, %xmm1  # xmm1 = A[j]*tmp[i] + y[j]
+vmovsd  %xmm1, (%rax)          # y[j] = ...
+```
+
+This looks correct if xmm15's low double is tmp[i]. After `vmovddup` and `vinsertf128`, ymm15 = [tmp]*4, so all lanes including low are tmp[i]. So `vmulsd %xmm15, %xmm0, %xmm0` multiplies low doubles: A[j]*tmp[i]. Correct.
+
+But WAIT - the previous code had a critical bug I keep overlooking. Let me carefully look at the horizontal sum again in the previous answer:
+
+```
+.dot_hsum:
+    vaddpd  %ymm11, %ymm10, %ymm10
+    vextractf128 $1, %ymm10, %xmm11
+    vaddpd  %xmm11, %xmm10, %xmm12   # xmm12 = [l0+l2, l1+l3]
+    vhaddpd %xmm12, %xmm12, %xmm12  # double add
+```
+
+`vaddpd %xmm11, %xmm10, %xmm12` - vaddpd (128-bit) takes xmm10 (which has lanes 0,1 of ymm10) and xmm11 (which has lanes 2,3 of ymm10). So xmm12 = [l0+l2, l1+l3].
+
+`vhaddpd %xmm12, %xmm12, %xmm12`:
+Intel: `vhaddpd xmm_dest, xmm_src1, xmm_src2`
+Result: xmm_dest[63:0] = src1[63:0] + src1[127:64] = (l0+l2) + (l1+l3). ✓
+       xmm_dest[127:64] = src2[63:0] + src2[127:64] = same (since src1=src2=xmm12).
+
+This logic looks correct. So where's the bug?
+
+Let me think about the "dot_scalar_loop" tail in the previous code. After `.dot_vec_loop` processes 8 elements at a time, `.dot_scalar_loop` handles 0-7 remaining. But wait - the vector loop consumes exactly 8 at a time. So after 9 iterations for n=72, we process 72 elements (9*8=72), leaving 0 scalar. That's fine.
+
+But what about n=5? The vector loop runs 0 times (since 5 < 8). Then the scalar loop runs 5 times. So we'd accumulate 5 scalar operations into `xmm10`. But in the previous code, the scalar accumulation is `vaddsd %xmm0, %xmm10, %xmm10` - and since VEX scalar operations zero the upper 128 bits of ymm, ymm10 is being used as a scalar accumulator here.
+
+Hmm, but wait - in the previous code, they use TWO accumulator ymm vectors (`ymm10` and `ymm11`) in `.dot_vec_loop`. The scalar loop uses `xmm10` for accumulation. But `vaddsd %xmm0, %xmm10, %xmm10` runs in scalar mode which is safe when the VALUE in ymm10 is NOT stored-back-to-vector form... 
+
+Actually! I see the problem now. The previous code does `vaddsd %xmm0, %xmm10, %xmm10` in the scalar tail. When you do vaddsd with xmm10 as both source and dest with a ymm value, the VEX encoding ZEROS the upper 128 bits of ymm10. This destroys any data in ymm10 lanes 2 and 3.
+
+But if the scalar loop runs AFTER the vector loop, and the vector loop already has ymm10 filled with data, then running vaddsd on xmm10 will DESTROY the upper 128 bits (lanes 2,3) of ymm10!
+
+Let me verify: n=9 means .dot_vec_loop runs once (processes 8 elements), then .dot_scalar_loop runs 1 time (for j=8). At this point ymm10 has data from vector processing (lanes 0-7). Then `vaddsd %xmm0, %xmm10, %xmm10` zeroes the upper 128 bits (lanes 2,3) of ymm10. That's definitely a bug!
+
+The same bug with `vaddsd` in the update tail would affect read-modify-write of ymm15? No, ymm15 is only a constant broadcast.
+
+So the bug is in the scalar tail of the dot product accumulation. The fix: use a SEPARATE scalar accumulator register (e.g., xmm12) and add it once at the end.
+
+Now for the update scalar tail: `vmulsd %xmm15, %xmm0, %xmm0` uses the scalar multiply on xmm15 - this zeroes the upper 128 bits of ymm0. But we're only using xmm0 as a scalar here (value from `vmovsd (%rdx), %xmm0`), so zeroing upper 128 doesn't matter. Fine.
+
+Similarly `vaddsd (%rax), %xmm0, %xmm1` uses xmm1 as dest scalar - fine.
+
+So the primary bug is the scalar tail in dot product computation. Let me also double-check: after `vaddsd` zeroes upper 128 bits of ymm10, is the final `vhaddpd` still going to correctly sum? If ymm10 lanes 2,3 are zeroed, and then we do `vaddpd %ymm11, %ymm10, %ymm10` at the start of horizontal reduction... but wait, that's before the scalar loop in previous code? Let me re-read.
+
+Previous code order:
+1. `.dot_vec_loop` - fills ymm10 (acc1) and ymm11 (acc2)
+2. `.dot_scalar_loop` - accumulates into xmm10 (BUG!)
+3. `.dot_hsum` - uses ymm10 and ymm11
+
+So if .dot_scalar_loop runs at all, it destroys ymm10 lanes 2,3 BEFORE .dot_hsum uses them.
+
+Yes, this is definitely the bug.
+
+Also - the scalar loops themselves are called from within the OUTER loop (for each row i). So for each row i, we start fresh. But if n is large (like 300) and the row is processed in chunks of 8 with vector, there might be 0-7 leftover elements to handle. Some of those elements (up to 3) could be 4-wide vectors... wait, no.
+
+Actually looking again, the previous code's vector loop handles 8 elements at a time:
+- 8 elements = 2 ymm registers of 4 doubles each  
+- It does NOT handle 4-element remainders specially
+
+Wait, let me re-check. `.dot_vec_loop` checks `cmpq $8, %r10` and processes 8 elements. So if n%8 != 0, the last few (0-7) go to scalar. That's inefficient but not incorrect... EXCEPT for the ymm destruction bug.
+
+Let me now write a clean version. I'll use:
+- 2 vector accumulators (ymm8, ymm9) for 8 doubles
+- separate scalar accumulator (xmm10)  
+- vector tail for 4 elements (optional but nice)
+- proper reduction at end
+- use `vbroadcastsd` for tmp[i] when updating y (more direct than vmovddup+vinsertf128)
+
+For the update side, there's no scalar-accumulation issue, but I should be careful not to use scalar ops that modify vector accumulators inappropriately.
+
+Let me write the final clean version:
+
+```asm
+    .text
+    .globl atax
+    .type atax, @function
+atax:
+    # %rdi=m, %rsi=n, %rdx=A, %rcx=x, %r8=y, %r9=tmp
+    pushq   %rbx
+
+    # ====== Zero y[0..n-1] ======
+    movq    %r8, %r11
+    movq    %rsi, %r10
+    vpxor   %ymm0, %ymm0, %ymm0
+
+.zero_loop:
+    cmpq    $4, %r10
+    jb      .zero_tail1
+    vmovupd %ymm0, (%r11)
+    addq    $32, %r11
+    subq    $4, %r10
+    jmp     .zero_loop
+
+.zero_tail1:
+    testq   %r10, %r10
+    jz      .zero_done
+    movq    $0, (%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 8(%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 16(%r11)
+
+.zero_done:
+    movq    %rsi, %r11
+    shlq    $3, %r11          # row stride in bytes
+
+.row_loop:
+    testq   %rdi, %rdi
+    jz      .func_done
+
+    # ==== Compute tmp[i] = dot(A_row, x) ====
+    vpxor   %ymm8, %ymm8, %ymm8     # acc1 (4 doubles)
+    vpxor   %ymm9, %ymm9, %ymm9     # acc2 (4 doubles)
+    vpxor   %ymm10, %ymm10, %ymm10  # scalar acc (use xmm10/low)
+
+    movq    %rdx, %rbx               # A row start
+    movq    %rsi, %r10               # j counter
+    movq    %rcx, %rax               # x ptr
+
+.dot_vec8:
+    cmpq    $8, %r10
+    jb      .dot_vec4
+    vmovupd (%rdx), %ymm0
+    vmovupd 32(%rdx), %ymm1
+    vmulpd  (%rax), %ymm0, %ymm0
+    vmulpd  32(%rax), %ymm1, %ymm1
+    vaddpd  %ymm0, %ymm8, %ymm8
+    vaddpd  %ymm1, %ymm9, %ymm9
+    addq    $64, %rdx
+    addq    $64, %rax
+    subq    $8, %r10
+    jmp     .dot_vec8
+
+.dot_vec4:
+    cmpq    $4, %r10
+    jb      .dot_scalar
+    vmovupd (%rdx), %ymm0
+    vmulpd  (%rax), %ymm0, %ymm0
+    vaddpd  %ymm0, %ymm8, %ymm8
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+
+.dot_scalar:
+    testq   %r10, %r10
+    jz      .dot_reduce
+
+.dot_scalar_loop:
+    vmovsd  (%rdx), %xmm0
+    vmulsd  (%rax), %xmm0, %xmm0
+    vaddsd  %xmm0, %xmm10, %xmm10   # safe: no -zext concern; only scalar
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .dot_scalar_loop
+
+.dot_reduce:
+    # Combine vector accumulators and scalar accumulator
+    vaddpd  %ymm9, %ymm8, %ymm8     # 4 doubles
+    vextractf128 $1, %ymm8, %xmm1   # xmm1 = lanes 2,3
+    vaddpd  %xmm1, %xmm8, %xmm0     # xmm0 = [l0+l2, l1+l3]
+    vaddsd  %xmm10, %xmm0, %xmm0   # xmm0 = [(l0+l2)+scalar, l1+l3]
+    vunpckhpd %xmm0, %xmm0, %xmm1  # xmm1 = [l1+l3, ...]
+    vaddsd  %xmm1, %xmm0, %xmm0   # xmm0 = total sum
+
+    vmovsd  %xmm0, (%r9)            # store tmp[i]
+
+    # ==== Update y[j] += A_row[j] * tmp[i] ====
+    vbroadcastsd (%r9), %ymm15      # broadcast tmp[i]
+    
+    movq    %rbx, %rdx               # restore A row
+    movq    %rsi, %r10               # j counter  
+    movq    %r8, %rax                # y pointer
+
+.upd_loop:
+    cmpq    $4, %r10
+    jb      .upd_tail
+    vmovupd (%rdx), %ymm0
+    vmulpd  %ymm15, %ymm0, %ymm0
+    vaddpd  (%rax), %ymm0, %ymm1
+    vmovupd %ymm1, (%rax)
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+    jmp     .upd_loop
+
+.upd_tail:
+    testq   %r10, %r10
+    jz      .upd_done
+
+.upd_tail_loop:
+    vmovsd  (%rdx), %xmm0
+    vmulsd  %xmm15, %xmm0, %xmm0    # xmm0 = A[j]*tmp[i]
+    vaddsd  (%rax), %xmm0, %xmm1   # xmm1 = y[j] + A[j]*tmp[i]
+    vmovsd  %xmm1, (%rax)
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .upd_tail_loop
+
+.upd_done:
+    addq    %r11, %rdx              # advance A to next row
+    addq    $8, %r9                 # advance tmp
+    decq    %rdi                    # next i
+    jmp     .row_loop
+
+.func_done:
+    popq    %rbx
+    ret
+```
+
+Wait, I need to verify `vbroadcastsd (%r9), %ymm15` - is that available with AVX1 or only AVX2? `VBROADCASTSD` with a memory source and YMM destination is AVX1. Actually, `VBROADCASTSD ymm, m64` (memory source) is **AVX1**. The AVX1 also has `VBROADCASTSD ymm, xmm` (register source with YMM dest) is AVX2. Memory source is AVX1. So `vbroadcastsd (%r9), %ymm15` should work with AVX1. Good.
+
+Also I need to double-check the horizontal sum reduction. After `vaddpd %ymm9, %ymm8, %ymm8`, ymm8 = 4 doubles in lanes [0:3]:
+  lane0 (bits [63:0]) = s0
+  lane1 (bits [127:64]) = s1
+  lane2 (bits [191:128]) = s2
+  lane3 (bits [255:192]) = s3
+
+`vextractf128 $1, %ymm8, %xmm1` : xmm1[63:0] = ymm8[191:128] = s2, xmm1[127:64] = ymm8[255:192] = s3.
+And xmm8 (lower 128 of ymm8) = [s0, s1].
+
+`vaddpd %xmm1, %xmm8, %xmm0`: xmm0 = [s0+s2, s1+s3]. ✓
+
+`vaddsd %xmm10, %xmm0, %xmm0`: xmm0 = [(s0+s2)+scalar, s1+s3]. ✓ (vaddsd zeroes upper 128 bits of ymm0, but we're done with those anyway)
+
+`vunpckhpd %xmm0, %xmm0, %xmm1`: vunpckhpd src1, src2, dst - in AT&T: `vunpckhpd %src2, %src1, %dst`. Wait this is tricky. Let me think.
+
+UNPACKHIGH xmm_dest, xmm_src1, xmm_src2 (Intel syntax):
+- dest[63:0] = src1[127:64]  
+- dest[127:64] = src2[127:64]
+
+In AT&T, `vunpckhpd xmm_src2, xmm_src1, xmm_dest` (reverse order).
+
+`vunpckhpd %xmm0, %xmm0, %xmm1`:
+- Both srcs = xmm0
+- xmm1[63:0] = xmm0[127:64] = s1+s3
+- xmm1[127:64] = xmm0[127:64] = s1+s3 (same)
+
+Yes, so xmm1 low = s1+s3. ✓
+
+`vaddsd %xmm1, %xmm0, %xmm0`: xmm0[63:0] = xmm0[63:0] + xmm1[63:0] = (s0+s2+scalar) + (s1+s3) = total. ✓
+
+Now `vmovsd %xmm0, (%r9)` stores the sum to tmp[i]. ✓
+
+Now the update side. After `vbroadcastsd (%r9), %ymm15`, ymm15 = [tmp]*4.
+
+Update loop:
+- Load ymm A[j..j+3]
+- Multiply by ymm15 (broadcast): A[j]*tmp, A[j+1]*tmp, ...
+- Load y (ymm), add, store back
+
+This is straightforward and correct.
+
+Scalar tail for update:
+- vmovsd loads scalar A value into xmm0
+- vmulsd xmm15_low * xmm0 = A[j] * tmp (since xmm15 low = broadcast value)
+
+But wait - `vmulsd` where xmm15 is source - it uses the LOW double of xmm15. After `vbroadcastsd (%r9), %ymm15`, the LOW double of xmm15 = tmp[i]. ✓ (vbroadcastsd sets all 4 lanes to the same value, including lane 0).
+
+The scalar accumulation with `vaddsd %xmm0, %xmm10, %xmm10` in .dot_scalar_loop - this is a VEX-encoded scalar instruction. It zeroes the upper 128 bits of ymm10. But we're accumulating into xmm10 as a SCALAR (we only use low double of ymm10 in the reduce step). So this is actually FINE because the scalar accumulator only uses lane 0 (64-bit low).
+
+Wait - `vpxor %ymm10, %ymm10, %ymm10` initialization zeros ymm10 entirely. Then `vaddsd %xmm0, %xmm10, %xmm10` zeroes the upper 128 bits (set in place) and adds scalar to low double. As long as we only use lane 0 (low double), this is correct. ✓
+
+Now let me also verify that the dot scalar tail correctly merges with the vector accumulators. After the scalar loop, we have:
+- ymm8 = accumulated from vectors
+- ymm9 = accumulated from vectors  
+- xmm10[63:0] = scalar sum
+
+Then `vaddpd %ymm9, %ymm8, %ymm8` combines vector accumulators. 
+Then `vextractf128` + `vaddpd` reduces these to 2 doubles.
+Then `vaddsd %xmm10, %xmm0, %xmm0` adds scalar sum.
+Then vertical add gives final sum.
+
+This all looks correct.
+
+One more concern: the `vaddsd` in `.dot_scalar_loop` will zero the upper 128 bits of `ymm10`. But what if the ymm9 register (second accumulator) gets truncated or the vector data flow is compromised because some instructions see register `%xmm10`... should be fine since we never use ymm10 for vector data.
+
+Actually, I want to double check one thing: in the initial `vpxor %ymm10, %ymm10, %ymm10`, this uses AVX VPXOR with ymm. Fine.
+
+Let me also verify the update tail scalar register usage. After the main update vector loop, scalar tail for j in range 0-3: `vmulsd %xmm15, %xmm0, %xmm0` uses xmm15. After `vbroadcastsd (%r9), %ymm15`, xmm15 low = tmp[i]. ✓
+
+Actually hold on - I use `vmulsd %xmm15, %xmm0, %xmm0` - in AT&T this means: xmm0_dest = xmm0_src2 * xmm15_src1 (lower doubles). So xmm0 = xmm15_low * xmm0_low = tmp[i] * A[j] = correct. ✓
+
+Now let me trace through correctness. Let me consider a simple test case.
+
+Example: m=1, n=4. A = [1,2,3,4], x = [10,20,30,40].
+Expected: y[i] = sum_j A[i,j] * (sum_k A[i,k]*x[k])
+        = (1*10 + 2*20 + 3*30 + 4*40) * [1,2,3,4]
+        = (250) * [1,2,3,4]
+        = [250, 500, 750, 1000]
+
+Trace through:
+- Zero y: y = [0,0,0,0]
+- Row 0 (i=0): n=4
+  - Dot: process 4 elements with .dot_vec4 (since 4<8 for vector8, we check .dot_vec4 which passes)
+  
+  Wait, in my new code: .dot_vec8 checks if 8 elements available. Initially r10=4, so 4<8, jump to .dot_vec4.
+  In .dot_vec4: 4>=4, processes 4 elements:
+    ymm0 = A[0..3] = [1,2,3,4]
+    x[0..3] = [10,20,30,40]
+    ymm0 = [10, 40, 90, 160]
+    add to ymm8: ymm8 = [10, 40, 90, 160]
+    r10 = 0, rdx advanced by 32, rax by 32
+  Then jump to .dot_scalar branch.
+  
+  .dot_scalar: test r10 = 0, jz .dot_reduce. Go to .dot_reduce.
+  
+  .dot_reduce:
+    vaddpd %ymm9, %ymm8, %ymm8 : ymm8 = [10, 40, 90, 160] (since ymm9=0)
+    vextractf128 $1, %ymm8, %xmm1: xmm1 = [90, 160]
+    vaddpd %xmm1, %xmm8, %xmm0: xmm0 = [10+90, 40+160] = [100, 200]
+    vaddsd %xmm10, %xmm0, %xmm0: xmm10[63:0]=0 (no scalar adds), so xmm0 = [100, 200]
+      (Note: vaddsd zeros upper 128 bits of ymm0 but xmm0 low 128 has our data)
+    vunpckhpd %xmm0, %xmm0, %xmm1: xmm1[63:0] = xmm0[127:64] = 200
+    vaddsd %xmm1, %xmm0, %xmm0: xmm0[63:0] = 100 + 200 = 300
+  
+  Wait, that's wrong! Expected dot product is 250.
+  
+  Let me recompute: 1*10 + 2*20 + 3*30 + 4*40 = 10 + 40 + 90 + 160 = 300. Not 250. My bad, I miscalculated above.
+
+  So sum = 300. Store tmp[0] = 300. ✓
+  
+  Update y: ymm15 = [300, 300, 300, 300]
+  Vector loop: 4 elements, processes [1,2,3,4] with ymm15
+    ymm0 = [1,2,3,4] * 300 = [300, 600, 900, 1200]
+    ymm1 = ymm0 + y (y=0 initially) = [300, 600, 900, 1200]
+    store y = [300, 600, 900, 1200]
+  r10 = 0, done.
+
+Expected: y = 300 * [1,2,3,4] = [300, 600, 900, 1200]. ✓ 
+
+Let me now write the final answer. All the logic seems sound. Let me patch up the assembly once more, cleaning it up.
+
+Actually, one more thing I should check - `vhaddpd %xmm12, %xmm12, %xmm12` (horizontal add packed double): For 128-bit: result[0] = src1[0] + src1[1], result[1] = src2[0] + src2[1]. So if src1 = src2 = xmm12 = [a, b], then result = [a+b, a+b]. So low double = a+b ✓.
+
+But I'm not using vhaddpd in my new code - I'm using vunpckhpd which is more explicit and avoids confusion.
+
+OK, I think the code is correct now. Let me write the final version:
+
+Actually, one more thought: I should verify the scalar tail in the update for correctness. In the update loop, scalar tail does:
+```
+vmovsd  (%rdx), %xmm0      # load A[j] to low of xmm0
+vmulsd  %xmm15, %xmm0, %xmm0  # xmm0_low = xmm15_low * xmm0_low (broadcast value * A[j])
+vaddsd  (%rax), %xmm0, %xmm1  # xmm1_low = xmm0_low + y[j]
+vmovsd  %xmm1, (%rax)      # store back
+```
+
+Wait: `vmulsd %xmm15, %xmm0, %xmm0` in AT&T: dest=xmm0, src1=xmm15, src2=xmm0. So xmm0 = xmm15_low + ... no wait. vmulsd: dest[63:0] = src2[63:0] * src1[63:0] (multiplication!). In AT&T: `vmulsd %xmm15, %xmm0, %xmm0` → dest=xmm0, src1=xmm15, src2=xmm0 (reversed). Wait no, AT&T order is `vmulsd src2, src1, dst`? 
+
+Actually AT&T syntax is `mnemonic src, dst` or `mnemonic src2, src1, dst`. Operands are in reverse order compared to Intel. So for a 3-operand instruction `OP src1, src2, dst` in Intel, AT&T writes `OP src2, src1, dst`... 
+
+Actually no. In AT&T, the operands are listed in "reading order" which is reversed field order. For `add %src, %dst`, it's `dst += src`. For 3-operand VEX AVX: `binop src2, src1, dst`, meaning `dst = src1 OP src2`. The order is reversed relative to Intel's `dst, src1, src2`.
+
+So `vmulsd %xmm15, %xmm0, %xmm0`:
+- AT&T: src2=xmm15, src1=xmm0, dst=xmm0
+- Intel would be: `vmulsd xmm0, xmm0, xmm15`? No...
+
+Hmm let me think again. In AT&T for 3-operand AVX: `vmulsd %xmm2, %xmm1, %xmm0` = `xmm0 = xmm1 * xmm2`. So the operands are listed in reverse order (from left to right: src2, src1, dst).
+
+So `vmulsd %xmm15, %xmm0, %xmm0`:
+- Read left-to-right: xmm15 (match "rhs"), xmm0 (match "lhs"), xmm0 (match "dst")
+- Result: xmm0 = xmm0 * xmm15 (or equivalently xmm15 * xmm0)
+
+Both are the same for multiplication (commutative). Fine.
+
+For `vaddsd %xmm0, %xmm10, %xmm10`:
+- Result: xmm10 = xmm10 + xmm0 = xmm0 + xmm10. ✓ (commutative)
+
+For `vaddpd %xmm1, %xmm8, %xmm0`:
+- Result: xmm0 = xmm8 + xmm1 = xmm1 + xmm8. ✓ (commutative)
+
+For `vmulpd %ymm15, %ymm0, %ymm0` (in update vec loop):
+- Result: ymm0 = ymm0 * ymm15. ✓ (commutative)
+
+For `vbroadcastsd (%r9), %ymm15`:
+- This is `vbroadcastsd ymm15, [r9]` (Intel). In AT&T: `vbroadcastsd (%r9), %ymm15`. ✓
+
+All looks fine. Let me write the complete, correct version.
+
+One more subtlety I want to address: the horizontal sum could have precision issues, but since the problem doesn't have specific precision requirements beyond standard FP, and since we're accumulating in the same order as the C code (approximately), it should be fine.
+
+Actually wait - the C code computes tmp[i] as a sequential sum over j. I'm computing it with vectorized accumulation which changes the summation order. This could introduce differences in floating point results. But usually test tolerance should accommodate this. The original code also used vectorization, so this shouldn't be the issue.
+
+I want to also make sure I handle the tail for dot reduction properly when the scalar accumulator is used but with `vaddsd`, which zeros upper bits. Since I only use lane 0 (low 64 bits) for the scalar accumulator, this is fine.
+
+Actually, one more thing - I just realized my reduction code uses `vunpckhpd` to extract the second double, then `vaddsd`. This is correct.
+
+Let me finalize:
+
+```asm
+    .text
+    .globl atax
+    .type atax, @function
+atax:
+    # %rdi=m, %rsi=n, %rdx=A, %rcx=x, %r8=y, %r9=tmp
+    pushq   %rbx
+
+    # --- zero y[0..n-1] ---
+    movq    %r8, %r11
+    movq    %rsi, %r10
+    vpxor   %ymm0, %ymm0, %ymm0
+
+.zero_loop:
+    cmpq    $4, %r10
+    jb      .zero_tail
+    vmovupd %ymm0, (%r11)
+    addq    $32, %r11
+    subq    $4, %r10
+    jmp     .zero_loop
+
+.zero_tail:
+    testq   %r10, %r10
+    jz      .zero_done
+    movq    $0, (%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 8(%r11)
+    decq    %r10
+    jz      .zero_done
+    movq    $0, 16(%r11)
+
+.zero_done:
+    movq    %rsi, %r11
+    shlq    $3, %r11           # row stride bytes
+
+.row_loop:
+    testq   %rdi, %rdi
+    jz      .func_done
+
+    # --- Compute tmp[i] = dot(A[i,:], x) ---
+    vpxor   %ymm8, %ymm8, %ymm8
+    vpxor   %ymm9, %ymm9, %ymm9
+    vpxor   %ymm10, %ymm10, %ymm10  # scalar accumulator (use low)
+
+    movq    %rdx, %rbx
+    movq    %rsi, %r10
+    movq    %rcx, %rax
+
+.dot_vec8:
+    cmpq    $8, %r10
+    jb      .dot_vec4
+    vmovupd (%rdx), %ymm0
+    vmovupd 32(%rdx), %ymm1
+    vmulpd  (%rax), %ymm0, %ymm0
+    vmulpd  32(%rax), %ymm1, %ymm1
+    vaddpd  %ymm0, %ymm8, %ymm8
+    vaddpd  %ymm1, %ymm9, %ymm9
+    addq    $64, %rdx
+    addq    $64, %rax
+    subq    $8, %r10
+    jmp     .dot_vec8
+
+.dot_vec4:
+    cmpq    $4, %r10
+    jb      .dot_scalar
+    vmovupd (%rdx), %ymm0
+    vmulpd  (%rax), %ymm0, %ymm0
+    vaddpd  %ymm0, %ymm8, %ymm8
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+
+.dot_scalar:
+    testq   %r10, %r10
+    jz      .dot_reduce
+
+.dot_scalar_loop:
+    vmovsd  (%rdx), %xmm0
+    vmulsd  (%rax), %xmm0, %xmm0
+    vaddsd  %xmm0, %xmm10, %xmm10
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .dot_scalar_loop
+
+.dot_reduce:
+    # ymm8 has 4 accs, ymm9 has 4 accs, xmm10 has scalar sum
+    vaddpd  %ymm9, %ymm8, %ymm8       # 4 doubles
+    vextractf128 $1, %ymm8, %xmm1     # xmm1 = [s2, s3]
+    vaddpd  %xmm1, %xmm8, %xmm0       # xmm0 = [s0+s2, s1+s3]
+    vaddsd  %xmm10, %xmm0, %xmm0      # xmm0 = [(s0+s2)+scalar, s1+s3]
+    vunpckhpd %xmm0, %xmm0, %xmm1    # xmm1[63:0] = s1+s3
+    vaddsd  %xmm1, %xmm0, %xmm0       # xmm0 = total sum
+
+    vmovsd  %xmm0, (%r9)              # store tmp[i]
+
+    # --- Update y += A[i,:] * tmp[i] ---
+    vbroadcastsd (%r9), %ymm15        # broadcast tmp[i]
+
+    movq    %rbx, %rdx
+    movq    %rsi, %r10
+    movq    %r8, %rax
+
+.upd_vec:
+    cmpq    $4, %r10
+    jb      .upd_tail
+    vmovupd (%rdx), %ymm0
+    vmulpd  %ymm15, %ymm0, %ymm0
+    vaddpd  (%rax), %ymm0, %ymm1
+    vmovupd %ymm1, (%rax)
+    addq    $32, %rdx
+    addq    $32, %rax
+    subq    $4, %r10
+    jmp     .upd_vec
+
+.upd_tail:
+    testq   %r10, %r10
+    jz      .upd_done
+
+.upd_tail_loop:
+    vmovsd  (%rdx), %xmm0
+    vmulsd  %xmm15, %xmm0, %xmm0
+    vaddsd  (%rax), %xmm0, %xmm1
+    vmovsd  %xmm1, (%rax)
+    addq    $8, %rdx
+    addq    $8, %rax
+    decq    %r10
+    jnz     .upd_tail_loop
+
+.upd_done:
+    addq    %r11, %rdx                # advance A row
+    addq    $8, %r9                   # advance tmp
+    decq    %rdi
+    jmp     .row_loop
+
+.func_done:
+    popq    %rbx
+    ret
+```
+
+Note that `vbroadcastsd (%r9), %ymm15` requires AVX1 (memory source broadcast to ymm). This is indeed AVX1 VEX-encoded (VEX.L=1, opcode 0x59 with /5 prefix). Yes, it's valid AVX1.
+
+Wait, I need to double-check `VBROADCASTSD ymm, m64`. From Intel manual: `VBROADCASTSD ymm1, m64` - this is VEX (AVX1) instruction. Yes, valid AVX1.
+
+Great, my code should be correct. Let me finalize.
+
+Actually, hold on - one more potential concern with `vbroadcastsd (%r9), %ymm15` when tmp[i] hasn't been fully written (e.g., with cache issues) or when %r9 points to a temporary. But since we just stored to (%r9) with `vmovsd`, and then immediately load with `vbroadcastsd`, and there's no memory aliasing (as specified in the problem), this should be fine.
+
+Also: I don't use `%rbp` so no frame pointer needed. But `pushq %rbx` needs alignment - stack should stay 16-byte aligned at function entry minus 8 (return address), then push makes it 16-aligned again. Not using the stack for anything, so alignment is preserved. ✓ (Our function doesn't call any others, so alignment isn't critical, but it's still good practice.)
+
+Let me also make sure: do I need to preserve `%rbx` because I use it? Yes, `%rbx` is callee-saved. I push and pop it. ✓
+
+I don't use any other callee-saved registers (rbp, r12-r15). ✓
+
+OK, I'm confident now. Let me finalize the answer.

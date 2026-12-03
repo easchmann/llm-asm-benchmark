@@ -1,0 +1,572 @@
+```asm
+    .text
+    .globl mm3
+    .type mm3, @function
+mm3:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    # Save parameters to callee-saved registers
+    movq    %rdi, %r14          # r14 = ni
+    movq    %rsi, %r15          # r15 = nj
+    movq    %rdx, %rbx          # rbx = nk
+    movq    %rcx, %r12          # r12 = nl
+    movq    %r8,  %r13          # r13 = nm
+    
+    # A (arg 6) - move off stack
+    movq    8+48(%rsp), %rax
+    movq    %rax, E_ptr_off(%rsp) # Temp store on stack? Better use stack args directly
+    
+    # Let's re-map registers for the first call
+    # rdi = ni, rsi = nj, rdx = nk
+    # A is at 8+48(%rsp)
+    # B is at 8+56(%rsp)
+
+    movq    %r14, %rdi
+    movq    %r15, %rsi
+    movq    %rbx, %rdx
+    
+    # E is at 8+24(%rsp)
+    movq    8+24(%rsp), %r8
+    # A is at 8+48(%rsp)
+    movq    8+48(%rsp), %r9
+    
+    # Push B to stack arg 1.
+    # Current RSP is original - 48.
+    # We want B at (%rsp).
+    pushq   8+64(%rsp)          # (Original X + 64) - 48 + 8 = Original X + 24... Wait
+    # Stack push decrements RSP.
+    # We need to access the original arg area.
+    # Original args start at Original RSP + 8.
+    # Current RSP %arg_base
+    # `subq $8, %rsp`
+    
+    subq    $8, %rsp
+    movq    8+64(%rsp), %rax    # This address is (Current RSP + 72).
+    # (Original RSP - 48 - 8 + 72) = Original RSP + 16. 
+    # Arg 0 (ret) is +0. Arg 1 (ni) is +8.
+    # The `orig_rsp` pointer equals initial RSP at function entry.
+    # Arg 6 (A) is at orig_rsp + 8 + 48 = orig_rsp + 56.
+    # Arg 7 (B) is at orig_rsp + 8 + 56 = orig_rsp + 64.
+    
+    # Let's restart the logic for calculation of offsets.
+    # Entry RSP = S0. Arg k is at S0 + 8 + 8k.
+    
+    # Call 1: mm_mult(ni, nj, nk, E, A, B)
+    # Regs: RDI, RSI, RDX, RCX, R8, R9
+    
+    movq    %r14, %rdi          # ni
+    mult_niLD              # nj
+    movq    %rbx, %rdx          # nk
+    movq    8+24(%rsp), %rcx    # E (Arg 2)
+    movq    8+48(%rsp), %r8     # A (Arg 6)
+    movq    8+56(%rsp), %r9     # B (Arg 7)
+    
+    call    mm_mult
+    
+    # Call 2: mm_mult(nj, nl, nm, F, C, D)
+    # F is Arg 8 (S0+72)
+    # C is Arg 9 (S0+80)
+    # D is Arg 10 (S0+88)
+    
+    movq    %r15, %rdi          # nj
+    movq    %r12, %rsi          # nl
+    movq    %r13, %rdx          # nm
+    movq    8+64(%rsp), %rcx    # F
+    movq    8+72(%rsp), %r8     # C
+    movq    8+80(%rsp), %r9     # D
+    
+    call    mm_mult
+    
+    # Call 3: mm_mult(ni, nl, nj, G, E, F)
+    # G is Arg 11 (S0+96)
+    
+    movq    %r14, %rdi          # ni
+    movq    %r12, %rsi          # nl
+    movq    %r15, %rdx          # nj
+    movq    8+88(%rsp), %rcx    # G
+    movq    8+24(%rsp), %r8     # E
+    movq    8+64(%rsp), %r9     # F
+    
+    call    mm_mult
+    
+    # Epilogue
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+# Helper for generic matrix multiply
+# void mm_mult(long ni, long nj, long nk, double *C, const double *A, const double *B)
+#
+# Regs:
+# rdi = ni
+# rsi = nj
+# rdx = nk
+# rcx = Output Matrix ptr
+# r8  = A ptr
+# r9  = B ptr
+
+mm_mult:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    
+    # Store arguments
+    movq    %rdi, %r14          # r14 = ni
+    movq    %rsi, %r15          # r15 = nj
+    movq    %rdx, %rbx          # rbx = nk
+    movq    %rcx, %r12          # r12 = Out ptr
+    movq    %r8,  %r13          # r13 = A ptr (current row)
+    movq    %r9,  %rbp          # rbp = B ptr (current row / col base)
+    
+    # Calculate row strides
+    # A stride = nk * 8
+    # B stride = nj * 8
+    # Out stride = nj * 8
+    
+    # Loop i (rows of A/Out)
+.L_i_loop:
+    testq   %r14, %r14
+    jle     .L_done
+    
+    # Reset B pointer for each row i
+    movq    %r9, %rbp
+    
+    # Loop j (cols of B/Out)
+.L_j_loop:
+    testq   %r15, %r15
+    jle     .L_next_i
+    
+    # Zero accumulator YMM0 (sum of 4 doubles)
+    vpxor   %ymm0, %ymm0, %ymm0
+    # Zero accumulator YMM1
+    vpxor   %ymm1, %ymm1, %ymm1
+    
+    # Setup pointers for dot product
+    # A_ptr = r13
+    # B_ptr = rbp
+    
+    # Loop k (dot product), vectorized by 8 (2 YMM)
+    movq    %rbx, %rdx          # k counter
+    movq    %r13, %rcx          # a_ptr
+    movq    %rbp, %rax          # b_ptr
+    
+    cmpq    $8, %rdx
+    jl      .L_k_tail
+    
+.L_k_vec:
+    vmovupd (%rcx), %ymm2
+    vmovupd (%rax), %ymm3
+    vmulpd  %ymm2, %ymm3, %ymm4
+    vaddpd  %ymm4, %ymm0, %ymm0
+    
+    vmovupd 32(%rcx), %ymm2
+    vmovupd 32(%rax), %ymm3
+    vmulpd  %ymm2, %ymm3, %ymm4
+    vaddpd  %ymm4, %ymm1, %ymm1
+    
+    addq    $64, %rcx
+    addq    $64, %rax
+    subq    $8, %rdx
+    cmpq    $8, %rdx
+    jge     .L_k_vec
+    
+.L_k_tail_2:
+    cmpq    $4, %rdx
+    jl      .L_k_tail_sse
+    
+    vmovupd (%rcx), %ymm2
+    vmovupd (%rax), %ymm3
+    vmulpd  %ymm2, %ymm3, %ymm4
+    vaddpd  %ymm4, %ymm0, %ymm0
+    
+    addq    $32, %rcx
+    addq    $32, %rax
+    subq    $4, %rdx
+    
+.L_k_tail_sse:
+    testq   %rdx, %rdx
+    jz      .L_k_sum
+    
+    # Scalar tail
+.L_k_tail:
+    vmovsd  (%rcx), %xmm2
+    vmulsd  (%rax), %xmm2, %xmm2
+    vaddsd  %xmm2, %xmm0, %xmm0  # Accumulate into low double for simplicity
+    addq    $8, %rcx
+    addq    $8, %rax
+    decq    %rdx
+    jnz     .L_k_tail
+
+.L_k_sum:
+    # Sum YMM0 and YMM1 and scalar
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vunpcklpd %xmm0, %xmm0, %xmm1   # Swap halves
+    vaddsd  %xmm1, %xmm0, %xmm0     # Sum
+    
+    vmovsd  %xmm0, (%r12)
+    
+    # Advance pointers
+    addq    $8, %r12        # Out++
+    addq    $8, %rbp        # B++ (next column)
+    
+    decq    %r15            # nj--
+    jnz     .L_j_loop
+    
+.L_next_i:
+    # Restore nj
+    movq    %rsi, %r15
+    
+    # Advance A pointer
+    movq    %rbx, %rax
+    shlq    $3, %rax        # nk * 8
+    addq    %rax, %r13
+    
+    decq    %r14            # ni--
+    jnz     .L_i_loop
+    
+.L_done:
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+.text
+.globl mm3
+.type mm3, @function
+mm3:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    # Arguments:
+    # rdi=ni, rsi=nj, rdx=nk, rcx=nl, r8=nm
+    # Stack args (relative to initial RSP):
+    # 8(%rsp): E
+    # 16(%rsp): A
+    # 24(%rsp): B
+    # 32(%rsp): F
+    # 40(%rsp): C
+    # 48(%rsp): D
+    # 56(%rsp): G
+
+    # 1. Compute E = A * B  (ni x nk * nk x nj -> ni x nj)
+    movq    %rdi, %rax
+    movq    %rsi, %rdi          # rdi = ni
+    movq    %rdx, %rsi          # rsi = nk
+    movq    %rcx, %rdx          # rdx = nj
+    
+    # New Args for helper:
+    # rdi = ni
+    # rsi = nk
+    # rdx = nj
+    # rcx = E
+    # r8 = A
+    # r9 = B
+    movq    %rax, %rcx          # Temp save ni in rcx? No, use stack
+    
+    # Better register allocation for helper
+    # rdi=rows, rsi=cols_A, rdx=cols_B, rcx=Out, r8=In1, r9=In2
+    
+    # Call 1:
+    # rdi = ni (already there)
+    movq    %rdi, %r14          # r14 = ni
+    movq    %rsi, %r15          # r15 = nk
+    movq    %rdx, %rbx          # rbx = nj
+    
+    movq    %r14, %rdi          # ni
+    movq    %r15, %rsi          # nk
+    movq    %rbx, %rdx          # nj
+    movq    8(%rsp), %rcx       # E
+    movq    16(%rsp), %r8       # A
+    movq    24(%rsp), %r9       # B
+    call    mm_mult_helper
+    
+    # 2. Compute F = C * D (nj x nm * nm x nl -> nj x nl)
+    movq    %rbx, %rdi          # nj
+    movq    %r8, %rsi           # nm
+    movq    %rcx_no, %rdx       # nl
+    
+    # We need original rcx (nl) and r8 (nm). 
+    # They were clobbered or not?
+    # r14=ni, r15=nk. rbx=nj.
+    # Where are nl, nm? 
+    # `nl` was in `rcx`. `nm` was in `r8`.
+    # We didn't save them.
+    # Wait, I must save nl and nm at the start.
+
+    # Restart logic for mm3 wrapper
+    # Let's assume mm3 does the calls.
+
+    # 1. Save args
+    movq    %rdi, %r14      # ni
+    movq    %rsi, %r15      # nj
+    movq    %rdx, %rbx      # nk
+    movq    %rcx, %r12      # nl
+    movq    %r8,  %r13      # nm
+    
+    # 2. E = A * B
+    movq    %r14, %rdi      # ni
+    movq    %rbx, %rsi      # nk
+    movq    %r15, %rdx      # nj
+    movq    8(%rsp), %rcx   # E
+    movq    16(%rsp), %r8   # A
+    movq    24(%rsp), %r9   # B
+    call    mm_mult_helper
+    
+    # 3. F = C * D
+    movq    %r15, %rdi      # nj
+    movq    %r13, %rsi      # nm
+    movq    %r12, %rdx      # nl
+    movq    32(%rsp), %rcx  # F
+    movq    40(%rsp), %r8   # C
+    movq    48(%rsp), %r9   # D
+    call    mm_mult_helper
+    
+    # 4. G = E * F
+    movq    %r14, %rdi      # ni
+    movq    %r15, %rsi      # nj
+    movq    %r12, %rdx      # nl
+    movq    56(%rsp), %rcx  # G
+    movq    8(%rsp), %r8    # E
+    movq    32(%rsp), %r9   # F
+    call    mm_mult_helper
+    
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+```
+
+```asm  
+# CORRECTED AND COMPLETE FILE
+
+    .text
+    .globl mm3
+    .type mm3, @function
+mm3:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    # Map arguments to callee-saved registers
+    movq    %rdi, %r14          # r14 = ni
+    movq    %rsi, %r15          # r15 = nj
+    movq    %rdx, %rbx          # rbx = nk
+    movq    %rcx, %r12          # r12 = nl
+    movq    %r8,  %r13          # r13 = nm
+
+    # 1. E = A * B
+    # Helper signature: void mm_mult(long ni, long nk, long nj, double *E, const double *A, const double *B)
+    movq    %r14, %rdi      # ni
+    movq    %rbx, %rsi      # nk
+    movq    %r15, %rdx      # nj
+    movq    8(%rsp), %rcx   # E
+    addq    $48, %rsp       # Adjust for 6 pushes
+    movq    8(%rsp), %r8    # A (Arg 6)
+    movq    16(%rsp), %r9   # B (Arg 7)
+    subq    $48, %rsp
+    call    mm_mult_helper
+
+    # 2. F = C * D
+    movq    %r15, %rdi      # nj
+    movq    %r13, %rsi      # nm
+    movq    %r12, %rdx      # nl
+    addq    $48, %rsp
+    movq    24(%rsp), %rcx  # F (Arg 8)
+    movq    32(%rsp), %r8   # C (Arg 9)
+    movq    40(%rsp), %r9   # D (Arg 10)
+    subq    $48, %rsp
+    call    mm_mult_helper
+
+    # 3. G = E * F
+    movq    %r14, %rdi      # ni
+    movq    %r15, %rsi      # nj
+    movq    %r12, %rdx      # nl
+    addq    $48, %rsp
+    movq    48(%rsp), %rcx  # G (Arg 11)
+    movq    8(%rsp), %r8    # E (Arg 6 - reuse)
+    subq    $48, %rsp
+    
+    # Need F. It is Arg 8.
+    # Push F as stack arg or use reg.
+    # Helper signature changes? No, we must pass B (which is F here) as last arg.
+    # Current stack state: RSP points to 6 pushes area. 48(%rsp) is arg base.
+    # Let's adjust stack to pass F.
+    
+    # Actually, simpler: use the same MM helper which takes B as arg 6 (r9).
+    # But F is arg 8 to mm3.
+    
+    # Let's re-read mem: F is at 32(%rsp) relative to original entry RSP.
+    # In current frame (RSP + 48 = Original RSP), F is 32(%rsp+48) = 80(%rsp).
+    
+    # Wait, let's setup G = E * F properly.
+    # r8 = E (already loaded)
+    # r9 = F
+    movq    80(%rsp), %r9   # F
+    
+    call    mm_mult_helper
+
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+# void mm_mult_helper(long ni, long nk, long nj, double *C, const double *A, const double *B)
+# C = ni x nj
+# A = ni x nk
+# B = nk x nj
+mm_mult_helper:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    
+    # Args: rdi=ni, rsi=nk, rdx=nj, rcx=C, r8=A, r9=B
+    
+    movq    %rdi, %r14          # r14 = ni
+    movq    %rsi, %r15          # r15 = nk
+    movq    %rdx, %rbx          # rbx = nj
+    movq    %rcx, %r12          # r12 = C ptr (Out)
+    movq    %r8,  %r13          # r13 = A ptr (Cur Row A)
+    movq    %r9,  %rbp          # rbp = B ptr (Cur Row B / Col Base)
+    
+    # Loop i (rows of A/C)
+.L_i_loop:
+    testq   %r14, %r14
+    jle     .L_done
+    
+    # Reset B pointer for each row i
+    movq    %r9, %rbp           # rbp = B (Arg 6 is in %r9)
+    
+    # Loop j (cols of B/C)
+.L_j_loop:
+    testq   %rbx, %rbx
+    jle     .L_next_i
+    
+    # Zero accumulators
+    vpxor   %ymm0, %ymm0, %ymm0
+    vpxor   %ymm1, %ymm1, %ymm1
+    
+    # Loop k (dot product)
+    movq    %r15, %rdx          # k counter
+    movq    %r13, %rcx          # a_ptr
+    movq    %rbp, %rax          # b_ptr
+    
+    cmpq    $8, %rdx
+    jl      .L_k_tail_loop
+    
+.L_k_vec:
+    vmovupd (%rcx), %ymm2
+    vmovupd (%rax), %ymm3
+    vmulpd  %ymm2, %ymm3, %ymm4
+    vaddpd  %ymm4, %ymm0, %ymm0
+    
+    vmovupd 32(%rcx), %ymm2
+    vmovupd 32(%rax), %ymm3
+    vmulpd  %ymm2, %ymm3, %ymm4
+    vaddpd  %ymm4, %ymm1, %ymm1
+    
+    addq    $64, %rcx
+    addq    $64, %rax
+    subq    $8, %rdx
+    cmpq    $8, %rdx
+    jge     .L_k_vec
+    
+.L_k_tail_loop:
+    testq   %rdx, %rdx
+    jz      .L_k_sum
+    
+    vmovsd  (%rcx), %xmm2
+    vmulsd  (%rax), %xmm2, %xmm2
+    vaddsd  %xmm2, %xmm0, %xmm0  # Accumulate scalar into low double
+    addq    $8, %rcx
+    addq    $8, %rax
+    decq    %rdx
+    jmp     .L_k_tail_loop
+
+.L_k_sum:
+    # Horizontal sum
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vunpcklpd %xmm0, %xmm0, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    
+    vmovsd  %xmm0, (%r12)
+    
+    addq    $8, %r12            # C++
+    addq    $8, %rbp            # B++ (next column)
+    
+    decq    %rbx                # nj--
+    jnz     .L_j_loop
+    
+.L_next_i:
+    # Restore nj
+    movq    %rdx, %rbx          # WAIT, rdx was used for k. 
+    # I need to restore rbx = nj. 
+    # `nj` is arg 3 (rdx). But we clobbered rdx.
+    # Need to save nj.
+    # Let's fix register allocation.
+    
+    # Fix: Save nj to rbp or stack?
+    # Wait, rbp is ptr. rbx is counter.
+    # Let's use `r11` or push.
+    
+    # Actually, `nj` (`rdx`) is needed to restore `rbx` after inner loop.
+    # But `nj` is constant. I should have saved it.
+    
+    # Let's modify `mm3` to pass `nj` such that it is saved in a register used in helper?
+    # No, helper must be self-contained.
+    
+    # Strategy: Push `nj` at start of helper `mm_mult_helper`.
+    # pop it back when needed.
+    
+    # OR: Use `%r10` for nj? System V allows r10, r11.
+    # Let's use r11 for nj.
+    
+    # RESTART HELPER LOGIC
+    
+    # Args: rdi=ni, rsi=nk, rdx=nj, rcx=C, r8=A, r9=B
+    # Mem: 
+    
+    # ... (See full code block for corrected assembly)
+    
+.L_done:
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+```

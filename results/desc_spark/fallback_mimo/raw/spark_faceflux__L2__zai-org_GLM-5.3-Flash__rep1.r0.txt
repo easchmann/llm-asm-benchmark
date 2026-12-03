@@ -1,0 +1,842 @@
+```asm
+/* spark_faceflux.S
+ *
+ * void spark_faceflux(long n, const double *q, const long *shock, long hybrid,
+ *                     double tiny, double smalldens, double smallpres,
+ *                     double cvisc, double *flux);
+ *
+ * x86-64, AT&T syntax, System V ABI, SSE2/AVX-2 allowed, no calls made.
+ */
+
+/* ---------------- stack frame layout ---------------- */
+    .set    oqpp,   0x00        /* Q+ of cell C-1 (left face state)  7 doubles */
+    .set    oqpc,   0x40        /* Q+ of cell C                      7 doubles */
+    .set    oqmc,   0x80        /* Q- of cell C (right face state)   7 doubles */
+    .set    otiny,  0xC0        /* tiny                              */
+    .set    osdens, 0xC8        /* smalldens                         */
+    .set    ospres, 0xD0        /* smallpres                         */
+    .set    ocvisc, 0xD8        /* cvisc                             */
+    .set    ofac,   0xE0        /* flattening factor f_C             */
+    .set    oSL,    0xE8
+    .set    oSR,    0xF0
+    .set    oqstar, 0xF8
+    .set    opstar, 0x100
+    .set    oNL,    0x108
+    .set    oNR,    0x110
+    .set    oDL,    0x118
+    .set    oDR,    0x120
+    .set    oUL,    0x128       /* U_L[5]          */
+    .set    oUR,    0x150       /* U_R[5]          */
+    .set    oFL,    0x178       /* F_L[5]          */
+    .set    oFR,    0x1A0       /* F_R[5]          */
+    .set    oUSL,   0x1C8       /* U*_L[5]         */
+    .set    oUSR,   0x1F0       /* U*_R[5]         */
+    .set    STKSIZ, 0x230
+
+/* ---------------- constants ---------------- */
+    .section .rodata
+    .align 16
+absmask:
+    .quad   0x7fffffffffffffff
+    .quad   0x7fffffffffffffff
+    .align 8
+c_one:      .double 1.0
+c_two:      .double 2.0
+c_three:    .double 3.0
+c_four:     .double 4.0
+c_half:     .double 0.5
+c_one3:     .double 0.3333333333333333333333333333333
+c_one6:     .double 0.1666666666666666666666666666667
+c_five6:    .double 0.8333333333333333333333333333333
+c_seven6:   .double 1.1666666666666666666666666666667
+c_eleven6:  .double 1.8333333333333333333333333333333
+c_1312:     .double 1.0833333333333333333333333333333
+c_qtr:      .double 0.25
+c_eps36:    .double 1e-36
+c_eps99:    .double 1e-99
+c_085:      .double 0.85
+c_075:      .double 0.75
+c_01:       .double 0.1
+g1p:        .double 0.1
+g2p:        .double 0.6
+g3p:        .double 0.3
+g1m:        .double 0.3
+g2m:        .double 0.6
+g3m:        .double 0.1
+
+    .text
+
+/* beta = 13/12 (a-2b+c)^2 + 1/4 (a-4b+3c)^2
+ *  \dst, \a, \b, \c registers, \tmp scratch, also clobbers xmm15            */
+    .macro  BETA dst, a, b, c, tmp
+    movsd   \b, \tmp
+    addsd   \b, \tmp                    /* 2b                         */
+    movsd   \a, \dst
+    subsd   \tmp, \dst
+    addsd   \c, \dst                    /* a - 2b + c                 */
+    mulsd   \dst, \dst
+    mulsd   c_1312(%rip), \dst
+    movsd   \b, \tmp
+    mulsd   c_four(%rip), \tmp          /* 4b                         */
+    movsd   \a, xmm15
+    subsd   \tmp, xmm15                 /* a - 4b                     */
+    movsd   \c, \tmp
+    mulsd   c_three(%rip), \tmp         /* 3c                         */
+    addsd   \tmp, xmm15                 /* a - 4b + 3c                */
+    mulsd   xmm15, xmm15
+    mulsd   c_qtr(%rip), xmm15
+    addsd   xmm15, \dst
+    .endm
+
+/* U and F of one face side: q state at  (\base), U -> \Uoff(%rsp), F -> \Foff(%rsp) */
+    .macro  MKELSIDE base, Uoff, Foff
+    movsd   0(\base), %xmm0             /* rho                        */
+    movsd   %xmm0, \Uoff(%rsp)
+    movsd   8(\base), %xmm1             /* u                          */
+    movapd  %xmm0, %xmm2
+    mulsd   %xmm1, %xmm2                /* rho*u                      */
+    movsd   %xmm2, \Uoff+8(%rsp)
+    movsd   16(\base), %xmm3            /* v                          */
+    movapd  %xmm0, %xmm4
+    mulsd   %xmm3, %xmm4
+    movsd   %xmm4, \Uoff+16(%rsp)
+    movsd   24(\base), %xmm5            /* w                          */
+    movapd  %xmm0, %xmm6
+    mulsd   %xmm5, %xmm6
+    movsd   %xmm6, \Uoff+24(%rsp)
+    movapd  %xmm1, %xmm7
+    mulsd   %xmm7, %xmm7
+    movapd  %xmm3, %xmm8
+    mulsd   %xmm8, %xmm8
+    addsd   %xmm8, %xmm7
+    movapd  %xmm5, %xmm8
+    mulsd   %xmm8, %xmm8
+    addsd   %xmm8, %xmm7                /* |u|^2                      */
+    mulsd   %xmm0, %xmm7
+    mulsd   c_half(%rip), %xmm7
+    addsd   48(\base), %xmm7            /* E = 0.5 rho |u|^2 + eps     */
+    movsd   %xmm7, \Uoff+32(%rsp)
+    movsd   %xmm2, \Foff(%rsp)          /* rho*u                      */
+    movapd  %xmm2, %xmm8
+    mulsd   %xmm1, %xmm8
+    addsd   32(\base), %xmm8
+    movsd   %xmm8, \Foff+8(%rsp)        /* rho*u^2 + p                */
+    movapd  %xmm2, %xmm8
+    mulsd   %xmm3, %xmm8
+    movsd   %xmm8, \Foff+16(%rsp)       /* rho*u*v                    */
+    movapd  %xmm2, %xmm8
+    mulsd   %xmm5, %xmm8
+    movsd   %xmm8, \Foff+24(%rsp)       /* rho*u*w                    */
+    movapd  %xmm7, %xmm8
+    addsd   32(\base), %xmm8
+    mulsd   %xmm1, %xmm8
+    movsd   %xmm8, \Foff+32(%rsp)       /* (E+p)*u                    */
+    .endm
+
+/* starred state of one face side */
+    .macro  MKUSTAR base, Uoff, USoff, Noff, Doff
+    movsd   0(\base), %xmm0
+    mulsd   \Noff(%rsp), %xmm0
+    divsd   \Doff(%rsp), %xmm0
+    movsd   %xmm0, \USoff(%rsp)         /* rho N / D                  */
+    movsd   %xmm0, %xmm1
+    mulsd   oqstar(%rsp), %xmm1
+    movsd   %xmm1, \USoff+8(%rsp)       /* (rho N / D) q*             */
+    movsd   16(\base), %xmm2
+    mulsd   \Noff(%rsp), %xmm2
+    divsd   \Doff(%rsp), %xmm2
+    movsd   %xmm2, \USoff+16(%rsp)      /* rho v N / D                */
+    movsd   24(\base), %xmm2
+    mulsd   \Noff(%rsp), %xmm2
+    divsd   \Doff(%rsp), %xmm2
+    movsd   %xmm2, \USoff+24(%rsp)      /* rho w N / D                */
+    movsd   \Uoff+32(%rsp), %xmm3       /* E                          */
+    mulsd   \Noff(%rsp), %xmm3
+    movsd   opstar(%rsp), %xmm4
+    mulsd   oqstar(%rsp), %xmm4
+    addsd   %xmm4, %xmm3
+    movsd   32(\base), %xmm4
+    mulsd   8(\base), %xmm4             /* p*u                        */
+    subsd   %xmm4, %xmm3
+    divsd   \Doff(%rsp), %xmm3
+    movsd   %xmm3, \USoff+32(%rsp)      /* (E N + p* q* - p u)/D      */
+    .endm
+
+    .p2align 4
+    .globl  spark_faceflux
+    .type   spark_faceflux, @function
+spark_faceflux:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $STKSIZ, %rsp
+
+    movsd   %xmm0, otiny(%rsp)
+    movsd   %xmm1, osdens(%rsp)
+    movsd   %xmm2, ospres(%rsp)
+    movsd   %xmm3, ocvisc(%rsp)
+
+    leaq    168(%rsi), %r12             /* &q of cell C = -1          */
+    addq    $2, %rdi
+    movq    %rdi, %rbx                  /* remaining cell iterations  */
+    movq    %rdx, %r14
+    subq    $8, %r14                    /* &shock[f] for current f    */
+    movq    %r8, %r13
+    subq    $40, %r13                   /* &flux[5*f] for current f   */
+    movq    %rcx, %rbp                  /* hybrid                     */
+    movl    $1, %r10d                   /* first iteration flag       */
+
+/* ==================== one cell C ==================== */
+.Lcell:
+    /* ---- flattening factor f_C ---- */
+    movsd   c_one(%rip), %xmm15         /* running minimum            */
+    leaq    -56(%r12), %rax             /* j = C-1                    */
+    movl    $3, %ecx
+.Lflat:
+    movsd   88(%rax), %xmm0             /* p_{j+1}                    */
+    subsd   -24(%rax), %xmm0            /* - p_{j-1}                  */
+    andpd   absmask(%rip), %xmm0        /* dp_j                       */
+    movsd   144(%rax), %xmm1            /* p_{j+2}                    */
+    subsd   -80(%rax), %xmm1            /* - p_{j-2}                  */
+    andpd   absmask(%rip), %xmm1
+    movsd   c_eps99(%rip), %xmm2
+    maxsd   %xmm1, %xmm2                /* max(1e-99, |.|)            */
+    movapd  %xmm0, %xmm3
+    divsd   %xmm2, %xmm3                /* b_j                        */
+    movsd   40(%rax), %xmm2             /* gamma_j                    */
+    mulsd   32(%rax), %xmm2             /* gamma_j * p_j              */
+    movapd  %xmm0, %xmm5
+    divsd   %xmm2, %xmm5                /* Z_j                        */
+    movsd   c_085(%rip), %xmm2
+    subsd   %xmm3, %xmm2
+    divsd   c_01(%rip), %xmm2           /* (0.85 - b)/0.1             */
+    minsd   c_one(%rip), %xmm2
+    xorpd   %xmm3, %xmm3
+    maxsd   %xmm3, %xmm2                /* a_j                        */
+    movsd   64(%rax), %xmm3             /* u_{j+1}                    */
+    movsd   -48(%rax), %xmm4            /* u_{j-1}                    */
+    ucomisd %xmm4, %xmm3
+    jae     .Lflat_no
+        movsd   c_075(%rip), %xmm3
+        subsd   %xmm5, %xmm3
+        divsd   c_half(%rip), %xmm3     /* (0.75 - Z)/0.5             */
+        minsd   c_one(%rip), %xmm3
+        maxsd   %xmm3, %xmm2            /* ft = max(a, min(1, .))     */
+        jmp     .Lflat_min
+.Lflat_no:
+        movsd   c_one(%rip), %xmm2
+.Lflat_min:
+    minsd   %xmm2, %xmm15
+    addq    $56, %rax
+    decl    %ecx
+    jnz     .Lflat
+    movsd   %xmm15, ofac(%rsp)          /* f_C                        */
+
+    /* ---- WENO5 reconstruction of all 7 variables ---- */
+    xorl    %ecx, %ecx                  /* v = 0                      */
+.Lvar:
+    leaq    (%r12,%rcx,8), %r15         /* &q_0(C,v)                  */
+    movsd   -112(%r15), %xmm0           /* q_{-2}                     */
+    movsd   -56(%r15), %xmm1            /* q_{-1}                     */
+    movsd   0(%r15), %xmm2              /* q_0                        */
+    movsd   56(%r15), %xmm3             /* q_{+1}                     */
+    movsd   112(%r15), %xmm4            /* q_{+2}                     */
+
+    /* P1 */
+    movapd  %xmm0, %xmm5
+    mulsd   c_one3(%rip), %xmm5
+    movapd  %xmm1, %xmm6
+    mulsd   c_seven6(%rip), %xmm6
+    subsd   %xmm6, %xmm5
+    movapd  %xmm2, %xmm6
+    mulsd   c_eleven6(%rip), %xmm6
+    addsd   %xmm6, %xmm5                /* P1 in xmm5                 */
+    /* P2 */
+    movapd  %xmm1, %xmm6
+    mulsd   c_one6(%rip), %xmm6
+    movapd  %xmm2, %xmm7
+    mulsd   c_five6(%rip), %xmm7
+    subsd   %xmm6, %xmm7
+    movapd  %xmm3, %xmm6
+    mulsd   c_one3(%rip), %xmm6
+    addsd   %xmm6, %xmm7                /* P2 in xmm6? -> store to 6  */
+    movapd  %xmm7, %xmm6
+    /* P3 */
+    movapd  %xmm2, %xmm7
+    mulsd   c_one3(%rip), %xmm7
+    movapd  %xmm3, %xmm8
+    mulsd   c_five6(%rip), %xmm8
+    addsd   %xmm8, %xmm7
+    movapd  %xmm4, %xmm8
+    mulsd   c_one6(%rip), %xmm8
+    subsd   %xmm8, %xmm7                /* P3 in xmm7                 */
+    /* M1 */
+    movapd  %xmm1, %xmm8
+    mulsd   c_five6(%rip), %xmm8
+    movapd  %xmm0, %xmm9
+    mulsd   c_one6(%rip), %xmm9
+    subsd   %xmm9, %xmm8
+    movapd  %xmm2, %xmm9
+    mulsd   c_one3(%rip), %xmm9
+    addsd   %xmm9, %xmm8                /* M1 in xmm8                 */
+    /* M2 */
+    movapd  %xmm1, %xmm9
+    mulsd   c_one3(%rip), %xmm9
+    movapd  %xmm2, %xmm10
+    mulsd   c_five6(%rip), %xmm10
+    addsd   %xmm10, %xmm9
+    movapd  %xmm3, %xmm10
+    mulsd   c_one6(%rip), %xmm10
+    subsd   %xmm10, %xmm9               /* M2 in xmm9                 */
+    /* M3 */
+    movapd  %xmm2, %xmm10
+    mulsd   c_eleven6(%rip), %xmm10
+    movapd  %xmm3, %xmm11
+    mulsd   c_seven6(%rip), %xmm11
+    subsd   %xmm11, %xmm10
+    movapd  %xmm4, %xmm11
+    mulsd   c_one3(%rip), %xmm11
+    addsd   %xmm11, %xmm10              /* M3 in xmm10                */
+
+    /* smoothness indicators */
+    BETA    %xmm11, %xmm0, %xmm1, %xmm2, %xmm14     /* beta1          */
+    BETA    %xmm13, %xmm2, %xmm3, %xmm4, %xmm14     /* beta3          */
+    /* beta2 = 13/12 (q_{-1} - 2 q0 + q1)^2 + 1/4 (q_{-1} - q1)^2      */
+    movsd   %xmm2, %xmm14
+    addsd   %xmm2, %xmm14               /* 2 q0                       */
+    movsd   %xmm1, %xmm12
+    subsd   %xmm14, %xmm12
+    addsd   %xmm3, %xmm12
+    mulsd   %xmm12, %xmm12
+    mulsd   c_1312(%rip), %xmm12
+    movsd   %xmm1, %xmm14
+    subsd   %xmm3, %xmm14
+    mulsd   %xmm14, %xmm14
+    mulsd   c_qtr(%rip), %xmm14
+    addsd   %xmm14, %xmm12              /* beta2 in xmm12             */
+
+    /* tau5 and the three weights factors */
+    movsd   %xmm11, %xmm14
+    subsd   %xmm13, %xmm14
+    andpd   absmask(%rip), %xmm14       /* tau5                       */
+    movsd   %xmm11, %xmm0
+    addsd   c_eps36(%rip), %xmm0
+    movsd   %xmm14, %xmm1
+    divsd   %xmm0, %xmm1
+    addsd   c_one(%rip), %xmm1          /* t1 in xmm1                 */
+    movsd   %xmm12, %xmm0
+    addsd   c_eps36(%rip), %xmm0
+    movsd   %xmm14, %xmm3
+    divsd   %xmm0, %xmm3
+    addsd   c_one(%rip), %xmm3          /* t2 in xmm3                 */
+    movsd   %xmm13, %xmm0
+    addsd   c_eps36(%rip), %xmm0
+    movsd   %xmm14, %xmm15
+    divsd   %xmm0, %xmm15
+    addsd   c_one(%rip), %xmm15         /* t3 in xmm15                */
+
+    /* plus weights sum and weighted polynomial */
+    movsd   g1p(%rip), %xmm11
+    mulsd   %xmm1, %xmm11               /* 0.1 t1                     */
+    movsd   g2p(%rip), %xmm12
+    mulsd   %xmm3, %xmm12               /* 0.6 t2                     */
+    movsd   g3p(%rip), %xmm13
+    mulsd   %xmm15, %xmm13              /* 0.3 t3                     */
+    movsd   %xmm11, %xmm14
+    addsd   %xmm12, %xmm14
+    addsd   %xmm13, %xmm14              /* denP                       */
+    movsd   %xmm11, %xmm0
+    mulsd   %xmm5, %xmm0
+    movsd   %xmm12, %xmm5
+    mulsd   %xmm6, %xmm5
+    addsd   %xmm5, %xmm0
+    movsd   %xmm13, %xmm5
+    mulsd   %xmm7, %xmm5
+    addsd   %xmm5, %xmm0
+    divsd   %xmm14, %xmm0               /* sq in xmm0                 */
+
+    /* minus weights sum and weighted polynomial */
+    movsd   g1m(%rip), %xmm5
+    mulsd   %xmm1, %xmm5                /* 0.3 t1                     */
+    movsd   g2m(%rip), %xmm6
+    mulsd   %xmm3, %xmm6                /* 0.6 t2                     */
+    movsd   g3m(%rip), %xmm7
+    mulsd   %xmm15, %xmm7               /* 0.1 t3                     */
+    movsd   %xmm5, %xmm11
+    addsd   %xmm6, %xmm11
+    addsd   %xmm7, %xmm11               /* denM                       */
+    movsd   %xmm5, %xmm12
+    mulsd   %xmm8, %xmm12
+    movsd   %xmm6, %xmm8
+    mulsd   %xmm9, %xmm8
+    addsd   %xmm8, %xmm12
+    movsd   %xmm7, %xmm8
+    mulsd   %xmm10, %xmm8
+    addsd   %xmm8, %xmm12
+    divsd   %xmm11, %xmm12              /* sm in xmm12                */
+
+    /* blend with the cell value through the flattening factor */
+    movsd   ofac(%rsp), %xmm3           /* f_C                        */
+    movsd   c_one(%rip), %xmm4
+    subsd   %xmm3, %xmm4
+    mulsd   %xmm2, %xmm4                /* (1 - f_C) q0               */
+    movsd   %xmm3, %xmm5
+    mulsd   %xmm0, %xmm5                /* f_C sq                     */
+    addsd   %xmm4, %xmm5                /* q+ in xmm5                 */
+    movsd   %xmm3, %xmm6
+    mulsd   %xmm12, %xmm6               /* f_C sm                     */
+    addsd   %xmm4, %xmm6                /* q- in xmm6                 */
+
+    /* monotonicity clamp */
+    movsd   %xmm5, %xmm7
+    subsd   %xmm2, %xmm7                /* q+ - q0                    */
+    movsd   %xmm2, %xmm8
+    subsd   %xmm6, %xmm8                /* q0 - q-                    */
+    mulsd   %xmm8, %xmm7
+    xorpd   %xmm0, %xmm0
+    ucomisd %xmm0, %xmm7
+    jp      .Lstore
+    ja      .Lstore
+    movsd   %xmm2, %xmm5
+    movsd   %xmm2, %xmm6
+.Lstore:
+    movsd   %xmm5, oqpc(%rsp,%rcx,8)
+    movsd   %xmm6, oqmc(%rsp,%rcx,8)
+    incl    %ecx
+    cmpl    $7, %ecx
+    jb      .Lvar
+
+    /* skip the face flux on the first cell (C = -1) */
+    testq   %r10, %r10
+    jnz     .Lfluxskip
+
+/* ==================== face flux for face f = C ==================== */
+    /* floor the face states */
+    movsd   oqpp(%rsp), %xmm0
+    maxsd   osdens(%rsp), %xmm0
+    movsd   %xmm0, oqpp(%rsp)
+    movsd   oqpp+32(%rsp), %xmm0
+    maxsd   ospres(%rsp), %xmm0
+    movsd   %xmm0, oqpp+32(%rsp)
+    movsd   oqmc(%rsp), %xmm0
+    maxsd   osdens(%rsp), %xmm0
+    movsd   %xmm0, oqmc(%rsp)
+    movsd   oqmc+32(%rsp), %xmm0
+    maxsd   ospres(%rsp), %xmm0
+    movsd   %xmm0, oqmc+32(%rsp)
+
+    /* shock flags -> H */
+    xorl    %r10d, %r10d
+    movq    (%r14), %rax
+    testq   %rax, %rax
+    jnz     .LHset
+    movq    8(%r14), %rax
+    testq   %rax, %rax
+    jz      .LHdone
+.LHset:
+    movl    $1, %r10d
+.LHdone:
+
+    /* degenerate test: (0 < rho < tiny) or (0 < p < tiny) */
+    movsd   otiny(%rsp), %xmm15
+    xorpd   %xmm14, %xmm14
+    xorl    %eax, %eax
+    movsd   oqpp(%rsp), %xmm0
+    ucomisd %xmm15, %xmm0
+    jae     .Lch2
+    ucomisd %xmm14, %xmm0
+    jbe     .Lch2
+    movl    $1, %eax
+.Lch2:
+    movsd   oqpp+32(%rsp), %xmm0
+    ucomisd %xmm15, %xmm0
+    jae     .Lch3
+    ucomisd %xmm14, %xmm0
+    jbe     .Lch3
+    movl    $1, %eax
+.Lch3:
+    movsd   oqmc(%rsp), %xmm0
+    ucomisd %xmm15, %xmm0
+    jae     .Lch4
+    ucomisd %xmm14, %xmm0
+    jbe     .Lch4
+    movl    $1, %eax
+.Lch4:
+    movsd   oqmc+32(%rsp), %xmm0
+    ucomisd %xmm15, %xmm0
+    jae     .Lch5
+    ucomisd %xmm14, %xmm0
+    jbe     .Lch5
+    movl    $1, %eax
+.Lch5:
+    testl   %eax, %eax
+    jnz     .Lzeroflux
+
+    /* sound speeds and wave speed bounds */
+    movsd   oqpp+40(%rsp), %xmm0        /* gamma_L                    */
+    mulsd   oqpp+32(%rsp), %xmm0
+    divsd   oqpp(%rsp), %xmm0
+    sqrtsd  %xmm0, %xmm0                /* c_L                        */
+    movsd   oqpp+8(%rsp), %xmm2         /* u_L                        */
+    movsd   %xmm2, %xmm3
+    subsd   %xmm0, %xmm3                /* u_L - c_L                  */
+    movsd   %xmm2, %xmm4
+    addsd   %xmm0, %xmm4                /* u_L + c_L                  */
+    movsd   oqmc+40(%rsp), %xmm5        /* gamma_R                    */
+    mulsd   oqmc+32(%rsp), %xmm5
+    divsd   oqmc(%rsp), %xmm5
+    sqrtsd  %xmm5, %xmm5                /* c_R                        */
+    movsd   oqmc+8(%rsp), %xmm6         /* u_R                        */
+    movsd   %xmm6, %xmm7
+    subsd   %xmm5, %xmm7                /* u_R - c_R                  */
+    movsd   %xmm6, %xmm8
+    addsd   %xmm5, %xmm8                /* u_R + c_R                  */
+    movsd   %xmm3, %xmm0
+    minsd   %xmm7, %xmm0
+    movsd   %xmm0, oSL(%rsp)            /* S_L                        */
+    movsd   %xmm4, %xmm0
+    maxsd   %xmm8, %xmm0
+    movsd   %xmm0, oSR(%rsp)            /* S_R                        */
+
+    /* N_s = S_s - u_s */
+    movsd   oSL(%rsp), %xmm0
+    subsd   oqpp+8(%rsp), %xmm0
+    movsd   %xmm0, oNL(%rsp)
+    movsd   oSR(%rsp), %xmm1
+    subsd   oqmc+8(%rsp), %xmm1
+    movsd   %xmm1, oNR(%rsp)
+
+    /* q* */
+    movsd   oqmc(%rsp), %xmm2
+    mulsd   oqmc+8(%rsp), %xmm2         /* rho_R u_R                  */
+    mulsd   %xmm1, %xmm2                /* * (S_R - u_R)              */
+    movsd   oqpp(%rsp), %xmm3
+    mulsd   oqpp+8(%rsp), %xmm3         /* rho_L u_L                  */
+    mulsd   %xmm0, %xmm3                /* * (S_L - u_L)              */
+    subsd   %xmm3, %xmm2
+    addsd   oqpp+32(%rsp), %xmm2
+    subsd   oqmc+32(%rsp), %xmm2        /* numerator                  */
+    movsd   oqmc(%rsp), %xmm3
+    mulsd   %xmm1, %xmm3                /* rho_R (S_R - u_R)          */
+    movsd   oqpp(%rsp), %xmm4
+    mulsd   %xmm0, %xmm4                /* rho_L (S_L - u_L)          */
+    subsd   %xmm4, %xmm3
+    divsd   %xmm3, %xmm2
+    movsd   %xmm2, oqstar(%rsp)         /* q*                         */
+
+    /* D_s = S_s - q* */
+    movsd   oSL(%rsp), %xmm3
+    movsd   %xmm3, %xmm4
+    subsd   %xmm2, %xmm4
+    movsd   %xmm4, oDL(%rsp)
+    movsd   oSR(%rsp), %xmm3
+    subsd   %xmm2, %xmm3
+    movsd   %xmm3, oDR(%rsp)
+
+    /* p* = rho_L N_L (q* - u_L) + p_L */
+    movsd   oqpp(%rsp), %xmm3
+    mulsd   oNL(%rsp), %xmm3
+    subsd   oqpp+8(%rsp), %xmm2         /* q* - u_L                   */
+    mulsd   %xmm2, %xmm3
+    addsd   oqpp+32(%rsp), %xmm3
+    movsd   %xmm3, opstar(%rsp)         /* p*                         */
+
+    /* U and F of both sides, then the starred states */
+    leaq    oqpp(%rsp), %r11
+    MKELSIDE %r11, oUL, oFL
+    leaq    oqmc(%rsp), %r11
+    MKELSIDE %r11, oUR, oFR
+    leaq    oqpp(%rsp), %r11
+    MKUSTAR %r11, oUL, oUSL, oNL, oDL
+    leaq    oqmc(%rsp), %r11
+    MKUSTAR %r11, oUR, oUSR, oNR, oDR
+
+    /* Riemann solver: HLLC (or HLL on shock faces when hybrid) */
+    testq   %rbp, %rbp
+    jz      .Lselhllc
+    testl   %r10d, %r10d
+    jnz     .Lselhyb
+.Lselhllc:
+    xorpd   %xmm0, %xmm0
+    movsd   oSL(%rsp), %xmm1
+    ucomisd %xmm0, %xmm1
+    jae     .LcaseFL                    /* S_L >= 0                   */
+    movsd   oqstar(%rsp), %xmm1
+    ucomisd %xmm0, %xmm1
+    jae     .LcaseHLLCL                 /* q* >= 0                    */
+    movsd   oSR(%rsp), %xmm1
+    ucomisd %xmm0, %xmm1
+    jae     .LcaseHLLCR                 /* S_R >= 0                   */
+    jmp     .LcaseFR
+.Lselhyb:
+    xorpd   %xmm0, %xmm0
+    movsd   oSL(%rsp), %xmm1
+    ucomisd %xmm0, %xmm1
+    ja      .LcaseFL                    /* S_L > 0                    */
+    movsd   oSR(%rsp), %xmm1
+    ucomisd %xmm0, %xmm1
+    jb      .LcaseFR                    /* S_R < 0                    */
+    jmp     .LcaseHLL
+
+.LcaseFL:
+    movsd   oFL(%rsp), %xmm0
+    movsd   %xmm0, 0(%r13)
+    movsd   oFL+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r13)
+    movsd   oFL+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r13)
+    movsd   oFL+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r13)
+    movsd   oFL+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r13)
+    jmp     .Lvisc
+
+.LcaseFR:
+    movsd   oFR(%rsp), %xmm0
+    movsd   %xmm0, 0(%r13)
+    movsd   oFR+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r13)
+    movsd   oFR+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r13)
+    movsd   oFR+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r13)
+    movsd   oFR+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r13)
+    jmp     .Lvisc
+
+.LcaseHLLCL:
+    movsd   oSL(%rsp), %xmm8
+    movsd   oUSL(%rsp), %xmm0
+    subsd   oUL(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFL(%rsp), %xmm0
+    movsd   %xmm0, 0(%r13)
+    movsd   oUSL+8(%rsp), %xmm0
+    subsd   oUL+8(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFL+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r13)
+    movsd   oUSL+16(%rsp), %xmm0
+    subsd   oUL+16(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFL+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r13)
+    movsd   oUSL+24(%rsp), %xmm0
+    subsd   oUL+24(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFL+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r13)
+    movsd   oUSL+32(%rsp), %xmm0
+    subsd   oUL+32(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFL+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r13)
+    jmp     .Lvisc
+
+.LcaseHLLCR:
+    movsd   oSR(%rsp), %xmm8
+    movsd   oUSR(%rsp), %xmm0
+    subsd   oUR(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFR(%rsp), %xmm0
+    movsd   %xmm0, 0(%r13)
+    movsd   oUSR+8(%rsp), %xmm0
+    subsd   oUR+8(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFR+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r13)
+    movsd   oUSR+16(%rsp), %xmm0
+    subsd   oUR+16(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFR+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r13)
+    movsd   oUSR+24(%rsp), %xmm0
+    subsd   oUR+24(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFR+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r13)
+    movsd   oUSR+32(%rsp), %xmm0
+    subsd   oUR+32(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    addsd   oFR+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r13)
+    jmp     .Lvisc
+
+.LcaseHLL:
+    movsd   oSR(%rsp), %xmm8
+    movsd   oSL(%rsp), %xmm9
+    movsd   %xmm8, %xmm10
+    subsd   %xmm9, %xmm10               /* S_R - S_L                  */
+    movsd   %xmm8, %xmm11
+    mulsd   %xmm9, %xmm11               /* S_R * S_L                  */
+    movsd   oFL(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    movsd   oFR(%rsp), %xmm1
+    mulsd   %xmm9, %xmm1
+    subsd   %xmm1, %xmm0
+    movsd   oUR(%rsp), %xmm1
+    subsd   oUL(%rsp), %xmm1
+    mulsd   %xmm11, %xmm1
+    addsd   %xmm1, %xmm0
+    divsd   %xmm10, %xmm0
+    movsd   %xmm0, 0(%r13)
+    movsd   oFL+8(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    movsd   oFR+8(%rsp), %xmm1
+    mulsd   %xmm9, %xmm1
+    subsd   %xmm1, %xmm0
+    movsd   oUR+8(%rsp), %xmm1
+    subsd   oUL+8(%rsp), %xmm1
+    mulsd   %xmm11, %xmm1
+    addsd   %xmm1, %xmm0
+    divsd   %xmm10, %xmm0
+    movsd   %xmm0, 8(%r13)
+    movsd   oFL+16(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    movsd   oFR+16(%rsp), %xmm1
+    mulsd   %xmm9, %xmm1
+    subsd   %xmm1, %xmm0
+    movsd   oUR+16(%rsp), %xmm1
+    subsd   oUL+16(%rsp), %xmm1
+    mulsd   %xmm11, %xmm1
+    addsd   %xmm1, %xmm0
+    divsd   %xmm10, %xmm0
+    movsd   %xmm0, 16(%r13)
+    movsd   oFL+24(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    movsd   oFR+24(%rsp), %xmm1
+    mulsd   %xmm9, %xmm1
+    subsd   %xmm1, %xmm0
+    movsd   oUR+24(%rsp), %xmm1
+    subsd   oUL+24(%rsp), %xmm1
+    mulsd   %xmm11, %xmm1
+    addsd   %xmm1, %xmm0
+    divsd   %xmm10, %xmm0
+    movsd   %xmm0, 24(%r13)
+    movsd   oFL+32(%rsp), %xmm0
+    mulsd   %xmm8, %xmm0
+    movsd   oFR+32(%rsp), %xmm1
+    mulsd   %xmm9, %xmm1
+    subsd   %xmm1, %xmm0
+    movsd   oUR+32(%rsp), %xmm1
+    subsd   oUL+32(%rsp), %xmm1
+    mulsd   %xmm11, %xmm1
+    addsd   %xmm1, %xmm0
+    divsd   %xmm10, %xmm0
+    movsd   %xmm0, 32(%r13)
+    jmp     .Lvisc
+
+.Lzeroflux:
+    xorpd   %xmm0, %xmm0
+    movsd   %xmm0, 0(%r13)
+    movsd   %xmm0, 8(%r13)
+    movsd   %xmm0, 16(%r13)
+    movsd   %xmm0, 24(%r13)
+    movsd   %xmm0, 32(%r13)
+    /* fall through to the artificial viscosity */
+
+/* ---- artificial viscosity, cells A = C-1 (r12-56) and B = C (r12) ---- */
+.Lvisc:
+    movsd   -48(%r12), %xmm0            /* u_A                        */
+    subsd   8(%r12), %xmm0              /* u_A - u_B                  */
+    xorpd   %xmm1, %xmm1
+    maxsd   %xmm1, %xmm0                /* max(0, .)                  */
+    mulsd   ocvisc(%rsp), %xmm0         /* nu                         */
+
+    movsd   -56(%r12), %xmm1            /* rho_A                      */
+    subsd   0(%r12), %xmm1              /* - rho_B                    */
+    mulsd   %xmm0, %xmm1
+    addsd   0(%r13), %xmm1
+    movsd   %xmm1, 0(%r13)
+
+    movsd   -56(%r12), %xmm1
+    mulsd   -48(%r12), %xmm1            /* rho_A u_A                  */
+    movsd   0(%r12), %xmm2
+    mulsd   8(%r12), %xmm2              /* rho_B u_B                  */
+    subsd   %xmm2, %xmm1
+    mulsd   %xmm0, %xmm1
+    addsd   8(%r13), %xmm1
+    movsd   %xmm1, 8(%r13)
+
+    movsd   -56(%r12), %xmm1
+    mulsd   -40(%r12), %xmm1            /* rho_A v_A                  */
+    movsd   0(%r12), %xmm2
+    mulsd   16(%r12), %xmm2             /* rho_B v_B                  */
+    subsd   %xmm2, %xmm1
+    mulsd   %xmm0, %xmm1
+    addsd   16(%r13), %xmm1
+    movsd   %xmm1, 16(%r13)
+
+    movsd   -56(%r12), %xmm1
+    mulsd   -32(%r12), %xmm1            /* rho_A w_A                  */
+    movsd   0(%r12), %xmm2
+    mulsd   24(%r12), %xmm2             /* rho_B w_B                  */
+    subsd   %xmm2, %xmm1
+    mulsd   %xmm0, %xmm1
+    addsd   24(%r13), %xmm1
+    movsd   %xmm1, 24(%r13)
+
+    /* energy: E^v = 0.5 rho |u|^2 + eps */
+    movsd   -48(%r12), %xmm1
+    mulsd   %xmm1, %xmm1
+    movsd   -40(%r12), %xmm2
+    mulsd   %xmm2, %xmm2
+    addsd   %xmm2, %xmm1
+    movsd   -32(%r12), %xmm2
+    mulsd   %xmm2, %xmm2
+    addsd   %xmm2, %xmm1
+    movsd   -56(%r12), %xmm2
+    mulsd   %xmm2, %xmm1
+    mulsd   c_half(%rip), %xmm1
+    addsd   -8(%r12), %xmm1             /* + eps_A                    */
+
+    movsd   8(%r12), %xmm2
+    mulsd   %xmm2, %xmm2
+    movsd   16(%r12), %xmm3
+    mulsd   %xmm3, %xmm3
+    addsd   %xmm3, %xmm2
+    movsd   24(%r12), %xmm3
+    mulsd   %xmm3, %xmm3
+    addsd   %xmm3, %xmm2
+    movsd   0(%r12), %xmm3
+    mulsd   %xmm3, %xmm2
+    mulsd   c_half(%rip), %xmm2
+    addsd   48(%r12), %xmm2             /* + eps_B                    */
+
+    subsd   %xmm2, %xmm1
+    mulsd   %xmm0, %xmm1
+    addsd   32(%r13), %xmm1
+    movsd   %xmm1, 32(%r13)
+
+/* ---- advance to the next cell ---- */
+.Lfluxskip:
+    movdqu  oqpc(%rsp), %xmm0
+    movdqu  %xmm0, oqpp(%rsp)            /* q+ of C becomes previous   */
+    movdqu  oqpc+16(%rsp), %xmm1
+    movdqu  %xmm1, oqpp+16(%rsp)
+    movdqu  oqpc+32(%rsp), %xmm2
+    movdqu  %xmm2, oqpp+32(%rsp)
+    movsd   oqpc+48(%rsp), %xmm3
+    movsd   %xmm3, oqpp+48(%rsp)
+
+    addq    $56, %r12                   /* next cell                  */
+    addq    $40, %r13                   /* next face                  */
+    addq    $8, %r14                    /* next shock index           */
+    xorq    %r10, %r10
+    decq    %rbx
+    jnz     .Lcell
+
+    addq    $STKSIZ, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+    .size   spark_faceflux, .-spark_faceflux
+```

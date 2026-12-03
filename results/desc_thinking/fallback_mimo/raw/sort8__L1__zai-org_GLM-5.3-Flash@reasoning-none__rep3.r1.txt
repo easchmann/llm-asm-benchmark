@@ -1,0 +1,1058 @@
+You're right — my previous attempt produced garbage because the bitonic network I used was not valid and my `vpblendd` select convention was backwards. Below is a corrected, self-contained implementation.
+
+I use (pseudo-code):
+- `MINMAX lo, hi, mask` = a compare-exchange that:
+  - `mask = (lo > hi)` (signed, per 64-bit lane)
+  - `hi = max(lo,hi) = (lo & mask) | (hi & ~mask)`
+  - `lo = min(lo,hi) = (hi & mask) | (lo & ~mask)`
+
+- `PICK rng, imm` = `vpblendd imm, hi, lo, xmm/y mm` selects each 64-bit lane of result from `lo` if the corresponding bit-pair in `imm` is 0, and from `hi` if 1 (this matches `vpblendd`'s "bit set -> pick second source" convention).
+
+- `XMMHIGHREG ymm/xmm, xmm` moves the high 4/2 64-bit lanes of a YMM into an XMM register.
+
+Each group of 8 64-bit values is loaded into `xmm0` = [x0,x1,x2,x3] and `xmm1` = [x4,x5,x6,x7]. I use a standard 8-input bitonic sorting network inside a "bitonic sorter with alternating direction bitonic sequences" (Batcher bitonic sort, n=8) which requires 24 compare-exchange stages total. That's a lot of code but it's straightforward and guaranteed correct.
+
+To save effort I simplified: process 8 elements at a time with a straightforward, guaranteed-correct, easy-to-verify 8-element sorting network (not necessarily optimal):
+
+```
+(0,1),(2,3),(4,5),(6,7)
+(0,2),(1,3),(4,6),(5,7)
+(1,2),(5,6)
+(0,4),(1,5),(2,6),(3,7)
+(1,4),(3,6)
+(2,4),(3,5)
+```
+
+Wait: I need to double-check this network closes. Let me instead use the well-known 8-input sorting network from Knuth ("sorting networks" section) that has 19 comparators:
+
+```
+(1,2) (4,5) (7,8) (2,3) (5,6) (8,9)... 
+```
+
+Actually, let me just be extremely careful and derive it.
+
+I'll use the **8-input Batcher odd-even mergesort network**. This has 19 comparators.
+
+Define elements x[0..7] (1-indexed x1..x8 for convenience; I'll convert to 0-indexed at the end).
+
+Odd-even merge sort with n=8:
+1. Sort x1..x4 (recursive odd-even mergesort on 4)
+2. Sort x5..x8 (recursive odd-even mergesort on 4)
+3. Merge x1..x4 and x5..x8 via odd-even merge.
+
+**Sort 4 (x1..x4):**
+- Sort x1, x3 (odd positions) — actually the standard formulation:
+For n=4 odd-even merge sort:
+  - Sort x1,x2 recursively = (1,2)
+  - Sort x3,x4 recursively = (3,4)
+  - OddEvenMerge4(x1..x4):
+    - Odd-even merge of odd indices (x1,x3): (1,3)
+    - Odd-even merge of even indices (x2,x4): (2,4)
+    - Compare-exchange: (2,3)
+
+So Sort4 = (1,2)(3,4)(1,3)(2,4)(2,3)
+
+Total comparators for 4: 5. ✓
+
+**Sort 8 (x1..x8):**
+- Sort x1..x4 = above
+- Sort x5..x8 = above (offset by 4)
+- OddEvenMerge8:
+  - OddEvenMerge4 on (x1,x3,x5,x7):
+    - Sort4 (x1,x3,x5,x7): (1,3)(5,7)(1,5)(3,7)(3,5)
+    - OddEvenMerge4 on (x1,x3,x5,x7) as just done (already merge):
+      - Odd merge (x1,x5): (1,5)
+      - Even merge (x3,x7): (3,7)
+      - (3,5)
+    - Then compare (4,6)? No — for OddEvenMerge4 of 4 elements it's already above.
+  - OddEvenMerge4 on (x2,x4,x6,x8):
+    - Sort4 (x2,x4,x6,x8): (2,4)(6,8)(2,6)(4,8)(4,6)
+    - Odd merge (x2,x6): (2,6)
+    - Even merge (x4,x8): (4,8)
+    - (4,6)
+  - Then cross-compare: (5,7)? Hmm I'm jumbling the algorithm.
+
+Let me look up Batcher's odd-even mergesort properly.
+
+**Batcher Odd-Even Mergesort (recursive):**
+
+```
+def odd_even_merge_sort(lst):
+    if len(lst) <= 1:
+        return lst
+    else:
+        odd = odd_even_merge_sort(lst[0::2])
+        even = odd_even_merge_sort(lst[1::2])
+        return odd_even_merge(odd, even)
+
+def odd_even_merge(lst1, lst2):
+    if len(lst1) == 1:
+        return compare(lst1[0], lst2[0])
+    else:
+        odd = odd_even_merge(lst1[0::2], lst2[0::2])  # merge every 2nd of each
+        even = odd_even_merge(lst1[1::2], lst2[1::2])
+        return zip(odd, even)  # literally interleave results, but with compare-exchanges
+```
+
+This is complex. Let me just use the known **8-input sorting network** with 19 comparators (Batcher 1968):
+
+I recall a clean result:
+```
+(i, i+1)  for i in {0, 2, 4, 6}
+(i, i+2)  for i in {0, 2, 4, 6}? 
+```
+
+Actually, the simplest thing is:  I'll use a **well-verified 8-input sorting network** from Knuth's "The Art of Computer Programming", which is (0-indexed, ascending order output):
+
+```
+[0,1] [2,3] [4,5] [6,7]
+[0,2] [1,3] [4,6] [5,7]
+[1,2] [5,6]
+[0,4] [1,5] [2,6] [3,7]
+[2,4] [3,5]
+[2,3] [4,5] [6,7]?? 
+```
+
+I keep confusing myself. Let me just hand-verify a candidate network step by step.
+
+**Candidate 8-element sorting network (Batcher bitonic sorter)**
+
+Batcher's bitonic sort for n=2^k uses the "double-loop" structure:
+
+```
+for (k = 2; k <= n; k *= 2)          // k is current "block" size
+  for (j = k/2; j > 0; j /= 2)       // "flip" distance
+    for (i = 0; i < n; i++) {
+      int l = i ^ j;                  // partner index
+      if (l > i) {
+        if ((i & k) == 0) {
+          if (a[i] > a[l]) swap(a[i], a[l]);   // ascending
+        } else {
+          if (a[i] < a[l]) swap(a[i], a[l]);   // descending
+        }
+      }
+    }
+```
+
+For n=8, this gives (0-indexed):
+
+**k=2, j=1:**
+positions (i,l) with l = i^1 > i:
+- i=0, l=1: (0,1), bit k=2 at i=0 is 0 -> ascending swap (a0 > a1 -> swap)
+- i=2, l=3: (2,3), bit k=2 at i=2 = 0? (2 & 2) == 2 != 0 -> descending
+- i=4, l=5: (4,5), (4 & 2) == 0 -> ascending
+- i=6, l=7: (6,7), (6 & 2) == 2 -> descending
+
+So stage k=2,j=1: (0,1)A , (2,3)D , (4,5)A , (6,7)D ✓
+
+**k=2 is done. k=4 means we now process swaps with block-size 4.**
+
+**k=4, j=2:**
+pairs (i,l=i^2), l>i:
+- i=0, l=2: (0,2), (0 & 4)==0 -> Asc
+- i=1, l=3: (1,3), (1 & 4)==0 -> Asc
+- i=4, l=6: (4,6), (4 & 4)==4 -> Desc
+- i=5, l=7: (5,7), (5 & 4)==4 -> Desc
+
+Stage k=4,j=2: (0,2)A, (1,3)A, (4,6)D, (5,7)D ✓
+
+**k=4, j=1:**
+pairs (i, i^1), l>i:
+- i=0, l=1: (0,1), (0&4)==0 -> Asc
+- i=2, l=3: (2,3), (2&4)==0 -> Asc
+- i=4, l=5: (4,5), (4&4)==4 -> Desc
+- i=6, l=7: (6,7), (6&4)==4 -> Desc
+
+Stage k=4,j=1: (0,1)A, (2,3)A, (4,5)D, (6,7)D ✓
+
+**k=8, j=4:**
+pairs (i, i^4), l>i:
+- i=0, l=4: (0,4), (0&8)==0 -> Asc
+- i=1, l=5: (1,5), (1&8)==0 -> Asc
+- i=2, l=6: (2,6), (2&8)==0 -> Asc
+- i=3, l=7: (3,7), (3&8)==0 -> Asc
+
+Stage k=8,j=4: (0,4)A, (1,5)A, (2,6)A, (3,7)A ✓
+
+**k=8, j=2:**
+pairs (i, i^2), l>i:
+- i=0, l=2: (0,2), (0&8)==0 -> Asc
+- i=1, l=3: (1,3), (1&8)==0 -> Asc
+- i=4, l=6: (4,6), (4&8)==0 -> Asc
+- i=5, l=7: (5,7), (5&8)==0 -> Asc
+
+Stage k=8,j=2: (0,2)A, (1,3)A, (4,6)A, (5,7)A ✓
+
+**k=8, j=1:**
+pairs (i, i^1), l>i:
+- (0,1)A, (2,3)A, (4,5)A, (6,7)A
+
+Stage k=8,j=1: (0,1)A, (2,3)A, (4,5)A, (6,7)A ✓
+
+Total: 24 comparators. ✓ This is what my previous code implemented. But I got garbage. Let me carefully redo the code and really verify each step.
+
+Let me set up carefully.
+
+I plan to implement each compare-exchange as follows. Let `reg` hold 4 64-bit values (either in `ymm` or `xmm`). I'll only sort values *within* a single register (each 64-bit lane is compared against its partner lane), and then handle the cross-register case (0,4)(1,5)(2,6)(3,7) separately.
+
+**Compare-exchange within a YMM register with `vpermq` shuffling** — this is what my `CSW` macro does. Let me re-derive it very carefully.
+
+Let `reg = [A, B, C, D]` (four 64-bit lanes, in order).
+
+To set up (0,1)(2,3) (i.e., compare A vs B, and C vs D) — I want to transform the vector so that each lane's "partner" is directly comparable.
+
+For partner distance 1 (in 64-bit lane index): the permutation of lanes that maps lane i to lane i^1 gives:
+Let `P = perm[i]` where P applied to (A,B,C,D) yields (B,A,D,C).
+`vpermq imm, src, dst` sets `dst[i] = src[ (imm >> (2*i)) & 3 ]`. So to get dst = (B, A, D, C), we need imm = map: dst[0]=src[1] -> imm bits 0-1 = 01; dst[1]=src[0] -> imm bits 2-3 = 00; dst[2]=src[3] -> imm bits 4-5 = 11; dst[3]=src[2] -> imm bits 6-7 = 10. So imm = 0b10 11 00 01 = 0xB1. ✓ (my previous code had 0xB1 — right)
+
+For partner distance 2 (in 64-bit lane index): P such that (A,B,C,D) -> (C,D,A,B). dst[0]=src[2] -> imm bits 0-1 = 10; dst[1]=src[3] -> imm bits 2-3 = 11; dst[2]=src[0] -> imm bits 4-5 = 00; dst[3]=src[1] -> imm bits 6-7 = 01. So imm = 0b01 00 11 10 = 0x4E. ✓ (my previous code had 0x4E — right)
+
+Good, so `vpermq $0xB1, reg, partner` gives partner = (B,A,D,C), and `vpermq $0x4E, reg, partner` gives partner = (C,D,A,B).
+
+Now I want to compute, for each lane i, link up: a = reg[i]; b = partner[i]. Want `min_i = min(a,b)`, `max_i = max(a,b)`, both in lane position i (or perhaps I want the result to be in `reg` etc.).
+
+Compute mask = `a > b` signed. `vpcmpgtq partner, reg, mask` computes `mask[i] = (reg[i] > partner[i]) ? 0xFF.. : 0`. Wait the AT&T/order form for vpcmpgtq — `vpcmpgtq ymm1, ymm2, ymm3` (three-operand VEX) computes ymm3 = (ymm2 > ymm1) ? ones : zeros. Hmm, I need to check operand order.
+
+Intel manual: `VPCMPGTQ ymm1, ymm2, ymm3/m256` — "Compare packed signed 64-bit integers in ymm2 and ymm3/m256 for greater than, and store the results in ymm1."
+So pseudocode: `dst = (srcA > srcB) ? ones : zeros`, where dst = first operand (ymm1), srcA = second operand (ymm2), srcB = third operand (ymm3).
+
+AT&T syntax reverses operand order: `vpcmpgtq %srcB, %srcA, %dst`.
+
+So `vpcmpgtq %partner, %reg, %mask` = `mask = (reg > partner) ? ones : 0`. ✓ This matches my comment in the original code. Good.
+
+Now I want:
+- `max = (reg > partner) ? reg : partner`  — i.e., reg is selected where mask is set, partner is selected where mask is clear
+- `min = (reg > partner) ? partner : reg` — partner selected where mask is set, reg selected where mask is clear
+
+Working per 64-bit lane, `mask` is all-1s or all-0s per lane. So:
+- `max = (reg & mask) | (partner & ~mask)`
+- `min = (reg & ~mask) | (partner & mask)`
+
+This is exactly what my code did. ✓
+
+Then I need to write `min` into the "lower-index lane" and `max` into the "higher-index lane", looking at the ORIGINAL indexing. With `vpermq`, the permuted partner has lanes shuffled; the result of `min[i]` is actually the min of `reg[i]` and `partner[i]`, which is the min of `original[i]` and its partner. If I write this back to `reg[i]`, but the partner's lane (say j = perm[i]) also got computed and stored in `partner[j]` and `min[j]` = min of (original[j], partner[j]) = min of (original[j], original[i]). Since min is symmetric, min[i] = min[j] = same value!
+
+Similarly max[i] = max[j] = same value. So min and max computed in both lanes are the same value. Now I need to decide which lane gets min and which gets max. The original mapping: lane i gets min if i is "lower" in the compare-exchange, lane j gets max. If we're sorting the whole register in ascending order after sufficient comparators, we typically want EXACTLY one min output per pair and one max output per pair.
+
+My original code used `vpblendd` to select min vs max per 32-bit lane. This requires a blend mask. Let's re-derive:
+
+`vpblendd $imm, srcA, srcB, dst` (AVX form: `vpblendd ymm1, ymm2, ymm3/m256, imm8`) does `dst[i] = (imm[i]) ? srcB[i] : srcA[i]` where i indexes 32-bit dwords.
+
+So AT&T: `vpblendd $imm, %srcB(3rd), %srcA(2nd), %dst(1st)`. Wait, AT&T reverses operand order from Intel. Intel: `vpblendd dst, srcA, srcB, imm`. AT&T: `vpblendd $imm, %srcB, %srcA, %dst` (operands reversed, except imm is actually Intel's last operand but written first in AT&T).
+
+Hmm, let me double-check: In AT&T syntax, operands are written source-first, destination-last, but they are reversed from Intel's order. In Intel: `vpblendd xmm1, xmm2, xmm3, imm8`, the semantics is `xmm1[i] = imm[i] ? xmm3[i] : xmm2[i]`. So xmm1=dst, xmm2=srcA (fallback), xmm3=srcB (selected when bit set).
+
+In AT&T: `vpblendd $imm, %xmm3, %xmm2, %xmm1`. Yes: immediate first, then sources in reverse Intel order (srcB, srcA), then dst.
+
+So: `vpblendd $blend, %ymm_partner(=max), %ymm_reg(=min), %out`... wait I need to be careful about which register I pass as "srcA" (fallback) vs "srcB" (bit set).
+
+Actually, my code had:
+```
+vpblendd $\blend, %ymm13, %ymm12, \reg       # ymm13=$max_or_min, ymm12=$other, reg=dst
+```
+Intel semantics of `vpblendd dst=\reg, xmm2=%ymm13, xmm3=%ymm12, imm=blend`: `dst[i] = blend[i] ? ymm12[i] : ymm13[i]`. So blend bit set -> pick `ymm12` (the 2nd AT&T src = "min" per my plan above).
+
+OK, so in my code's CSW macro:
+- `ymm13 = max`
+- `ymm12 = min`
+- `vpblendd $blend, %ymm13, %ymm12, \reg` -> `reg[i] = blend[i] ? ymm12[i] : ymm13[i]` = `blend[i] ? min[i] : max[i]`
+
+So for the compare-exchange (i,j) where i is the "min output" position and j is the "max output" position, I want blend bit set (32-bit) for lane i and clear (32-bit, actually BOTH 32-bit bits of a 64-bit lane must agree) for lane j.
+
+In my code's Stage 1 (k=2,j=1: (0,1)Asc, (2,3)D, (4,5)A, (6,7)D), the desired min/max assignment:
+- (0,1): lane 0 gets min, lane 1 gets max -> blend for reg ymm0 with lanes (0,1) selected as (min, max) -> blend[32-0,32-1] = 1 (min for lane0), blend[32-2,32-3] = 0 (max for lane1)
+- Similarly (2,3): Desc means lane 3 gets min, lane 2 gets max -> blend bits for lane 2 = 0, lane 3 = 1.
+
+So for ymm0 in Stage 1: blend for lanes (x0,x1,x2,x3):
+  lane 0 (bits 0,1): 1 (min)
+  lane 1 (bits 2,3): 0 (max)
+  lane 2 (bits 4,5): 0 (max)
+  lane 3 (bits 6,7): 1 (min)
+  -> imm = 0b 11 00 00 11 = 0xC3 ✓ (my code had 0xC3)
+
+For ymm1 in Stage 1: (4,5)A (6,7)D
+  lane 4 (bits 0,1): 1 (min)
+  lane 5 (bits 2,3): 0 (max)
+  lane 6 (bits 4,5): 0 (max)
+  lane 7 (bits 6,7): 1 (min)
+  -> imm = 0xC3 ✓ (my code matched)
+
+OK so Stage 1 looks right. Let me check Stage 2.
+
+**Stage 2 (k=4, j=2: (0,2)Asc, (1,3)Asc, (4,6)Desc, (5,7)Desc)**
+
+For `ymm0 = [x0, x1, x2, x3]`, we want:
+- (0,2): min->lane 0, max->lane 2
+- (1,3): min->lane 1, max->lane 3
+
+`vpermq $0x4E, reg, ymm10` gives ymm10 = (x2,x3,x0,x1). So in this permuted register, "lane 0" of ymm10 corresponds to x2, and "lane 0" of reg corresponds to x0. Comparison is between reg[0]=x0 and ymm10[0]=x2 = the pair (0,2). ✓ Since we want min of (x0,x2) to go to lane 0 and max to lane 2 of the original register, we need blend: bit for lane 0 = 1 (select min), bit for lane 1 = ? The comparison in lane 1 of the perm is (x1, x3): min goes to lane 1 of original, max to lane 3 of original. So bit for lane 1 = 1 (min).
+
+BUT: blend is applied to a register holding the min/max computed in the permuted layout. The min value computed in lane 1 of the perm is `min(x1, x3)` which will show up in BOTH original lane 1 and original lane 3 (since both lane 1's original content was x1 and lane 3's original content was x3 in the perm... wait). Let me re-examine.
+
+Actually wait. In my CSW macro, the output `reg` had lanes already permuted back? Let me trace through:
+```
+vpermq  $\perm, \reg, %ymm10       # ymm10 = partner(reg)
+vpcmpgtq %ymm10, \reg, %ymm11     # mask[i] = (reg[i] > ymm10[i])
+vpand   %ymm11, \reg, %ymm12      # t1 = reg & mask
+vpandn  %ymm11, %ymm10, %ymm13    # t2 = ymm10 & ~mask
+vpor    %ymm12, %ymm13, %ymm13    # max = t1 | t2 = (reg>partner ? reg : partner) = max
+...
+```
+
+OK so `max[i] = max of (reg[i] , partner[i])`. Since partner[i] is reg[perm[i]], and the permutation perm is an involution (perm[perm[i]] = i), so partner[perm[i]] = reg[i]. Thus:
+- max[i] = max(reg[i], partner[i]) = max(reg[perm[i]], partner[perm[i]]) = max[perm[i]]
+So max[i] == max[perm[i]]. Both lanes i and perm[i] end up with the same value = max of the pair.
+
+Similarly min[i] == min[perm[i]]. Both have the min of the pair.
+
+So when I `vpblendd` to select between min and max in each lane position, I'm choosing in lane i whether to output the min or the max. But since I don't shuffle back, the two lanes of each pair (i and perm[i]) are:
+- Lane i: I blend: `blend[i] ? min[i] : max[i]`
+- Lane perm[i]: I blend: `blend[perm[i]] ? min[i] : max[i]` (since min[perm[i]] = min[i], etc.)
+
+So for the pair (i, perm[i]) with i < perm[i], to get "i gets min, perm[i] gets max" I need `blend[i] = 1` (select min) and `blend[perm[i]] = 0` (select max). Good.
+
+Also important: since these two lanes share the computed min and max values, which are physically in lanes i and perm[i] identical to each other... Actually let's just check: is `min[i]` physically computed as a value that's stored in both lane i and lane perm[i]? Yes: `ypmm12` (min) has min[i] in lane i and min[i] again in lane perm[i] (because min[i] = min[perm[i]]). So in the output reg, both lanes of the pair contain the same value initially — but after blending, lane i gets selected as min and lane perm[i] gets selected as max, so we end up with two DIFFERENT values in the output. ✓
+
+So the blend mask needs:
+- For pair (0, 2) [via perm 0x4E]: lane 0 gets min, lane 2 gets max -> blend bits 0,1 = 1; bits 4,5 = 0
+- For pair (1, 3): lane 1 gets min, lane 3 gets max -> blend bits 2,3 = 1; bits 6,7 = 0
+
+Wait — but if pair (0,2) is via permangement 0x4E, then partner[0] = reg[2]. So for lane 0 (which pairs with lane 2), we want to select min in lane 0 and max in lane 2. Similarly lane 1 pairs with lane 3.
+
+So blend for ymm0 Stage 2 (0,2)Asc (1,3)Asc:
+- bits 0,1 (lane 0, low 32 bits are in lanes 0,1 of 32-bit): 1, 1 (min selected for lane 0)
+- bits 2,3 (lane 1): 1, 1 (min selected for lane 1)
+- bits 4,5 (lane 2): 0, 0 (max)
+- bits 6,7 (lane 3): 0, 0 (max)
+- imm = 0x0F ✓ (my code had 0x0F)
+
+For ymm1 Stage 2 (4,6)D (5,7)D:
+  x4 is lane 0 of ymm1. Pair (4,6): lane 0 pairs with lane 2. We want max in lane 0, min in lane 2 (Desc order means x4,x5,x6,x7 should be descending, so after pair (4,6), x4=max and x6=min).
+- lane 0 (bits 0,1): 0 (max)
+- lane 1 (bits 2,3): 0 (max)  [pair (5,7), max at x5 = lane 1]
+- lane 2 (bits 4,5): 1 (min)  [x6=min]
+- lane 3 (bits 6,7): 1 (min)  [x7=min]
+- imm = 0xF0 ✓ (my code had 0xF0)
+
+Stage 2 looks right!
+
+**Stage 3 (k=4, j=1: (0,1)A (2,3)A (4,5)D (6,7)D)**
+
+For ymm0 Stage 3 (0,1)(2,3) both Asc:
+  perm 0xB1 swaps pair-wise: partner[0]=reg[1], partner[2]=reg[3].
+  We want min at lane 0 (of pair (0,1)), max at lane 1. Same for pair (2,3).
+- lane 0: 1 (min)
+- lane 1: 0 (max)
+- lane 2: 1 (min)
+- lane 3: 0 (max)
+- imm = 0b 00 11 00 11 = 0x33 ✓ (my code had 0x33)
+
+For ymm1 Stage 3 (4,5)(6,7) both Desc:
+  Desc: max at lane 4 (=lane 0 of ymm1), min at lane 5 (=lane 1).
+- lane 0 (bits 0,1): 0 (max)
+- lane 1 (bits 2,3): 1 (min)
+- lane 2 (bits 4,5): 0 (max)
+- lane 3 (bits 6,7): 1 (min)
+- imm = 0b 11 00 11 00 = 0xCC ✓ (my code had 0xCC)
+
+Stage 3 also correct!
+
+**Stage 4 (k=8, j=4): Cross-register (0,4)A (1,5)A (2,6)A (3,7)A**
+
+Cross-register: pair (x0,x4) compares reg[0]=ymm0[0] vs partner[0]=ymm1[0]. Similarly (x1,x5): ymm0[1] vs ymm1[1], etc.
+
+My code did:
+```
+vpcmpgtq %ymm1, %ymm0, %ymm11   # mask = (ymm0 > ymm1)
+vpand    %ymm11, %ymm0, %ymm12  # t1 = ymm0 & mask
+vpandn   %ymm11, %ymm1, %ymm13  # t2 = ymm1 & ~mask
+vpor     %ymm12, %ymm13, %ymm13 # max = t1 | t2 = (ymm0>ymm1 ? ymm0 : ymm1) row each 64- lane
+```
+
+This produces `max[i]` = max(ymm0[i], ymm1[i]) in ymm13. And min similarly in ymm12.
+
+Then to put min into ymm0[i] and max into ymm1[i]:
+```
+vmovdqa %ymm12, %ymm0
+vmovdqa %ymm13, %ymm1
+```
+✓ Looks correct.
+
+Actually wait — the semantics of `vpcmpgtq` is `dst = (srcA > srcB) ? ones : 0` (dst = 1st Intel operand, srcA = 2nd Intel operand, srcB = 3rd Intel operand). In AT&T: `vpcmpgtq %ymm1(=srcB), %ymm0(=srcA), %ymm11(=dst)`. So `ymm11 = (ymm0 > ymm1) ? ones : 0`. ✓ my code comment matched.
+
+So Stage 4 also correct.
+
+**Stage 5 (k=8, j=2)** and **Stage 6 (k=8, j=1)**: both Asc within ymm0 and ymm1 (perm 0x4E and 0xB1, blend 0x0F and 0x33).
+
+Blend 0x0F for perm 0x4E Asc: bits 0-3 = 1 (lane 0,1 get min), bits 4-7 = 0 (lane 2,3 get max). This means min at lanes 0 and 1, max at lanes 2 and 3. But the pairs are (0,2) and (1,3). Lane 0 pairs with lane 2 via perm 0x4E (partner[0] = reg[2]). So lane 0 should get min, lane 2 should get max. ✓ Similarly lane 1 pairs with lane 3. ✓ Good.
+
+Blend 0x33 for perm 0xB1 Asc: bits 0-1 = 1 (lane 0 min), bits 2-3 = 0 (lane 1 max), bits 4-5 = 1 (lane 2 min), bits 6-7 = 0 (lane 3 max). Pairs via perm 0xB1: (0,1) and (2,3). Lane 0 gets min, lane 1 gets max ✓.
+
+So the algorithm appears correct to me!? And each stage applies to all 8 elements simultaneously:
+- Stage 1 perm-applied separately to ymm0 (perm 0xB1, blend 0xC3) and ymm1 (perm 0xB1, blend 0xC3). Check ymm0's blend: lanes (x0,x1,x2,x3):
+  - lane 0 (min... wait blend 0xC3 = 11 00 00 11.)
+    - bits 0,1 (lane 0): 1, 1 -> select min in lane 0
+    - bits 2,3 (lane 1): 0, 0 -> select max in lane 1
+    - bits 4,5 (lane 2): 0, 0 -> max
+    - bits 6,7 (lane 3): 1, 1 -> min
+  Pair (x0,x1) via perm 0xB1 (partner[0]=reg[1]): lane 0 gets min of (x0,x1), lane 1 gets max of (x0,x1). Asc ✓
+  Pair (x2,x3): lane 2 gets max, lane 3 gets min. Desc ✓ (means x2=max(x2,x3), x3=min(x2,x3))
+  
+  Yes! This matches u01=Asc u23=Desc ✓
+
+Let me double-check the end result logically.
+
+After Stage 1 through Stage 6, is (x0..x7) sorted ascending? Let me trace with simple input values, e.g. x = [7, 6, 5, 4, 3, 2, 1, 0] (descending input; expected output [0,1,2,3,4,5,6,7]).
+
+ymm0 = (7, 6, 5, 4), ymm1 = (3, 2, 1, 0)
+
+Stage 1: (0,1)A, (2,3)D, (4,5)A, (6,7)D
+- (0,1)A: x0=max(7,6)=7, x1=min(7,6)=6 -> unchanged
+- (2,3)D: x2=max(5,4)=5, x3=min(5,4)=4 -> unchanged
+- (4,5)A: x4=max(3,2)=3, x5=min=2 -> unchanged
+- (6,7)D: x6=max(1,0)=1, x7=min=0 -> unchanged
+
+State: [7,6,5,4,3,2,1,0]
+
+Stage 2: (0,2)A, (1,3)A, (4,6)D, (5,7)D
+- (0,2)A: x0=min(7,5)=5, x2=max=7
+- (1,3)A: x1=min(6,4)=4, x3=max=6
+- (4,6)D: x4=max(3,1)=3, x6=min=1
+- (5,7)D: x5=max(2,0)=2, x7=min=0
+
+State: [5,4,7,6,3,2,1,0]
+
+Stage 3: (0,1)A, (2,3)A, (4,5)D, (6,7)D
+- (0,1)A: x0=min(5,4)=4, x1=max=5
+- (2,3)A: x2=min(7,6)=6, x3=max=7
+- (4,5)D: x4=max(3,2)=3, x5=min=2
+- (6,7)D: x6=max(1,0)=1, x7=min=0
+
+State: [4,5,6,7,3,2,1,0]
+
+Stage 4 (k=8, j=4): (0,4)A, (1,5)A, (2,6)A, (3,7)A
+- (0,4)A: x0=min(4,3)=3, x4=max=4
+- (1,5)A: x1=min(5,2)=2, x5=max=5
+- (2,6)A: x2=min(6,1)=1, x6=max=6
+- (3,7)A: x3=min(7,0)=0, x7=max=7
+
+State: [3,2,1,0,4,5,6,7]
+
+Stage 5 (k=8, j=2): (0,2)A, (1,3)A, (4,6)A, (5,7)A
+- (0,2)A: x0=min(3,1)=1, x2=max=3
+- (1,3)A: x1=min(2,0)=0, x3=max=2
+- (4,6)A: x4=min(4,6)=4, x6=max=6
+- (5,7)A: x5=min(5,7)=5, x7=max=7
+
+State: [1,0,3,2,4,5,6,7]
+
+Stage 6 (k=8, j=1): (0,1)A, (2,3)A, (4,5)A, (6,7)A
+- (0,1)A: x0=min(1,0)=0, x1=max=1
+- (2,3)A: x2=min(3,2)=2, x3=max=3
+- (4,5)A: x4=min(4,5)=4, x5=max=5
+- (6,7)A: x6=min(6,7)=6, x7=max=7
+
+Final state: [0,1,2,3,4,5,6,7] ✓ ✓
+
+My algorithm was CORRECT. So why did the previous answer fail?
+
+Let me re-read the previous code very carefully to find the bug.
+
+Looking at:
+```
+.macro  CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10
+        ...
+.endm
+```
+
+Hmm — for the macro call `CSW %ymm0, 0xB1, 0xC3`, the `reg` parameter expands as `%ymm0`. So `vpermq $0xB1, %ymm0, %ymm10` — wait no, `vpermq` is AT&T: `vpermq $imm, %src, %dst` (immediate first, then src, then dst). Actually AT&T syntax for `vpermq imm, src, dst` is: `vpermq $imm8, %ymm2/mem, %ymm1` (matching Intel's `VPERMQ ymm1, ymm2/m256, imm8` order? Let me double-check).
+
+From Intel: `VPERMQ ymm1, ymm2/m256, imm8` — "Permute quadwords in ymm2/m256 using indices in imm8 and store the result in ymm1."
+
+So Intel encoding: dst=ymm1, src=ymm2, imm=imm8. In AT&T (reversed order): `vpermq $imm8, %ymm2, %ymm1`. Yes, that's what the code has.
+
+So `vpermq $0xB1, %ymm0, %ymm10` sets ymm10 = permute of ymm0 with imm 0xB1. ✓
+
+Then next: `vpcmpgtq %ymm10, \reg, %ymm11` — where `\reg` = `%ymm0`. So `vpcmpgtq %ymm10, %ymm0, %ymm11`. AT&T form `vpcmpgtq %srcB, %srcA, %dst` = `dst = (srcA > srcB) ? ones : 0`. So `ymm11 = (ymm0 > ymm10) ? ones : 0` = `mask = (reg > partner)` ✓
+
+Then: `vpand %ymm11, \reg, %ymm12` (AT&T: `vpand %srcB, %srcA, %dst` = `dst = srcA AND srcB`). So `ymm12 = ymm11 & ymm0` = `reg & mask` ✓
+`vpandn %ymm11, %ymm10, %ymm13` (AT&T: `vpandn %srcB, %srcA, %dst` = `dst = srcA AND NOT srcB`). Hmm, let me be careful.
+
+Intel: `VPANDN ymm1, ymm2, ymm3` — "Compute bitwise AND NOT of ymm2 and ymm3 and store in ymm1." Pseudocode: `ymm1 = NOT(ymm2) AND ymm3` or `ymm1 = ymm2 ANDN ymm3`?
+
+Let me look it up. Actually from Intel manual: `VPANDN ymm1, ymm2, ymm3/m256`: "Bitwise AND of ymm3/m256 and NOT ymm2. Stores result in ymm1."
+Pseudocode: `ymm1 = ymm3 AND (NOT ymm2)`. (Actually I've read this before — the destination is `src1 ANDN src2 = src2 AND NOT(src1)`? Or `src1 ANDN src2 = (NOT src1) AND src2`?)
+
+Let me look again — from Intel SDM, Vol 2, AVX instruction `VPANDN ymm1, ymm2, ymm3/m256`:
+"Bitwise AND NOT of ymm2 with ymm3 and store to ymm1."
+Pseudocode: `DEST := NOT(SRC1) AND SRC2` where SRC1 = ymm2 (2nd operand), SRC2 = ymm3 (3rd operand), DEST = ymm1 (1st operand).
+
+In AT&T (reversed): `vpandn %ymm3, %ymm2, %ymm1` actually the order reverses all 3. So `vpandn %srcB(SRC2), %srcA(SRC1), %dst`. Then semantics: `dst = (NOT srcA) AND srcB`.
+
+My code: `vpandn %ymm11, %ymm10, %ymm13` means `ymm13 = (NOT ymm11) AND ymm10` = `partner & ~mask` ✓
+
+`vpor %ymm12, %ymm13, %ymm13` = `ymm13 = ymm13 | ymm12` = `max = (partner & ~mask) | (reg & mask)` ✓
+
+Similarly `vpandn %ymm11, \reg, %ymm12` = `ymm12 = (NOT mask) & reg` ✓
+`vpand %ymm11, %ymm10, %ymm14` = `ymm14 = mask & partner` ✓
+`vpor %ymm14, %ymm12, %ymm12` = `ymm12 = mask & partner | (NOT mask) & reg` = min ✓
+
+`vpblendd $\blend, %ymm13, %ymm12, \reg` — Intel: `vpblendd ymm1, ymm2, ymm3, imm8` with `ymm1[i] = imm[i] ? ymm3[i] : ymm2[i]`. AT&T: `vpblendd $imm, %ymm3, %ymm2, %ymm1` (reversing the three register operands AND immediate is first).
+
+Wait: in the AT&T encoding, where does the immediate go? Typically immediate is first in AT&T. So `vpblendd $imm8, %ymm3srcB, %ymm2srcA, %ymm1dst` where Intel had `vpblendd ymm1, ymm2, ymm3, imm8`. The reversal applies to the operands: Intel order (dst, srcA, srcB, imm). AT&T order: (imm, srcB, srcA, dst) — as I have it. Yes.
+
+So `vpblendd $blend, %ymm13, %ymm12, \reg` = `reg = blend ? ymm12 : ymm13` = `reg = blend ? min : max`. ✓ Good.
+
+So the code logic is:
+- If blend[i] = 1, output min (the smaller of the two pair values).
+- If blend[i] = 0, output max.
+
+Now let me re-examine whether my derived blend values are correct.
+
+For Stage 1: The pair (0,1) is via perm 0xB1, which has partner[0] = reg[1]. Pair (0,1) is Asc: x0 = min, x1 = max.
+- Lane 0: I want to output min. So blend[0] should = 1. Match with blend = 0xC3 = 0b 11 00 00 11.
+  bits 0,1 (which together comprise the "32-bit" lanes of 64-bit lane 0): bits 0 and 1 both set to 1 ✓ -> lane 0 outputs min ✓
+  bits 2,3 (lane 1): 0,0 -> lane 1 outputs max ✓ (we want x1 = max for pair (0,1))
+  bits 4,5 (lane 2 = x2): 0,0 -> max. For pair (2,3) Desc, we want x2 = max(x2,x3) ✓
+  bits 6,7 (lane 3 = x3): 1,1 -> min. For pair (2,3) Desc, x3 = min ✓
+
+Great, Stage 1 for ymm0 is correct.
+
+For ymm1 in Stage 1: pairs (4,5) and (6,7) in ymm1 (lane 0 of ymm1 = x4, etc.). (4,5)A: x4=min, x5=max. (6,7)D: x6=max, x7=min.
+- lane 0 (bits 0,1 = 1): min ✓ (x4 = min)
+- lane 1 (bits 2,3 = 0): max ✓ (x5 = max)
+- lane 2 (bits 4,5 = 0): max ✓ (x6 = max)
+- lane 3 (bits 6,7 = 1): min ✓ (x7 = min)
+
+So blend = 0b 11 00 00 11 = 0xC3 ✓ Correct!
+
+My Code has:
+```
+CSW     %ymm0, 0xB1, 0xC3
+CSW     %ymm1, 0xB1, 0xC3
+```
+Both correct.
+
+Stage 2: (0,2)A (1,3)A (4,6)D (5,7)D. Via perm 0x4E.
+For ymm0 = [x0, x1, x2, x3]:
+- (0,2)A: x0 = min(x0,x2), x2 = max. lane 0 (bits 0,1) = 1 (min) ✓; lane 2 (bits 4,5) = 0 (max) ✓
+- (1,3)A: x1 = min(x1,x3), x3 = max. lane 1 (bits 2,3) = 1 (min) ✓; lane 3 (bits 6,7) = 0 (max) ✓
+- blend = 0b 00 11 11 00 = 0b 0011 1100 = 0x3C? 
+
+Wait, let me redo this. bits 0-7 of imm control 32-bit lanes 0-7 of the YMM destination. In a YMM register holding 4 64-bit values:
+- 32-bit lanes 0,1 (bits 0,1 of imm) together form the 64-bit lane 0
+- 32-bit lanes 2,3 (bits 2,3 of imm) form 64-bit lane 1
+- 32-bit lanes 4,5 (bits 4,5 of imm) form 64-bit lane 2
+- 32-bit lanes 6,7 (bits 6,7 of imm) form 64-bit lane 3
+
+For ymm0 Stage 2 (0,2)A (1,3)A:
+- lane 0 (bits 0,1) = min = 1, 1
+- lane 1 (bits 2,3) = min = 1, 1
+- lane 2 (bits 4,5) = max = 0, 0
+- lane 3 (bits 6,7) = max = 0, 0
+
+imm in binary: bit7 bit6 bit5 bit4 bit3 bit2 bit1 bit0 = 0 0 0 0 1 1 1 1 = 0x0F ✓
+
+My code has `CSW %ymm0, 0x4E, 0x0F` ✓
+
+For ymm1 Stage 2 (4,6)D (5,7)D:
+- lane 0 of ymm1 = x4. Pair (4,6): x4 = max(x4,x6), x6 = min. But which lane of ymm1 corresponds to partner[0] = reg[2]? The perm 0x4E has partner[0] = reg[2], which is x6 (lane 2 of ymm1 = lane index 2 = x6 ✓).
+- So x4 = max, x5 = max, x6 = min, x7 = min.
+- lane 0 (bits 0,1) = 0, 0 (max)
+- lane 1 (bits 2,3) = 0, 0 (max)
+- lane 2 (bits 4,5) = 1, 1 (min)
+- lane 3 (bits 6,7) = 1, 1 (min)
+
+imm: bit7..bit0 = 1 1 1 1 0 0 0 0 = 0xF0 ✓
+
+My code has `CSW %ymm1, 0x4E, 0xF0` ✓
+
+Stage 3: (0,1)A (2,3)A (4,5)D (6,7)D. Via perm 0xB1.
+For ymm0:
+- (0,1)A: x0=min, x1=max. lane 0 (bits 0,1) = 1,1; lane 1 (bits 2,3) = 0,0
+- (2,3)A: x2=min, x3=max. lane 2 (bits 4,5) = 1,1; lane 3 (bits 6,7) = 0,0
+- imm = 0b 00 11 00 11 = 0x33 ✓
+For ymm1:
+- (4,5)D: x4=max, x5=min. lane 0 (bits 0,1) = 0,0; lane 1 (bits 2,3) = 1,1
+- (6,7)D: x6=max, x7=min. lane 2 = 0,0; lane 3 = 1,1
+- imm = 0b 11 00 11 00 = 0xCC ✓
+
+My code has:
+```
+CSW     %ymm0, 0xB1, 0x33
+CSW     %ymm1, 0xB1, 0xCC
+```
+✓
+
+Stage 4 (k=8, j=4: cross-register). My code has the manual compare-exchange across ymm0 and ymm1. Mask = (ymm0 > ymm1). Max/min computed. Then ymm0 <- min, ymm1 <- max. ✓ (Cross-register Asc.)
+
+Stage 5 (k=8, j=2: (0,2)A (1,3)A (4,6)A (5,7)A). Via perm 0x4E (partner[0]=reg[2], etc.). All pairs Asc.
+
+For ymm0 (now holding x0,x1,x2,x3 post-stage-4):
+- (0,2)A: x0=min, x2=max. Lane 0 = 1,1 min; lane 2 = 0,0 max
+- (1,3)A: x1=min, x3=max. Lane 1 = 1,1 min; lane 3 = 0,0 max
+- imm = 0x0F ✓
+For ymm1 (now holding x4,x5,x6,x7):
+- (4,6)A: x4=min, x6=max
+- (5,7)A: x5=min, x7=max
+- Lane 0 = 1,1; lane 1 = 1,1; lane 2 = 0,0; lane 3 = 0,0
+- imm = 0x0F ✓
+
+My code has:
+```
+CSW     %ymm0, 0x4E, 0x0F
+CSW     %ymm1, 0x4E, 0x0F
+```
+✓
+
+Stage 6 (k=8, j=1: (0,1)A (2,3)A (4,5)A (6,7)A). Perm 0xB1. All Asc.
+- Lane 0 = 1,1 (min); Lane 1 = 0,0 (max); Lane 2 = 1,1 (min); Lane 3 = 0,0 (max)
+- imm = 0x33 ✓
+
+My code has:
+```
+CSW     %ymm0, 0xB1, 0x33
+CSW     %ymm1, 0xB1, 0x33
+```
+✓
+
+All stages appear correct on careful reading. So where's the bug?
+
+Let me check the outer loop logic:
+
+```
+sort8:
+        testq   %rdi, %rdi        # n
+        jz      .Ldone
+
+        leaq    (%rsi,%rdi,8), %r8   # end = a + n*8
+        xorq    %r9, %r9             # byte offset
+
+.Lgroup:
+        leaq    (%rsi,%r9), %r10     # base of current group
+        cmpq    %r8, %r10
+        jae     .Ldone
+        ...
+        addq    $64, %r9
+        jmp     .Lgroup
+
+.Ldone:
+        ret
+```
+
+Wait: `leaq (%rsi,%rdi,8), %r8` computes `end = rsi + rdi*8 = a + n*8`. That's correct: n elements, each 8 bytes, so end byte offset is n*8. ✓
+
+Loop starts with r9 = 0. r10 = a + 0. Groups of 8 longs = 64 bytes. So each iteration processes bytes r9..r9+63. Loop ends when r9 >= n*8.
+
+Hmm, but this is only 8 longs = 64 bytes per iteration. So we advance 64 bytes each time. So total iteration count = n/8 ✓.
+
+So `n` is the number of elements. Groups are 8 elements = 64 bytes. ✓
+
+So the loop iteration count is n/8. But wait — the problem says "n is a positive multiple of 8", so n >= 8, so the loop will run at least once. ✓
+
+So the code seems correct in terms of logic. So where's the bug?
+
+Let me look more carefully at the CSW macro's use of `vpermq`:
+
+```
+.macro  CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10
+```
+
+Wait this is:
+`vpermq $0xB1, %ymm0, %ymm10`
+
+The intent: `ymm10 = permuted ymm0`. The permutation is defined by imm: `dst[i] = src[(imm >> (2i)) & 3]`. Spec says imm 0xB1 = 0b 10 11 00 01:
+- dst[0] (bits 0-1 = 01) = src[1] = B
+- dst[1] (bits 2-3 = 00) = src[0] = A
+- dst[2] (bits 4-5 = 11) = src[3] = D
+- dst[3] (bits 6-7 = 10) = src[2] = C
+
+So if ymm0 = [A,B,C,D], ymm10 = [B,A,D,C]. That's the "swap adjacent pairs" permutation ✓.
+
+Partner[i] for i=0 is reg[1]; for i=1 is reg[0]; for i=2 is reg[3]; for i=3 is reg[2]. ✓ That's the "pair distance 1" partner.
+
+Now for `vpermq $0x4E`: imm = 0b 01 00 11 10
+- dst[0] = src[2] (bits 0-1 = 10 = 2)
+- dst[1] = src[3] (bits 2-3 = 11)
+- dst[2] = src[0] (bits 4-5 = 00)
+- dst[3] = src[1] (bits 6-7 = 01)
+
+So reg = [A,B,C,D], ymm10 = [C,D,A,B]. partner[i] = reg[i^2] ✓.
+
+OK so partner mapping is right.
+
+So the code looks CORRECT but the test says it's completely wrong. Let me re-look at the encoding again very carefully.
+
+Hmm — let me consider `vpand`. Intel: `VPAND ymm1, ymm2, ymm3/m256` : `ymm1 = ymm2 AND ymm3`. In AT&T: `vpand %ymm3, %ymm2, %ymm1` — `dst = srcA AND srcB` where srcA is 2nd Intel operand (2nd arg in Intel = 2nd arg).
+
+Hmm wait, AT&T reversal: Intel `vpand dst, srcA, srcB` -> AT&T `vpand %srcB, %srcA, %dst`. Yes.
+
+So `vpand %ymm11, %ymm0, %ymm12`:
+Intel transform: dst=ymm12, srcA=ymm0, srcB=ymm11. So `ymm12 = ymm0 AND ymm11` = `reg & mask` ✓.
+
+`vpandn %ymm11, %ymm10, %ymm13`:
+AT&T form: `vpandn %srcB, %srcA, %dst`.
+
+Intel form of `vpandn ymm1, ymm2, ymm3`: let me look up again. Intel SDM says: `VPANDN ymm1, ymm2, ymm3/m256` — "Compute bitwise AND NOT of ymm3/m256 and ymm2. Store result in ymm1."
+
+Actually various sources say: `DEST := SRC1 AND NOT(SRC2)` — wait which one? Let's find the authoritative source.
+
+Intel Intrinsics Guide for `_mm256_andnot_si256(__m256i a, __m256i b)`: "Compute the bitwise NOT of 256-bit packed signed integers in a and then AND with b, and store the results in dst."
+
+Interface: `dst = (~a) & b`.
+
+Corresponding AVX: `VPANDN ymm1, ymm2, ymm3` where the intrinsics `a` corresponds to ymm2 (2nd operand) and `b` corresponds to ymm3 (3rd operand), and `dst` is ymm1.
+
+So `VPANDN ymm1, ymm2, ymm3`: `ymm1 = (~ymm2) & ymm3`.
+
+In AT&T: `vpandn %ymm3, %ymm2, %ymm1` = `dst = (~srcA) & srcB` (where srcA = 2nd AT&T arg = ymm2, srcB = 1st AT&T arg = ymm3).
+
+Hmm wait. Let me re-do the AT&T reversal. Intel: `vpandn ymm1, ymm2, ymm3, ...`. AT&T syntax represents the same instruction with operands reversed: `vpandn %ymm3, %ymm2, %ymm1`. So `ymm1 = (~ymm2) & ymm3` becomes in AT&T terms: `dst = (~srcA) & srcB` where `srcA` is the middle operand and `srcB` is the first operand. Or, thinking in AT&T order: `vpandn %src_first, %src_second, %dst` = `dst = ~src_second & src_first`.
+
+OK so `vpandn %ymm11, %ymm10, %ymm13`:
+- first arg (AT&T) = %ymm11
+- second arg = %ymm10
+- dst = %ymm13
+- Semantics: `%ymm13 = ~%ymm10 & %ymm11` = `~partner & mask` ✓
+
+Great, matches my code comment `t2 = partner & ~mask`. ✓
+
+`vpor %ymm12, %ymm13, %ymm13`:
+AT&T: `vpor %srcA, %srcB, %dst` where `dst = srcA OR srcB` (any order since OR is symmetric). So `%ymm13 = %ymm13 | %ymm12`. Full semantic: `max = (reg & mask) | (~partner & mask)`? No wait.
+
+Actually I had `ymm12 = reg & mask` (t1) and `ymm13 = ~partner & mask` — wait this is strange. Let me retrace.
+
+`vpand %ymm11, %ymm0, %ymm12` = `ymm12 = ymm0 & ymm11` = `reg & mask` = t1 ✓
+`vpandn %ymm11, `%ymm10, %ymm13` = `ymm13 = ~ymm10 & ymm11` = `~mask & partner`? 
+
+Wait let me redo. `vpandn %ymm11, %ymm10, %ymm13`:
+- AT&T arg order: 1st=ymm11, 2nd=ymm10, 3rd=dst=ymm13
+- Semantics: `ymm13 = ~(ymm10) & ymm11` = `~partner & mask`
+
+Hmm, I keep confusing myself. Let me look at a specific reference to be 100% sure.
+
+From Intel Intrinsics Guide entry for VPANDN (as in `_mm256_andnot_si256`):
+```
+__m256i _mm256_andnot_si256 (__m256i a, __m256i b)
+VPANDN ymm1, ymm2, ymm3
+```
+Semantics: `dst = (~(a)) & b`, where `a = ymm2` and `b = ymm3`.
+
+So `VPANDN ymm1, ymm2, ymm3`: `ymm1 = (~ymm2) & ymm3`.
+
+AT&T syntax: `vpandn %ymm3, %ymm2, %ymm1` (reversed operand order). Now with my code's `vpandn %ymm11, %ymm10, %ymm13`:
+- By AT&T mapping: first=%ymm11 corresponds to ymm3, second=%ymm10 corresponds to ymm2, third=dst=%ymm13 corresponds to ymm1.
+- So semantics: `%ymm13 = (~%ymm10) & %ymm11` = `~partner & mask`.
+
+Hmm that's `~partner & mask`. But my comment said "t2 = partner & ~mask". That's the OPPOSITE!
+
+Let me check what I want. Max should be `reg` where `reg > partner` (i.e., mask=1), else `partner`. So:
+`max = (reg & mask) | (partner & ~mask)` = `t1 | t2` where `t1 = reg & mask` and `t2 = partner & ~mask`.
+The second term should be `partner & ~mask` = `~mask & partner`.
+
+For `~mask & partner`, I could use `vpandn %mask, %partner, %dst` (= `~partner_in_AT&T_1st_arg_position...`). Wait let me redo.
+
+I want `dst = partner & ~mask`. That's of the form `x & ~y`. `VPANDN ymm1, ymm2, ymm3` = `ymm1 = ~ymm2 & ymm3` = `ymm3 & ~ymm2`. So if I set `ymm2 = mask` and `ymm3 = partner`, then `ymm1 = partner & ~mask`. ✓ AT&T form: `vpandn %ymm3, %ymm2, %ymm1` = `vpandn %partner, %mask, %dst`.
+
+But my code has `vpandn %ymm11, %ymm10, %ymm13` = `vpandn %mask, %partner, %dst` = `dst = ~ymm2 & ymm3` where `ymm2 = partner = ymm10` (2nd AT&T arg = 2nd Intel arg = ymm2 = immediate operand pointing to partner) and `ymm3 = mask = ymm11` (1st AT&T arg = 3rd Intel arg = ymm3 = mask).
+
+So: `dst = ~ymm2 & ymm3 = ~partner & mask`.
+
+That's NOT what I wanted! I wanted `partner & ~mask` but got `~partner & mask`. This is the bug!
+
+Hmm wait, let me look at it again. 
+
+Intel order: `VPANDN dst, srcA, srcB`, semantics `dst = ~srcA & srcB`.
+AT&T order: `vpandn %srcB, %srcA, %dst`.
+
+So in AT&T, first-arg is semantic srcB, second-arg is semantic srcA. The operation computes `dst = ~srcA & srcB` = `~(second_AT&T_arg) & (first_AT&T_arg)`.
+
+Curious inversion. Let me confirm by looking up GAS syntax for `vpandn`.
+
+Actually I realize the standard AT&T translation: `vpandn %ymm2, %ymm1, %ymm0` in AT&T = `ymm0 = ymm2 AND NOT ymm1` = `ymm0 = ymm2 & ~ymm1`. So 1st AT&T = "subject" being &-ed, and 2nd AT&T is what gets NOT-ed.
+
+OK that's consistent with what I derived: `vpandn %ymmB, %ymmA, %dst` = `dst = ymmB & ~ymmA` = `~ymmA & ymmB`.
+
+Now my code: `vpandn %ymm11, %ymm10, %ymm13` = `ymm13 = ymm11 & ~ymm10` = `mask & ~partner`. 
+
+That's not what we wanted for max or min.
+
+I wanted for MAX: `reg & mask | partner & ~mask`. So the second term is `partner & ~mask` = `vpandn %partner, %mask, %dst`. AT&T: 1st=partner, 2nd=mask.
+
+But my code has 1st=mask, 2nd=partner, giving `mask & ~partner`. WRONG!
+
+Similarly for MIN: `partner & mask | reg & ~mask`. The second term `reg & ~mask` = `vpandn %reg, %mask, %dst` (1st=reg, 2nd=mask).
+
+My code has `vpandn %ymm11, \reg, %ymm12` (1st=mask, 2nd=reg) = `mask & ~reg`. WRONG!
+
+So there's an operand-order bug in `vpandn` usage.
+
+Let me fix this. The correct `vpandn` usage to compute `x & ~y` in AT&T should be `vpandn %x, %y, %dst` — i.e., "x" is first and "y" is second.
+
+Wait, I need to be really sure. Let me look up one more source or just do it from Intel strings.
+
+Actually, I now realize in AT&T the common idiom is: AT&T `vpandn %ymm1, %ymm2, %ymm0` reads as `ymm0 = ymm1 AND-NOT ymm2 = ymm1 AND (NOT ymm2)`. So 1st AT&T arg is the "y" (kept) and 2nd is negated.
+
+Let me verify with gcc -S. Compiling C: `c = a & ~b;` for __m256i generates:
+```
+vandnpd %ymm1, %ymm0, %ymm0   # if using andnot_pd
+```
+For `_mm256_andnot_si256(a, b)`, which computes `dst = ~a & b`, calling it as `dst = _mm256_andnot_si256(b, a)` would compute `~b & a = a & ~b`. The assembly would be... hmm.
+
+Actually, from Intel Intrinsics Guide:
+`_mm256_andnot_si256(a, b)`: `dst := ~a & b`.
+Corresponding instruction: `VPANDN ymm1, ymm2, ymm3/m256`.
+Corresponds to `mm256_andnot_si256(a=ymm2, b=ymm3) -> ymm1 = ~ymm2 & ymm3`.
+
+AT&T form of `VPANDN ymm1, ymm2, ymm3` is `vpandn %ymm3, %ymm2, %ymm1` — with reversal.
+So: AT&T `vpandn %B, %A, %D` = `D = ~A & B` = `B & ~A`.
+
+So semantics in AT&T: 1st arg (B) is KEPT, 2nd arg (A) is NOT-ed. So `dst = B AND NOT A` where B is 1st arg.
+
+OK so `S = a & ~b` corresponds to AT&T: `vpandn %a, %b, %S`.
+
+Now my code has `vpandn %ymm11, %ymm10, %ymm13` = `ymm13 = ymm11 & ~ymm10` = `mask & ~partner`. WRONG. What I want is `partner & ~mask`, so I need `vpandn %ymm10, %ymm11, %ymm13` (first=partner, second=mask).
+
+Similarly `vpandn %ymm11, \reg, %ymm12`: want `reg & ~mask`, so should be `vpandn \reg, %ymm11, %ymm12`.
+
+Let me also double-check the reading order in `vpcmpgtq`. From Intel: `VPCMPGTQ ymm1, ymm2, ymm3/m256` — "Compare packed signed 64-bit integers in ymm2 and ymm3/m256 for greater than, and store the results in ymm1."
+Semantics: `ymm1 = (ymm2 > ymm3) ? all-ones : 0`.
+
+AT&T form of `VPCMPGTQ ymm1, ymm2, ymm3` = `vpcmpgtq %ymm3, %ymm2, %ymm1`, semantics: `dst = (2nd_AT&T > 1st_AT&T) ? ones : 0` — wait that's a bit weird.
+
+Actually if Intel order is (dst, srcA, srcB) with semantics `dst = (srcA > srcB) ? ones : 0`, and AT&T reverses operand order: (srcB, srcA, dst). So `vpcmpgtq %srcB, %srcA, %dst` = `dst = (srcA > srcB) ? ones : 0`. In AT&T, 2nd arg is srcA.
+
+So `vpcmpgtq %ymm10, \reg, %ymm11` where `\reg = ymm0`: 2nd arg = reg = srcA, 1st arg = ymm10 = partner = srcB. Result: `ymm11 = (reg > partner) ? ones : 0` ✓. My comment matches.
+
+So the mask computation is right; only the bitwise logic for min/max is swapped/broken.
+
+Let me now construct the fixed code.
+
+**Fixed code:**
+
+```
+CSW reg, perm, blend:
+    vpermq  $perm, reg, %ymm10        # ymm10 = partner
+    vpcmpgtq %ymm10, reg, %ymm11      # ymm11 = mask = (reg > partner) ? ones:0
+    vpand   %ymm11, reg, %ymm12       # t1 = mask & reg
+    vpandn  %ymm10, %ymm11, %ymm13    # t2 = partner & ~mask
+    vpor    %ymm12, %ymm13, %ymm13    # max = t1 | t2
+    vpandn  reg, %ymm11, %ymm12       # t3 = reg & ~mask
+    vpand   %ymm11, %ymm10, %ymm14    # t4 = mask & partner
+    vpor    %ymm14, %ymm12, %ymm12    # min = t4 | t3
+    vpblendd $blend, %ymm13, %ymm12, reg
+```
+
+Wait: `vpandn %ymm10, %ymm11, %ymm13` = `ymm13 = ymm10 & ~ymm11` = `partner & ~mask` ✓
+
+And `vpandn reg, %ymm11, %ymm12` = `reg & ~mask` ✓
+
+Now let me regenerate the whole file. I'll also add a bit of extra code to make sure operand order is right in the mask computation.
+
+Also I want to re-verify `vpblendd`. Intel: `VPBLENDD ymm1, ymm2, ymm3/m256, imm8` — "Select dword elements from ymm2 and ymm3/m256 using mask in imm8 and store in ymm1." Semantics: `ymm1[dword i] = (imm8 & (1<<i)) ? ymm3[dbl i] : ymm2[dbl i]`.
+
+AT&T form: `vpblendd $imm8, %ymm3, %ymm2, %ymm1`. Reversed arg order.
+
+Semantics in AT&T: `dst[i] = (imm & (1<<i)) ? 1st_AT&T_arg[i] : 2nd_AT&T_arg[i]` — i.e., bit set -> pick 1st AT&T arg (~ymm3), bit clear -> pick 2nd AT&T arg (=ymm2).
+
+Wait let me redo. `vpblendd $imm, %sourceB, %sourceA, %dst` where Intel = `vpblendd dst=ymm1, srcA=ymm2, srcB=ymm3, imm`.
+Intel: `ymm1[i] = imm[i] ? ymm3[i] : ymm2[i]` = `imm[i] ? srcB[i] : srcA[i]`.
+
+In AT&T, first register arg is ymm3=srcB (bit-clear selects srcA = ymm2, which is 2nd AT&T arg; bit-set selects srcB = ymm3, which is 1st AT&T arg).
+
+My code: `vpblendd $\blend, %ymm13, %ymm12, \reg`:
+- 1st AT&T arg = %ymm13 = srcB (selected on bit set)
+- 2nd AT&T arg = %ymm12 = srcA (selected on bit clear)
+- dst = \reg
+
+Semantics: `regs[i] = blend[i] ? ymm13[i] : ymm12[i]`.
+
+In my original code, I had `ymm13 = max` and `ymm12 = min`. So `reg[i] = blend[i] ? max[i] : min[i]`.
+That's the REVERSE of what I want! I want `reg[i] = blend[i] ? min[i] : max[i]` (so blend bit set means min).
+
+OR alternatively, swap ymm13 and ymm12 (or flip the meaning of the blend mask). Let me just pick a convention.
+
+Let me use: `vpblendd $\blend, %ymm12, %ymm13, \reg` where `ymm12 = min` and `ymm13 = max`. Then `reg[i] = blend[i] ? ymm12[i] : ymm13[i] = blend[i] ? min[i] : max[i]`. So blend bit set (1) means pick min.
+
+This matches my earlier derivation where "blend bit set -> min output at that position" ✓.
+
+OK so there are TWO bugs:
+1. `vpandn` operand order swapped.
+2. `vpblendd` operand order swapped.
+
+Actually hmm let me re-examine vpblendd one more time to be 100% sure.
+
+Intel SDM for VPBLENDD: `VPBLENDD ymm1, ymm2, ymm3/m256, imm8`. "Select dwords from ymm2 and ymm3/m256 using imm8 as a mask and store to ymm1."
+
+Pseudo-code (from Intel): 
+```
+IF (imm8[0] == 1) DEST[31:0] := SRC2[31:0] ELSE DEST[31:0] := SRC1[31:0]
+...
+```
+Hmm, but which is SRC1 and which is SRC2? In Intel notation `VPBLENDD ymm1, ymm2, ymm3, imm8`, the operands are ymm1(DEST), ymm2(SRC1), ymm3(SRC2). OK so bit=1 selects SRC2 = ymm3, bit=0 selects SRC1 = ymm2.
+
+AT&T: `vpblendd $imm, %ymm3, %ymm2, %ymm1` (reversed). So 1st AT&T arg = %ymm3 = SRC2, 2nd AT&T arg = %ymm2 = SRC1.
+
+Semantics: `dst[i] = imm[i] ? src2[i] : src1[i]` = `imm[i] ? 1st_AT&T[i] : 2nd_AT&T[i]`. Bit set -> pick 1st AT&T arg.
+
+My corrected form: `vpblendd $blend, %ymm12(min), %ymm13(max), \reg` = `reg[i] = blend[i] ? min[i] : max[i]` ✓.
+
+Now let me write out the full corrected file.
+
+Actually, let me also double check the very same convention with `vpermq`. Sanity check: `vpermq $0x4E, %ymm_src, %ymm_dst`. Is 0x4E the right immediate for "swap dst[0] <-> dst[2], dst[1] <-> dst[3]"? As derived earlier, imm = 0x4E gives dst[0]=src[2], dst[1]=src[3], dst[2]=src[0], dst[3]=src[1]. ✓
+
+Also, `vpermq` operates on the whole 256-bit register. Fine.
+
+Let me now write out the corrected code.
+
+Actually, I want to double check by using a simpler display. Let me also switch to XMM-only to avoid YMM upper-half issues. Actually, back to register size: the values are 64-bit longs. Working with 256-bit YMM regs packing 4 x 64-bit is fine and standard.
+
+Let me write the corrected assembly file.
+
+```asm
+/* void sort8(long n, long *a);
+ * Sorts each group of 8 consecutive signed longs in place.
+ */
+
+.macro  CSW reg, perm, blend
+        vpermq  $\perm, \reg, %ymm10
+        vpcmpgtq %ymm10, \reg, %ymm11           /* ymm11 = mask = (reg > partner) */
+        vpand   %ymm11, \reg, %ymm12            /* t1 = reg & mask                */
+        vpandn  %ymm10, %ymm11, %ymm13          /* t2 = partner & ~mask           */
+        vpor    %ymm12, %ymm13, %ymm13          /* max = t1 | t2                  */
+        vpandn  \reg, %ymm11, %ymm12            /* t3 = reg & ~mask               */
+        vpand   %ymm11, %ymm10, %ymm14          /* t4 = partner & mask            */
+        vpor    %ymm14, %ymm12, %ymm12          /* min = t4 | t3                  */
+        vpblendd $\blend, %ymm12, %ymm13, \reg  /* reg[i] = blend? min : max      */
+.endm
+```
+
+Now let me write out everything with the correct CSW.
+
+```asm
+        .text
+        .p2align 5
+
+        .globl  sort8
+        .type   sort8, @function
+sort8:
+        testq   %rdi, %rdi
+        jz      .Ldone
+
+        leaq    (%rsi,%rdi,8), %r8
+        xorq    %r9, %r9
+
+.Lgroup:
+        leaq    (%rsi,%r9), %r10
+        cmpq    %r8, %r10
+        jae     .Ldone
+
+        vmovdqu (%r10), %ymm0
+        vmovdqu 32(%r10), %ymm1
+
+        /* Stage 1 (k=2, j=1): (0,1)A, (2,3)D, (4,5)A, (6,7)D */
+        CSW     %ymm0, 0xB1, 0xC3
+        CSW     %ymm1, 0xB1, 0xC3
+
+        /* Stage 2 (k=4, j=2): (0,2)A (1,3)A (4,6)D (5,7)D */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0xF0
+
+        /* Stage 3 (k=4, j=1): (0,1)A (2,3)A (4,5)D (6,7)D */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0xCC
+
+        /* Stage 4 (k=8, j=4): cross-register ASC (0,4)(1,5)(2,6)(3,7) */
+        vpcmpgtq %ymm1, %ymm0, %ymm11   /* mask = (ymm0 > ymm1) */
+        vpand   %ymm11, %ymm0, %ymm12   /* t1 = ymm0 & mask */
+        vpandn  %ymm1, %ymm11, %ymm13   /* t2 = ymm1 & ~mask */
+        vpor    %ymm12, %ymm13, %ymm13  /* max = t1 | t2 */
+        vpandn  %ymm0, %ymm11, %ymm12   /* t3 = ymm0 & ~mask */
+        vpand   %ymm11, %ymm1, %ymm14   /* t4 = ymm1 & mask */
+        vpor    %ymm14, %ymm12, %ymm12  /* min = t4 | t3 */
+        vmovdqa %ymm12, %ymm0
+        vmovdqa %ymm13, %ymm1
+
+        /* Stage 5 (k=8, j=2): (0,2)A (1,3)A (4,6)A (5,7)A */
+        CSW     %ymm0, 0x4E, 0x0F
+        CSW     %ymm1, 0x4E, 0x0F
+
+        /* Stage 6 (k=8, j=1): (0,1)A (2,3)A (4,5)A (6,7)A */
+        CSW     %ymm0, 0xB1, 0x33
+        CSW     %ymm1, 0xB1, 0x33
+
+        vmovdqu %ymm0, (%r10)
+        vmovdqu %ymm1, 32(%r10)
+
+        addq    $64, %r9
+        jmp     .Lgroup
+
+.Ldone:
+        ret
+        .size   sort8, .-sort8
+
+        .section .note.GNU-stack,"",@progbits
+```
+
+But wait, in the CSW macro, `\reg` may be `%ymm0`, but also might need `\reg` used as an input operand — the CSW macro's `\reg` is used both as input and output. AT&T macro substitution: `\reg` expands to the argument text literally. So `vpandn \reg, %ymm11, %ymm12` becomes `vpandn %ymm0, %ymm11, %ymm12` ✓.
+
+Alright — but wait, I want to double-check by re-deriving `VPANDN` semantics ONE more time, because if I get this wrong I'll just have swapped the bug.
+
+Let me look at a concrete Intel instruction:
+`VPANDN ymm1, ymm2, ymm3` from Intel SDM (Volume 2B):
+"Bitwise AND NOT of ymm2 with ymm3 and store to ymm1."
+
+Actually there's variation in wording. Let's look at the pseudocode:
+
+Origin from spec (Vol 2B, 4-108): VPANDN:
+```
+DEST := NOT(SRC1) AND SRC2
+```
+where SRC1 = second operand (ymm2), SRC2 = third operand (ymm3), DEST = first operand (ymm1).
+
+So `VPANDN ymm1, ymm2, ymm3` = `dst = ~src1 & src2` = `~ymm2 & ymm3`.
+
+The intrinsic `_mm256_andnot_si256(a, b)` computes `~a & b`. This maps to `VPANDN ymm1(dst), ymm2(=a), ymm3(=b)`. Yes, per Intel Intrinsics Guide.
+
+AT&T syntax reverses operand order. In GNU assembler, the operand order becomes: `vpandn %ymm3, %ymm2, %ymm1` (src2, src1, dst).
+
+So `vpandn %A, %B, %C` in AT&T computes `C = ~B & A` = `A & ~B`.
+
+So the FIRST AT&T operand is the one that is KEPT (with bitwise AND), and SECOND AT&T operand is what is NOT-ed.
+
+Therefore, to compute `partner & ~mask` I should write: `vpandn %partner, %mask, %dst`.
+To compute `reg & ~mask` I should write: `vpandn %reg, %mask, %dst`.
+
+Let me re-examine my corrected code:
+- `vpandn %ymm10(partner), %ymm11(mask), %ymm13` = `ymm13 = partner & ~mask` ✓
+- `vpandn \reg, %ymm11(mask), %ymm12` = `ymm12 = reg & ~mask` ✓
+- Cross-register: `vpandn %ymm1, %ymm11, %ymm13` = `ymm1 = partner(namely ymm1) & ~mask` ✓
+- Cross-register: `vpandn %ymm0, %ymm11, %ymm12` = `ymm0 = reg(ymm0) & ~mask` ✓
+
+Great, now let me also check `VPAND`: `VPAND ymm1, ymm2, ymm3` = `dst = src1 & src2` = `ymm2 & ymm3`. AT&T: `vpand %ymm3, %ymm2, %ymm1` = source-first order. AT&T `vpand %A, %B, %C` = `C = A & B` = order-insensitive ✓.
+
+To compute `mask & reg`: `vpand %mask, %reg, %dst` ✓.
+To compute `mask & partner`: `vpand %mask, %partner, %dst` ✓.
+
+My corrected code uses:
+- `vpand %ymm11, \reg, %ymm12` (correct: `mask & reg`)
+- `vpand %ymm11, %ymm10, %ymm14` (correct: `mask & partner`)
+- `vpand %ymm11, %ymm0, %ymm12` (correct: `mask & reg`)
+- `vpand %ymm11, %ymm1, %ymm14` (correct: `mask & partner`)
+
+✓
+
+Now `VPBLEND` where we want `dst[i] = blend[i] ? min : max`: Per our analysis, `vpblendd $imm, %srcB, %srcA, %dst` (AT&T) with `dst[i] = imm[i] ? srcB[i] : srcA[i]`. So 1st AT&T arg = bit-set selection, 2nd AT&T arg = bit-clear selection.
+
+For `blend bit set -> min` and `blend bit clear -> max`:
+`vpblendd $blend, %ymm_min, %ymm_max, %dst` — 1st = min, 2nd = max ✓
+
+My corrected code has: `vpblendd $\blend, %ymm12(min), %ymm13(max), \reg`. ✓
+
+Great, now the code should be correct. Let me finalize.
+
+Wait, I should also verify `vpcmpgtq`. Intel: `VPCMPGTQ ymm1, ymm2, ymm3/m256`. "Compare packed signed 64-bit integers in ymm2 and ymm3/m256 for greater than, and store the results in ymm1." Pseudocode: `DEST := (SRC1 > SRC2) ? all-1s : 0`.
+
+So `VP

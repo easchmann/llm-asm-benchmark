@@ -1,0 +1,433 @@
+Looking at the bugs in the previous code:
+
+1. **Phase 1 (vectorized)**: The loop didn't handle tail elements (n not multiple of 4) — it wrote 4 elements per iteration with no bounds check, causing out-of-bounds writes and wrong results for small/skip cases.
+2. **Phase 2 (x update)**: `A[j*n + i]` accesses are strided incorrectly — the previous code computed `j*n + i` but that's actually correct semantically... wait, no, `movq %rsi, %rcx; imulq %r11, %rcx; addq %rdi, %rcx` = `j*n + i` is correct. But actually the bigger problem was phase 1 corrupting A, cascading errors. Also `y` was loaded at 48(%rsp) but that held `y-duplicates` correctly... actually looking again — `r8/rcx` usage collided in loops. Let me rewrite cleanly without vectorized tail bugs.
+
+3. **Register collisions**: In Phase 2/4, `%r8` was used for `z`, but `%r8` is caller-saved and interaction with other logic caused mistakes.
+
+Let me rewrite with clean scalar code and correct argument handling:
+
+```asm
+        .text
+        .globl  gemver
+        .type   gemver, @function
+gemver:
+        # rdi = n, xmm0 = alpha, xmm1 = beta
+        # rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+        # stack (+8 from rsp on entry after ret addr, i.e. 8(%rsp) after nothing):
+        #   8(%rsp) = w, 16(%rsp) = x, 24(%rsp) = y, 32(%rsp) = z
+
+        pushq   %rbp
+        pushq   %rbx
+        pushq   %r12
+        pushq   %r13
+        pushq   %r14
+        pushq   %r15
+
+        testq   %rdi, %rdi
+        jle     .Lend
+
+        # Save scalar args
+        movsd   %xmm0, %xmm8            # alpha
+        movsd   %xmm1, %xmm9            # beta
+
+        # Save pointer args
+        movq    %rsi, %r10              # A
+        movq    %rdx, %r11              # u1
+        movq    %rcx, %r12              # v1
+        movq    %r8,  %r13              # u2
+        movq    %r9,  %r14              # v2
+
+        # Stack args = original_values + 48 (6 pushes * 8 bytes)
+        movq    56(%rsp), %r15          # w
+        movq    64(%rsp), %rbp          # x
+        movq    72(%rsp), %rbx          # y
+        # 80(%rsp) = z — load directly when needed
+
+        # =================================================================
+        # Phase 1: A[i][j] += u1[i]*v1[j] + u2[i]*v2[j]
+        # =================================================================
+        xorq    %rax, %rax              # i
+.Li1:
+        movq    %rax, %rdx
+        imulq   %rdi, %rdx
+        leaq    (%r10,%rdx,8), %rcx     # row pointer for A[i][*]
+
+        movsd   (%r11,%rax,8), %xmm2    # u1[i]
+        movsd   (%r13,%rax,8), %xmm3    # u2[i]
+
+        xorq    %rsi, %rsi              # j
+.Lj1:
+        cmpq    %rdi, %rsi
+        jge     .Lj1done
+
+        movsd   (%r12,%rsi,8), %xmm4    # v1[j]
+        mulsd   %xmm2, %xmm4
+        movsd   (%r14,%rsi,8), %xmm5    # v2[j]
+        mulsd   %xmm3, %xmm5
+        addsd   %xmm5, %xmm4
+        movsd   (%rcx,%rsi,8), %xmm6
+        addsd   %xmm4, %xmm6
+        movsd   %xmm6, (%rcx,%rsi,8)
+
+        addq    $1, %rsi
+        jmp     .Lj1
+.Lj1done:
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li1
+
+        # =================================================================
+        # Phase 2: x[i] += beta * A[j][i] * y[j]  for all i, j
+        # =================================================================
+        movsd   72(%rsp), %xmm0         # dummy placeholder
+        # reload needed ptrs
+        # (they were in regs already: rbp=x, rbx=y, r10=A)
+        # beta in xmm9
+
+        xorq    %rax, %rax              # i
+.Li2:
+        movsd   (%rbp,%rax,8), %xmm2    # x[i] acc
+
+        xorq    %rsi, %rsi              # j
+.Lj2:
+        cmpq    %rdi, %rsi
+        jge     .Lj2done
+
+        movq    %rsi, %rdx
+        imulq   %rdi, %rdx
+        addq    %rax, %rdx
+        movsd   (%r10,%rdx,8), %xmm3
+        mulsd   (%rbx,%rsi,8), %xmm3
+        mulsd   %xmm9, %xmm3
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rsi
+        jmp     .Lj2
+.Lj2done:
+        # x[i] += z[i]
+        movq    80(%rsp), %rdx
+        movsd   (%rdx,%rax,8), %xmm4
+        addsd   %xmm4, %xmm2
+        movsd   %xmm2, (%rbp,%rax,8)
+
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li2
+
+        # =================================================================
+        # Phase 4: w[i] += alpha * A[i][j] * x[j]
+        # =================================================================
+        xorq    %rax, %rax
+.Li4:
+        movsd   (%r15,%rax,8), %xmm2    # w[i] acc
+
+        movq    %rax, %rdx
+        imulq   %rdi, %rdx
+        leaq    (%r10,%rdx,8), %rcx
+
+        xorq    %rsi, %rsi
+.Lj4:
+        cmpq    %rdi, %rsi
+        jge     .Lj4done
+
+        movsd   (%rcx,%rsi,8), %xmm3
+        mulsd   (%rbp,%rsi,8), %xmm3
+        mulsd   %xmm8, %xmm3
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rsi
+        jmp     .Lj4
+.Lj4done:
+        movsd   %xmm2, (%r15,%rax,8)
+
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li4
+
+.Lend:
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+        popq    %rbp
+        ret
+        .size   gemver, .-gemver
+```
+
+Wait — I need to double-check endianness of register clobbering. In phase 2 I clobber `%rdx` inside loop but %rdx holds nothing important there. And %r10(A) %rbx(y) %rbp(x) persist. Let me verify stack offsets: after 6 pushes = 48 bytes, entry stack had ret addr at 0(%rsp). After pushes, ret-addr is at 48(%rsp), w at 56(%rsp), x at 64(%rsp), y at 72(%rsp), z at 80(%rsp). Correct.
+
+```asm
+        .text
+        .globl  gemver
+        .type   gemver, @function
+gemver:
+        # rdi = n, xmm0 = alpha, xmm1 = beta
+        # rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+        # stack: +8 = w, +16 = x, +24 = y, +32 = z (as passed, before our pushes)
+
+        pushq   %rbp
+        pushq   %rbx
+        pushq   %r12
+        pushq   %r13
+        pushq   %r14
+        pushq   %r15
+
+        testq   %rdi, %rdi
+        jle     .Lend
+
+        movsd   %xmm0, %xmm8            # alpha
+        movsd   %xmm1, %xmm9            # beta
+
+        movq    %rsi, %r10              # A
+        movq    %rdx, %r11              # u1
+        movq    %rcx, %r12              # v1
+        movq    %r8,  %r13              # u2
+        movq    %r9,  %r14              # v2
+
+        # stack args are at rsp+48(ret)+8, i.e. rsp+56 after our 6 pushes
+        movq    56(%rsp), %r15          # w
+        movq    64(%rsp), %rbp          # x
+        movq    72(%rsp), %rbx          # y
+        movq    80(%rsp), %rcx          # z — kept in rcx initially
+
+        # Phase 1
+        xorq    %rax, %rax
+.Li1:
+        movq    %rax, %rsi
+        imulq   %rdi, %rsi
+        leaq    (%r10,%rsi,8), %rsi     # A row
+
+        movsd   (%r11,%rax,8), %xmm2    # u1[i]
+        movsd   (%r13,%rax,8), %xmm3    # u2[i]
+
+        xorq    %rdx, %rdx
+.Lj1:
+        cmpq    %rdi, %rdx
+        jge     .Lj1done
+
+        movsd   (%r12,%rdx,8), %xmm4
+        mulsd   %xmm2, %xmm4
+        movsd   (%r14,%rdx,8), %xmm5
+        mulsd   %xmm3, %xmm5
+        addsd   %xmm5, %xmm4
+        addsd   (%rsi,%rdx,8), %xmm4
+        movsd   %xmm4, (%rsi,%rdx,8)
+
+        addq    $1, %rdx
+        jmp     .Lj1
+.Lj1done:
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li1
+
+        # Phase 2 (z ptr still in rcx? we used rcx as row base but z ptr would be lost)
+        # Reload z
+        movq    80(%rsp), %r8           # z
+
+        xorq    %rax, %rax
+.Li2:
+        movsd   (%rbp,%rax,8), %xmm2
+
+        xorq    %rdx, %rdx
+.Lj2:
+        cmpq    %rdi, %rdx
+        jge     .Lj2done
+
+        movq    %rdx, %rsi
+        imulq   %rdi, %rsi
+        addq    %rax, %rsi
+        movsd   (%r10,%rsi,8), %xmm3
+        mulsd   (%rbx,%rdx,8), %xmm3
+        mulsd   %xmm9, %xmm3
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rdx
+        jmp     .Lj2
+.Lj2done:
+        movsd   (%r8,%rax,8), %xmm4
+        addsd   %xmm4, %xmm2
+        movsd   %xmm2, (%rbp,%rax,8)
+
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li2
+
+        # Phase 4
+        xorq    %rax, %rax
+.Li4:
+        movsd   (%r15,%rax,8), %xmm2
+
+        movq    %rax, %rsi
+        imulq   %rdi, %rsi
+        leaq    (%r10,%rsi,8), %rsi     # row
+
+        xorq    %rdx, %rdx
+.Lj4:
+        cmpq    %rdi, %rdx
+        jge     .Lj4done
+
+        movsd   (%rsi,%rdx,8), %xmm3
+        mulsd   (%rbp,%rdx,8), %xmm3
+        mulsd   %xmm8, %xmm3
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rdx
+        jmp     .Lj4
+.Lj4done:
+        movsd   %xmm2, (%r15,%rax,8)
+
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li4
+
+.Lend:
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+        popq    %rbp
+        ret
+        .size   gemver, .-gemver
+```
+
+```asm
+        .text
+        .globl  gemver
+        .type   gemver, @function
+gemver:
+        # rdi = n, xmm0 = alpha, xmm1 = beta
+        # rsi = A, rdx = u1, rcx = v1, r8 = u2, r9 = v2
+        # stack (before pushes): 8(%rsp)=w, 16(%rsp)=x, 24(%rsp)=y, 32(%rsp)=z
+
+        pushq   %rbp
+        pushq   %rbx
+        pushq   %r12
+        pushq   %r13
+        pushq   %r14
+        pushq   %r15
+
+        testq   %rdi, %rdi
+        jle     .Lend
+
+        movsd   %xmm0, %xmm8            # alpha
+        movsd   %xmm1, %xmm9            # beta
+
+        movq    %rsi, %r10              # A
+        movq    %rdx, %r11              # u1
+        movq    %rcx, %r12              # v1
+        movq    %r8,  %r13              # u2
+        movq    %r9,  %r14              # v2
+
+        # after 6 pushes, stack args at rsp+56 (w), +64 (x), +72 (y), +80 (z)
+        movq    56(%rsp), %r15          # w
+        movq    64(%rsp), %rbp          # x
+        movq    72(%rsp), %rbx          # y
+        movq    80(%rsp), %r8           # z
+
+        # =================================================================
+        # Phase 1: A[i][j] += u1[i]*v1[j] + u2[i]*v2[j]
+        # =================================================================
+        xorq    %rax, %rax
+.Li1:
+        movq    %rax, %rsi
+        imulq   %rdi, %rsi
+        leaq    (%r10,%rsi,8), %rsi     # &A[i][0]
+
+        movsd   (%r11,%rax,8), %xmm2    # u1[i]
+        movsd   (%r13,%rax,8), %xmm3    # u2[i]
+
+        xorq    %rdx, %rdx
+.Lj1:
+        cmpq    %rdi, %rdx
+        jge     .Lj1done
+
+        movsd   (%r12,%rdx,8), %xmm4    # v1[j]
+        mulsd   %xmm2, %xmm4            # u1[i]*v1[j]
+        movsd   (%r14,%rdx,8), %xmm5    # v2[j]
+        mulsd   %xmm3, %xmm5            # u2[i]*v2[j]
+        addsd   %xmm5, %xmm4
+        addsd   (%rsi,%rdx,8), %xmm4
+        movsd   %xmm4, (%rsi,%rdx,8)
+
+        addq    $1, %rdx
+        jmp     .Lj1
+.Lj1done:
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li1
+
+        # =================================================================
+        # Phase 2: x[i] += beta * A[j*n + i] * y[j]
+        # Phase 3: x[i] += z[i]
+        # =================================================================
+        xorq    %rax, %rax
+.Li2:
+        movsd   (%rbp,%rax,8), %xmm2    # acc = x[i]
+
+        xorq    %rdx, %rdx
+.Lj2:
+        cmpq    %rdi, %rdx
+        jge     .Lj2done
+
+        movq    %rdx, %rsi
+        imulq   %rdi, %rsi
+        addq    %rax, %rsi
+        movsd   (%r10,%rsi,8), %xmm3    # A[j][i]
+        mulsd   (%rbx,%rdx,8), %xmm3    # * y[j]
+        mulsd   %xmm9, %xmm3            # * beta
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rdx
+        jmp     .Lj2
+.Lj2done:
+        movsd   (%r8,%rax,8), %xmm4     # z[i]
+        addsd   %xmm4, %xmm2
+        movsd   %xmm2, (%rbp,%rax,8)
+
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li2
+
+        # =================================================================
+        # Phase 4: w[i] += alpha * A[i][j] * x[j]
+        # =================================================================
+        xorq    %rax, %rax
+.Li4:
+        movsd   (%r15,%rax,8), %xmm2    # acc = w[i]
+
+        movq    %rax, %rsi
+        imulq   %rdi, %rsi
+        leaq    (%r10,%rsi,8), %rsi     # &A[i][0]
+
+        xorq    %rdx, %rdx
+.Lj4:
+        cmpq    %rdi, %rdx
+        jge     .Lj4done
+
+        movsd   (%rsi,%rdx,8), %xmm3    # A[i][j]
+        mulsd   (%rbp,%rdx,8), %xmm3    # * x[j]
+        mulsd   %xmm8, %xmm3            # * alpha
+        addsd   %xmm3, %xmm2
+
+        addq    $1, %rdx
+        jmp     .Lj4
+.Lj4done:
+        movsd   %xmm2, (%r15,%rax,8)
+
+        addq    $1, %rax
+        cmpq    %rdi, %rax
+        jl      .Li4
+
+.Lend:
+        popq    %r15
+        popq    %r14
+        popq    %r13
+        popq    %r12
+        popq    %rbx
+        popq    %rbp
+        ret
+        .size   gemver, .-gemver
+```

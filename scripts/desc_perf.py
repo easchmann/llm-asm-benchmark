@@ -467,7 +467,7 @@ def section_combined(cells):
         bk = collections.defaultdict(list)
         for c in mine:
             bk[c["kernel"]].append(c)
-        rate = lambda pred: (lambda b: 100 * sum(pred(c) for v in b.values() for c in v) / max(sum(map(len, b.values())), 1))
+        rate = lambda pred: (lambda b: 100 * sum(bool(pred(c)) for v in b.values() for c in v) / max(sum(map(len, b.values())), 1))
         first = lambda c: c["first_try"] and fast(c)
         rows.append([g, len(mine), pct(sum(c["first_try"] for c in mine), len(mine)),
                      fmt_ci(bootstrap(bk, rate(first)), "%"), pct(sum(c["passed"] for c in mine), len(mine)),

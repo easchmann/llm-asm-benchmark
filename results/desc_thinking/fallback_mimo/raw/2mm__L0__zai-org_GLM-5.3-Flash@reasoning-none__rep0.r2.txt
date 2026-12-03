@@ -1,0 +1,841 @@
+Looking at the feedback, the main bug is in the second loop: I wrote to `C` (via `%rdx`, which I used as a scratch pointer into C but then... wait, let me re-examine). Actually the problem is in the first loop: `leaq (%r14,%rsi,8), %r14` while `%r14` is used as a pointer but I only want to advance by `nj` elements, but `%rsi` is `nj` — wait, `%rsi` is `nj`, that's right. Let me re-check carefully.
+
+First loop: `Qbase = &B[j]` (which is `B[0*nj + j]`). Then `B[k,j] = B[k*nj + j]`. Next iteration needs `&B[(k+1)*nj + j]`. `leaq (%r14,%rsi,8), %r14` advances by `nj*8 = nj elements` — that's correct.
+
+Second loop: `Qcur = &C[j]`, `C[k,j] = C[k*nl + j]`. Next: `&C[(k+1)*nl + j]` → should advance by `nl` elements. I used `leaq (%rdx,%r10,8), %rdx` where `%r10 = nl`. That seems correct too.
+
+But wait — the second loop uses `%rdx` as a scratch pointer. And `%rsi` at this point? Hmm, let me look again. In the second loop outer, I use `%rsi` as `nj` (in `movq %rsi, %rax`). But `nj` should still be `%rsi`. Yes that's fine.
+
+Wait — in the second loop's inner, I wrote `leaq (%rdx,%r10,8), %rdx`. That's proper. But I don't advance `%r15` with the correct amount? I wrote `addq $8, %r15` — advances by 1 element = `tmp[i, k+1]`. That's correct.
+
+Hmm, then where is the bug... Let me look at the first loop's `tmp` write.
+
+`Pix = &tmp[i*nj + j]`. I compute `i*nj + j` in `%r12`, then `leaq (%r8, %r12, 8), %r12`. Good.
+
+Wait, actually I see the bug now. In the first loop inner: `vmovsd (%r14), %xmm7` — `%r14` is `Qbase = &B[j]`. But initially that's `&B[j]`, i.e., `B[0 + j]`. Then for `k=0`, I want `B[0, j] = B[0*nj + j] = B[j]`. Correct.
+
+But `%r14` is initialized as `leaq (%r15, %rbx, 8), %r14`. `%r15` is `B` (I set `movq 48(%rsp), %r15` — `B`). `%rbx = j`. So `%r14 = &B[j]`. Correct.
+
+Hmm, let me check `jle 1f` for exit. `testq %rax, %rax; jle 1f` — if `nk <= 0`, skip. But since sizes are ≥ 1, that's fine.
+
+Let me look more carefully... Actually! In the second loop, at the end I never actually use `%r15` but I set `Rcur = &tmp[i*nj]`. I set `movq %rbp, %r15; imulq %rsi, %r15` — good.
+
+Hmm wait, let me look at the second loop icrement — I never used `%rdx` correctly at the end of the k-loop? `leaq (%rdx,%r10,8), %rdx` — this should be after the use of `%rdx`. Yes, it's after.
+
+Let me look at the outer loop increment... `incq %rbx; cmpq %r10, %rbx; jl l2_j` — `%rbx = j`, `%r10 = nl`. Good.
+
+Hmm. Let me count movq of `movl %ecx, %r10d`. This zero-extends. But `nl` is `long` — unsigned? No, it's a `long`. For negative nl it would break, but sizes are ≥ 1 so ok. Actually wait — `movl %ecx, %r10d` on 32-bit int — for nl < 2^31 it's fine.
+
+Hmm... let me try re-reading.
+
+Actually! I see it now. `imulq %rsi, %r12` — `%rsi` is `nj`, yes. But in the first loop inner, I use `addq $8, %r13` to advance in A (correct: A[i,k+1] = A[i*nk + k+1]).
+
+Actually wait — no! `Pcur = &A[i*nk]`, but I initialize it as `imulq %r11, %r13` where `%r11 = nk`. That's `i * nk`, correct.
+
+Hmm, so where's the bug...
+
+Oh! I see. `movq %rdx, %r11` saves nk into %r11. But rdx is used... where else? Ah, in first loop I don't use rdx. OK.
+
+Wait, after the `movq %rdx, %r11`, but earlier I did `movl %ecx, %r10d` — no issue.
+
+Hmm. Let me look at `pushq` count. I pushed 6 registers, so stack args moved from 8 to 8+48 = 56. So `56(%rsp) = B`, `64(%rsp) = C`, `72(%rsp) = D`. But I read `48(%rsp) = B`, `56(%rsp) = C`, `64(%rsp) = D`. Off by 8!
+
+Let me count: at entry to `mm2` (after `call`), `%rsp` points to return address. Before the call, `%rsp` pointed to last arg pushed... Standard: at entry, `8(%rsp) = B`, `16(%rsp) = C`, `24(%rsp) = D`. After pushing 6 registers (48 bytes), offsets shift by 48: `56(%rsp) = B`, `64(%rsp) = C`, `72(%rsp) = D`.
+
+Let me recount: Before the call, rsp = X. After call, rsp = X-8. Return addr at X-8. Stack args at X, X+8, X+16. So B at 8(%rsp), C at 16(%rsp), D at 24(%rsp) at entry. After 6 pushes: B at 56(%rsp), C at 64(%rsp), D at 72(%rsp).
+
+I wrote 48/56/64 — wrong! Let me fix this.
+
+Also, I should re-check the use of `%rdx` in second loop. Initially it's `nk` but I save it. In the second loop inner I use `%rdx` as `Qcur` pointer. That's OK.
+
+But wait — in second loop outer, at each (i,j) iteration I reset `%rdx` to `&C[j]`. But `%r13` is `C`. That's fine.
+
+Actually another issue: at the start, `movq %rdx, %r11` AFTER I read `%r10 from rcx`. But `%rdx` is nk, and I don't use it elsewhere in the code... let me verify. Yes OK.
+
+Wait there's one more potential issue. In `imulq %rsi, %r12` etc., `imulq` with 64-bit `rsi` – correct. Actually `imulq %rsi, %r12` is `r12 *= rsi`. Implicit accumuland is the dest. Good.
+
+OK so the main fix is stack offsets. Let me also verify regs more carefully and just clean up. Let me rewrite.
+
+Actually let me systematize. At function entry:
+```
+rdi = ni
+rsi = nj
+rdx = nk
+rcx = nl
+xmm0 = alpha
+xmm1 = beta
+r8 = tmp
+r9 = A
+8(%rsp) = B
+16(%rsp) = C
+24(%rsp) = D
+```
+
+After 6 pushes:
+```
+56(%rsp) = B
+64(%rsp) = C
+72(%rsp) = D
+```
+
+So my offsets should be 56/64/72. Let me fix that.
+
+Also let me check the inner loop of `l1_k`, `l2_k`. If `nk = 0` (should not happen) but for test 1x1 it's `nk=1`. So the jle at the top doesn't skip.
+
+Let me write clean version.
+
+Also, since I'm using AVX features (vbroadcastsd uses `ymm15`), but I never actually use the ymm broadcasts! The alpha/beta ymm15 and ymm14 are never used. I might as well remove them to avoid needing AVX. But `vmulsd`/`vmovsd`/`vaddsd`/`vmovsd` with xmm (0F-opcodes) is fine. Actually `vpxor %xmm2, %xmm2, %xmm2` requires AVX (VEX prefix). Let me just use `xorpd` instead or `vpxor`. Actually `vpxor` with 3-operand VEX is fine.
+
+Hmm, but wait: `vmovsd` with VEX prefix, `vmulsd` — these require AVX too. Let me just use SSE2 forms.
+
+Actually wait, the spec says "You may use SSE2, AVX and AVX2". So AVX is allowed. But my vbroadcastsd isn't used – fine.
+
+Let me write clean SSE2 code without needing AVX instructions that don't add value.
+
+Actually, let me consider making use of vectorization. Since the inner loop is essentially a dot product, we could vectorize multiplicatively. But if correctness is the issue, let me first fix that.
+
+Actually let me think about performance. Sizes could be nontrivial. Let me try vectorizing at least the inner loops:
+
+For loop 1's inner k-loop: A row is contiguous, B column is strided by nj. So vectorizing A is possible with broadcast from B. Actually:
+- acc += A[i]*B[j] where A[i,k] moves linearly and B[k,nj+j] with stride nj.
+
+We can use `vmovupd` on A (3-4 elements) and broadcast B[k] each iteration. That's slower than scalar, actually. Simpler approach: dllmvm into ymm accumulators.
+
+Better: change loop order to make B row-major read. But we need `tmp[i,j]` at end.
+
+For now, correctness first. Let me write scalar with SSE2 and one optimization — use vectorized k-loop only when it fits.
+
+Actually to be safe and pass tests, let me just write correct scalar code carefully, use SSE2.
+
+```asm
+	.file	"mm2.S"
+	.text
+	.globl	mm2
+	.type	mm2, @function
+mm2:
+	# push callee-saved
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+
+	# Constants
+	# rdi = ni
+	# rsi = nj
+	# rdx = nk
+	# rcx = nl
+	# xmm0 = alpha
+	# xmm1 = beta
+	# r8 = tmp
+	# r9 = A
+	# 56(%rsp) = B
+	# 64(%rsp) = C
+	# 72(%rsp) = D
+
+	movq	%rdx, %r10		# r10 = nk
+	movq	%rcx, %r11		# r11 = nl
+
+	# --- Loop 1: tmp[i,j] = alpha * sum_k A[i,k]*B[k,j] ---
+	xorq	%rbp, %rbp		# i
+1:
+	xorq	%rbx, %rbx		# j
+2:
+	# Pix = &tmp[i*nj + j]
+	movq	%rbp, %r12
+	imulq	%rsi, %r12
+	addq	%rbx, %r12
+	leaq	(%r8, %r12, 8), %r12
+
+	# Pcur = &A[i*nk]
+	movq	%rbp, %r13
+	imulq	%r10, %r13
+	leaq	(%r9, %r13, 8), %r13
+
+	# Qbase = &B[j]
+	movq	56(%rsp), %r15		# r15 = B
+	leaq	(%r15, %rbx, 8), %r14
+
+	# acc
+	pxor	%xmm3, %xmm3
+	xorq	%rax, %rax		# k
+	testq	%r10, %r10
+	jle	4f
+3:
+	movsd	(%r13), %xmm6		# A[i,k]
+	movsd	(%r14), %xmm7		# B[k,j]
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm3
+	addq	$8, %r13
+	leaq	(%r14, %rsi, 8), %r14
+	incq	%rax
+	cmpq	%r10, %rax
+	jl	3b
+4:
+	mulsd	%xmm0, %xmm3
+	movsd	%xmm3, (%r12)
+
+	incq	%rbx
+	cmpq	%rsi, %rbx
+	jl	2b
+
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	1b
+
+	# --- Loop 2 ---
+	movq	72(%rsp), %r15		# r15 = D
+	movq	64(%rsp), %r12		# r12 = C
+	xorq	%rbp, %rbp
+5:
+	xorq	%rbx, %rbx
+6:
+	movq	%rbp, %r13
+	imulq	%r11, %r13
+	addq	%rbx, %r13
+	leaq	(%r15, %r13, 8), %r13	# Did
+
+	movsd	(%r13), %xmm4
+	mulsd	%xmm1, %xmm4
+
+	# Qcur = &C[j]
+	leaq	(%r12, %rbx, 8), %r14
+
+	# Rcur = &tmp[i*nj]
+	movq	%rbp, %rax
+	imulq	%rsi, %rax
+	leaq	(%r8, %rax, 8), %rax
+
+	xorq	%rdx, %rdx		# k=0
+	testq	%rsi, %rsi
+	jle	8f
+7:
+	movsd	(%rax), %xmm5
+	movsd	(%r14), %xmm6
+	mulsd	%xmm5, %xmm6
+	addsd	%xmm6, %xmm4
+	addq	$8, %rax
+	leaq	(%r14, %r11, 8), %r14
+	incq	%rdx
+	cmpq	%rsi, %rdx
+	jl	7b
+8:
+	movsd	%xmm4, (%r13)
+
+	incq	%rbx
+	cmpq	%r11, %rbx
+	jl	6b
+
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	5b
+
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+```
+
+Let me double check the stack offsets:
+At entry (`call` pushes return address), `%rsp` = X - 8 where X = caller's rsp before call. B is at X, C at X+8, D at X+16. So relative to entry rsp: B at 8(%rsp_entry), C at 16(%rsp_entry), D at 24(%rsp_entry).
+
+After 6 pushes (48 bytes), entry_rsp = entry_rsp_after + 48. So B at 8 + 48 = 56(%rsp_now). Yes.
+
+But WAIT — I need to double check the System V ABI stack layout for function arguments. When a caller passes more than 6 integer args and/or more args than fit in registers, the first stack arg (in position 7 integer-or-sse `long` args order) is placed on stack, encoded in the order the args appear. For `mm2(long ni, long nj, long nk, long nl, double alpha, double beta, double *tmp, const double *A, const double *B, const double *C, double *D)`:
+
+Integer/class args in order:
+1. ni (rdi)
+2. nj (rsi)
+3. nk (rdx)
+4. nl (rcx)
+5. alpha (xmm0) — SSE arg
+6. beta (xmm1) — SSE arg
+7. tmp (r8) — integer arg
+8. A (r9) — integer arg
+9. B — stack
+10. C — stack
+11. D — stack
+
+OK. So arguments 9, 10, 11 are B, C, D on stack. Per ABI, when a stack slot is used for an INTEGER argument and the argument is 8 bytes, it's at `8(%rsp_entry)`, `16(%rsp_entry)`, `24(%rsp_entry)`. Yes.
+
+Great, so my fix is correct.
+
+Now let me also double-check some edge cases and check correctness.
+
+For 1x1x1x1: ni=nj=nk=nl=1.
+
+Loop 1:
+- i=0, j=0
+- Pix = tmp + 0
+- Pcur = A + 0
+- Qbase = B + 0
+- acc = A[0,0]*B[0,0]
+- tmp[0] = acc * alpha
+✓
+
+Loop 2:
+- i=0, j=0
+- Did = D + 0
+- D *= beta
+- Qcur = C + 0
+- Rcur = tmp + 0
+- D += tmp[0]*C[0,0]
+✓
+
+Looks correct.
+
+Let me also verify sizes 3x5x7x4:
+- ni=3, nj=5, nk=7, nl=4
+- A is 3x7, B is 7x5, C is 5x4, D is 3x4, tmp is 3x5
+
+Loop 1 (i=0, j=0):
+- Pix = tmp + 0 = tmp[0,0]
+- Pcur = A + 0 = A[0,0]
+- Qbase = B + 0 = B[0,0]
+- k loop, k=0..6:
+  - k=0: A[0], B[0], acc = A[0,0]*B[0,0]
+  - after: Pcur = A+8 = A[0,1], Qbase = B+5*8 = B[1,0]
+  - k=1: A[0,1]*B[1,0], acc accumulates
+  - ...
+  - k=6: A[0,6]*B[6,0]
+- tmp[0,0] = acc * alpha ✓
+
+Loop 2 (i=0, j=0):
+- Did = D + 0
+- D *= beta
+- Qcur = C + 0 = C[0,0]
+- Rcur = tmp + 0 = tmp[0,0]
+- k=0..4:
+  - k=0: tmp[0,0]*C[0,0], Rcur = tmp+8 = tmp[0,1], Qcur = C + 4*8 = C[1,0]
+  - 
+- D += sum ✓
+
+OK. Now let me also consider: `imulq %rsi, %r12` is verbatim AT&T: `r12 *rsi → r12`. But wait — the AT&T `imulq %rsi, %r12` is actually Semantic: `r12 = r12 * rsi`. Yes, dest *= src.
+
+Alright, let me also think about potential issues with `%rdx` initialization. I initially set `rdx = nk` (from the caller) — but in the k-loop of loop 1, I don't use rdx. In loop 2 k-loop, I use rdx as counter and initialize via `xorq %rdx, %rdx`. Fine.
+
+Let me finalize and provide clean code. Also let me add some simple vectorization... actually, let me just do correctness first and possibly optimize inner loops slightly.
+
+Hmm, but if I want speed, I should vectorize. Let me try a hint: the second inner loop does a dot product between tmp[i,:] (contiguous) and C[:,j] (strided). We could vectorize the tmp row with a broadcast. But the more impactful optimization is chunking over j.
+
+Since we just need to fix the crash, let me submit clean scalar SSE2 code but with the address offsets fixed.
+
+Actually let me also be careful: `pxor %xmm3, %xmm3` vs `vpxor`. SSE2 `pxor` works. Good.
+
+Let me write the final code:
+
+```asm
+	.file	"mm2.S"
+	.text
+	.globl	mm2
+	.type	mm2, @function
+mm2:
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+
+	# rdi = ni, rsi = nj, rdx = nk, rcx = nl
+	# xmm0 = alpha, xmm1 = beta
+	# r8 = tmp, r9 = A
+	# 56(%rsp) = B, 64(%rsp) = C, 72(%rsp) = D
+
+	movq	%rdx, %r10		# r10 = nk
+	movq	%rcx, %r11		# r11 = nl
+
+	# =============================== Phase 1 ===============================
+	# tmp[i,j] = alpha * sum_k A[i,k] * B[k,j]
+	xorq	%rbp, %rbp		# i
+.L1:
+	xorq	%rbx, %rbx		# j
+.L2:
+	# Pix = &tmp[i*nj + j]
+	movq	%rbp, %r12
+	imulq	%rsi, %r12
+	addq	%rbx, %r12
+	leaq	(%r8, %r12, 8), %r12	# Pix
+
+	# Pcur = &A[i*nk + 0]
+	movq	%rbp, %r13
+	imulq	%r10, %r13
+	leaq	(%r9, %r13, 8), %r13	# Pcur
+
+	# Qcur = &B[0*nj + j] = &B[j]
+	movq	56(%rsp), %r14		# B
+	leaq	(%r14, %rbx, 8), %r15	# Qcur
+
+	pxor	%xmm3, %xmm3		# acc = 0
+	xorq	%rax, %rax		# k = 0
+	testq	%r10, %r10
+	jle	.L1done
+.L1k:
+	movsd	(%r13), %xmm6		# A[i,k]
+	movsd	(%r15), %xmm7		# B[k,j]
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm3
+	addq	$8, %r13		# Pcur -> A[i,k+1]
+	leaq	(%r15, %rsi, 8), %r15	# Qcur -> B[k+1,j]
+	incq	%rax
+	cmpq	%r10, %rax
+	jl	.L1k
+.L1done:
+	mulsd	%xmm0, %xmm3		# * alpha
+	movsd	%xmm3, (%r12)
+
+	incq	%rbx
+	cmpq	%rsi, %rbx
+	jl	.L2
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	.L1
+
+	# =============================== Phase 2 ===============================
+	# D[i,j] = beta * D[i,j] + sum_k tmp[i,k] * C[k,j]
+	movq	72(%rsp), %r14		# D
+	movq	64(%rsp), %r15		# C
+	xorq	%rbp, %rbp		# i
+.L3:
+	xorq	%rbx, %rbx		# j
+.L4:
+	# Did = &D[i*nl + j]
+	movq	%rbp, %r12
+	imulq	%r11, %r12
+	addq	%rbx, %r12
+	leaq	(%r14, %r12, 8), %r12	# Did
+
+	movsd	(%r12), %xmm4
+	mulsd	%xmm1, %xmm4		# *= beta
+
+	# Qcur = &C[0*nl + j] = &C[j]
+	leaq	(%r15, %rbx, 8), %r13	# Qcur
+
+	# Rcur = &tmp[i*nj + 0]
+	movq	%rbp, %rax
+	imulq	%rsi, %rax
+	leaq	(%r8, %rax, 8), %r9	# Rcur  (r9 no longer needed)
+
+	xorq	%rdx, %rdx		# k = 0
+	testq	%rsi, %rsi
+	jle	.L2done
+.L3k:
+	movsd	(%r9), %xmm6
+	movsd	(%r13), %xmm7
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm4
+	addq	$8, %r9		# Rcur -> tmp[i,k+1]
+	leaq	(%r13, %r11, 8), %r13	# Qcur -> C[k+1,j]
+	incq	%rdx
+	cmpq	%rsi, %rdx
+	jl	.L3k
+.L2done:
+	movsd	%xmm4, (%r12)
+
+	incq	%rbx
+	cmpq	%r11, %rbx
+	jl	.L4
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	.L3
+
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+```
+
+Wait, I use `%r9` as Rcur in phase 2. But `%r9` held `A` initially. In phase 1, I used `%r9` as `A` pointer. In phase 2, I don't need A anymore. So reuse `%r9` as scratch for Rcur. Fine.
+
+But careful — in `%r15` I store `Qcur` (B pointer) in phase 1, then `C` in phase 2. Let me re-verify.
+
+Phase 1: I put `r14 = B` (from stack) and `r15 = Qcur`. Wait I named `Qcur` = `%r15`. Let me redo more clearly.
+
+Actually in phase 1:
+- After loading B from stack into `%r14`, I set `%r15 = &B[j]`. Then in the inner k-loop, `%r15` advances. But `%r14` also holds B — that's not updated. Fine since we only read B through `%r15`.
+
+Phase 2: I set `r14 = D`, `r15 = C`. And I use `r15` before restructuring. Actually I use `lea (%r15, %rbx, 8), %r13` (Qcur), `r15` is C pointer. Good.
+
+Then `r12 = Did`, `r13 = Qcur`, `r9 = Rcur`, `rdx = k counter`. `r14 = D`. Fine.
+
+Now, is `r12` correctly computed? `Did = D[i*nl + j]` where `r14 = D` (base), `r12 = i*nl + j`, then `lea (%r14, %r12, 8), %r12`. Good.
+
+Rcur = tmp + (i*nj)*8. `r9 = tmp + i*nj*8`. Good.
+
+Qcur = C + j*8. `r13 = C + j*8`. Good.
+
+For `k` in 0..nj-1:
+- `tmp[i,k]` at `Rcur + 0`, advances by 8 each k
+- `C[k,j]` at `Qcur + 0`, advances by `nl*8` each k
+
+Good.
+
+Wait, in my code above I wrote label `L3k` but it's inside `L4`. Let me relabel to be safe: outer i = `L3`, outer j = `L4`, inner k = `L5`, done = `L6`. Let me use `.L3` `.L4` `.L5` `.L6`.
+
+Actually also note: the label naming `.L1done` and `.L2done` in my earlier draft — `.L2` was a different loop label, so these could conflict. Let me rename carefully.
+
+Let me write out final clean version:
+
+```asm
+	.file	"mm2.S"
+	.text
+	.globl	mm2
+	.type	mm2, @function
+mm2:
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+
+	# SysV Args at entry:
+	#   rdi=ni  rsi=nj  rdx=nk  rcx=nl
+	#   xmm0=alpha  xmm1=beta
+	#   r8=tmp  r9=A
+	#   8(%rsp_entry)=B  16(%rsp_entry)=C  24(%rsp_entry)=D
+	# After 6 pushes: 56(%rsp)=B  64(%rsp)=C  72(%rsp)=D
+
+	movq	%rdx, %r10	# r10 = nk
+	movq	%rcx, %r11	# r11 = nl
+
+	# ---------- Phase 1 ----------
+	xorq	%rbp, %rbp	# i = 0
+.L1:
+	xorq	%rbx, %rbx	# j = 0
+.L2:
+	movq	%rbp, %r12
+	imulq	%rsi, %r12	# i*nj
+	addq	%rbx, %r12	# i*nj + j
+	leaq	(%r8, %r12, 8), %r12	# Pix
+
+	movq	%rbp, %r13
+	imulq	%r10, %r13	# i*nk
+	leaq	(%r9, %r13, 8), %r13	# Pcur = &A[i,0]
+
+	movq	56(%rsp), %r14		# B
+	leaq	(%r14, %rbx, 8), %r15	# Qcur = &B[0,j]
+
+	pxor	%xmm3, %xmm3
+	xorq	%rax, %rax
+	testq	%r10, %r10
+	jle	.L3
+.L2K:
+	movsd	(%r13), %xmm6
+	movsd	(%r15), %xmm7
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm3
+	addq	$8, %r13
+	leaq	(%r15, %rsi, 8), %r15
+	incq	%rax
+	cmpq	%r10, %rax
+	jl	.L2K
+.L3:
+	mulsd	%xmm0, %xmm3
+	movsd	%xmm3, (%r12)
+
+	incq	%rbx
+	cmpq	%rsi, %rbx
+	jl	.L2
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	.L1
+
+	# ---------- Phase 2 ----------
+	movq	72(%rsp), %r14		# D
+	movq	64(%rsp), %r15		# C
+	xorq	%rbp, %rbp
+.L4:
+	xorq	%rbx, %rbx
+.L5:
+	movq	%rbp, %r12
+	imulq	%r11, %r12
+	addq	%rbx, %r12
+	leaq	(%r14, %r12, 8), %r12	# Did
+
+	movsd	(%r12), %xmm4
+	mulsd	%xmm1, %xmm4
+
+	leaq	(%r15, %rbx, 8), %r13	# Qcur = &C[0,j]
+
+	movq	%rbp, %rax
+	imulq	%rsi, %rax
+	leaq	(%r8, %rax, 8), %r9	# Rcur = &tmp[i,0]
+
+	xorq	%rdx, %rdx
+	testq	%rsi, %rsi
+	jle	.L6
+.L5K:
+	movsd	(%r9), %xmm6
+	movsd	(%r13), %xmm7
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm4
+	addq	$8, %r9
+	leaq	(%r13, %r11, 8), %r13
+	incq	%rdx
+	cmpq	%rsi, %rdx
+	jl	.L5K
+.L6:
+	movsd	%xmm4, (%r12)
+
+	incq	%rbx
+	cmpq	%r11, %rbx
+	jl	.L5
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	.L4
+
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+```
+
+Let me review once more. `%r9` is used as Rcur in phase 2. In phase 1, `%r9` = A (executed many times, but reused after phase 1). OK.
+
+One concern: `movq %rsi, %rax` — no wait, I don't use that. Actually in phase 2 inner k-loop, I use `%rdx` as counter starting at 0. But `%rdx` is initialized to `nk` by the caller! But I already saved to `%r10`. Fine.
+
+But wait — for `testq %rsi, %rsi; jle .L6`. But I set `%rdx` via `xorq %rdx, %rdx` BEFORE the test. Hmm, actually I want `%rdx = 0` and iterate while `%rdx < nj`. Let me use `%rdx = 0`, cmp against `%rsi` (nj). Fine.
+
+Actually careful — I put `xorq %rdx, %rdx` and then test `%rsi` for nj > 0. If nj > 0, step into loop. Then increment `%rdx` and compare. Good.
+
+Let me also double-check `imulq %rsi, %r12` with `%r12 = %rbp` initially. Baseline — `r12 = rbp * rsi` = `i * nj`. Good.
+
+Now let me trace the code for one test case to make sure:
+
+Test 1x1x1x1:
+Phase 1:
+- i=0, j=0
+- Pix = &tmp[0*1+0] = &tmp[0]
+- Pcur = &A[0*1+0] = &A[0]
+- Qcur = &B[0*1+0] = &B[0]
+- Loop k (k=0 to nk-1=0):
+  - xmm6 = A[0], xmm7 = B[0]
+  - xmm7 = A[0]*B[0], xmm3 += xmm7
+  - Pcur += 8, Qcur += 8
+  - rax = 1, cmp with r10 = nk = 1, jl - false
+- xmm3 *= alpha
+- tmp[0] = xmm3 ✓
+
+Phase 2:
+- D = ... , C = ...
+- i=0, j=0
+- Did = &D[0*1+0]
+- D[0] *= beta
+- Qcur = &C[0]
+- Rcur = &tmp[0]
+- Loop k (k=0 to nj-1=0):
+  - xmm6 = tmp[0], xmm7 = C[0]
+  - xmm7 = tmp[0]*C[0], xmm4 += xmm7
+  - Rcur += 8, Qcur += 8*nl = 8
+  - rdx = 1, cmp with rsi = 1, jl - false
+- D[0] = xmm4 ✓
+
+Good.
+
+Now let me also think about whether there's an issue with `.type` and `%rip`-relative memory — no, we use base+index.
+
+Also the `.size` and `@function` — I can add `\.size mm2, .-mm2` but not strictly required.
+
+Let me finalize.
+
+Actually hmm, I want to double check semantics of `imulq %rsi, %r12`. AT&T syntax `imulq src, dst` is `dst = dst * src`. But actually, for the two-operand form, AT&T is `imulq source, destination`. And ref: `imulq %rsi, %r12` computes `r12 = r12 * rsi`. Ok that's what I want.
+
+Hmm — but is the arg order `imulq src, dst` really that way in AT&T? Yes, `imulq %rsi, %r12` produces the Intel `imul r12, rsi` which in AT&T as `imulq %rsi, %r12` means: `%r12 <<= %rsi`... no actually `imul %rax, %rbx` in AT&T is `rbx = rbx * rax`. So `imulq %rsi, %r12` = `r12 = r12 * rsi`. Good.
+
+Alright.
+
+Actually wait, before finalizing let me look at the earlier code one more time to make sure I understand the bug. Let me count pushes in the original:
+```
+pushq %rbx
+pushq %rbp
+pushq %r12
+pushq %r13
+pushq %r14
+pushq %r15
+```
+That's 6 pushes = 48 bytes. After that, `%rsp = entry_rsp - 48`. Original code then read `48(%rsp), 56(%rsp), 64(%rsp)`. Those map to `0(%rsp_entry), 8(%rsp_entry), 16(%rsp_entry)`.
+
+But B is at `8(%rsp_entry)`, C at `16(%rsp_entry)`, D at `24(%rsp_entry)`. So original read `1(%rsp_entry-8) — no wait, the original read `48(%rsp)` = `0(%rsp_entry)`. That's the return address! And `56(%rsp) = 8(%rsp_entry) = B`, `64(%rsp) = 16(%rsp_entry) = C`. So it was off by 8: it used B = return-address, C = B, D = C. Hence the crashes and D being written to wrong place.
+
+Great, so my fix is right. Let me just make sure my new offsets are correct: 56 = B, 64 = C, 72 = D. Yes.
+
+Let me finalize. Oh wait — but I can also double check: some students/standards say the stack args are at `8(%rsp_entry)` etc. Let me re-verify once more:
+
+At `call mm2`, the caller's stack (just before `call`) is:
+```
+[caller_rsp + 0]  = D      (top of stack, most recent push)
+[caller_rsp + 8]  = C
+[caller_rsp + 16] = B
+...
+```
+Actually with SysV, args are pushed right-to-left, so last arg is at lowest address = B pushed first (right-to-left pushes last arg first? No — right-to-left order means we push from rightmost: D first, then C, then B; so B ends up on top of stack = lowest address). Then `call` pushes return address.
+
+So after call:
+```
+[callee_rsp + 0]  = return address
+[callee_rsp + 8]  = B
+[callee_rsp + 16] = C
+[callee_rsp + 24] = D
+```
+
+Yes, my fix is correct.
+
+Now, I said B is at `8(%rsp_entry)` — matches my new offset `56(%rsp_after_6_pushes) = 56 = 8 + 48`. Correct.
+
+Alright, finalizing.
+
+Actually hold on — one more sanity check. In the SysV x86-64 calling convention, more than 6 integer-or-SSE combined args get placed on stack. But actually the rule is more nuanced: INTEGER class args go to `%rdi %rsi %rdx %rcx %r8 %r9` and SSE go to `%xmm0`–`%xmm7`. Arguments count independently. So:
+- ni (INTEGER), nj (INTEGER), nk (INTEGER), nl (INTEGER), alpha (SSE), beta (SSE), tmp (INTEGER), A (INTEGER), B (INTEGER), C (INTEGER), D (INTEGER).
+
+INTEGER: ni(%rdi), nj(%rsi), nk(%rdx), nl(%rcx), tmp(%r8), A(%r9). 6 register args used. B, C, D go to stack.
+
+SSE: alpha(%xmm0), beta(%xmm1). No stack SSE.
+
+Stack args in order: B, C, D at rsp+8, rsp+16, rsp+24 (from callee's perspective after call).
+
+Yes.
+
+One more check on the ABI: "If X87UP != 0, аргумент (vararg area) и MEMORY classes are passed on the stack." Also stack slots are 8-byte aligned. Since args here are all 8 bytes, each takes 8 bytes. Good.
+
+OK finalizing code.
+
+Let me also add `.p2align` or unnecessary details. Not needed.
+
+Let me output the code.Looking at the feedback, the main bug is the stack-argument offsets. After 6 pushes (48 bytes), the original entry offsets `8/16/24` become `56/64/72`, but the code read `48/56/64` — so `B` was read as the return address, `C` as `B`, and `D` as `C`. That's why `C` was modified and `D` was written to the wrong place (out-of-bounds write to `D`/`C`).
+
+Here is the fixed version:
+
+```asm
+	.file	"mm2.S"
+	.text
+	.globl	mm2
+	.type	mm2, @function
+mm2:
+	# Callee-saved registers
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+
+	# SysV at entry:
+	#   rdi = ni   rsi = nj   rdx = nk   rcx = nl
+	#   xmm0 = alpha  xmm1 = beta
+	#   r8 = tmp   r9 = A
+	#   8(%rsp_entry) = B,  16(%rsp_entry) = C,  24(%rsp_entry) = D
+	# After 6 pushes (48 bytes): 56(%rsp) = B, 64(%rsp) = C, 72(%rsp) = D
+
+	movq	%rdx, %r10		# r10 = nk
+	movq	%rcx, %r11		# r11 = nl
+
+	# ---------------- Phase 1 ----------------
+	# tmp[i,j] = alpha * sum_k A[i,k] * B[k,j]
+	xorq	%rbp, %rbp		# i = 0
+.L1:
+	xorq	%rbx, %rbx		# j = 0
+.L2:
+	movq	%rbp, %r12
+	imulq	%rsi, %r12		# i * nj
+	addq	%rbx, %r12		# i*nj + j
+	leaq	(%r8, %r12, 8), %r12	# Pix = &tmp[i,j]
+
+	movq	%rbp, %r13
+	imulq	%r10, %r13		# i * nk
+	leaq	(%r9, %r13, 8), %r13	# Pcur = &A[i,0]
+
+	movq	56(%rsp), %r14		# r14 = B
+	leaq	(%r14, %rbx, 8), %r15	# Qcur = &B[0,j]
+
+	pxor	%xmm3, %xmm3		# acc = 0
+	xorq	%rax, %rax		# k = 0
+	testq	%r10, %r10
+	jle	.L3
+.L2K:
+	movsd	(%r13), %xmm6		# A[i,k]
+	movsd	(%r15), %xmm7		# B[k,j]
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm3
+	addq	$8, %r13		# -> A[i,k+1]
+	leaq	(%r15, %rsi, 8), %r15	# -> B[k+1,j]
+	incq	%rax
+	cmpq	%r10, %rax
+	jl	.L2K
+.L3:
+	mulsd	%xmm0, %xmm3		# * alpha
+	movsd	%xmm3, (%r12)
+
+	incq	%rbx
+	cmpq	%rsi, %rbx
+	jl	.L2
+
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	.L1
+
+	# ---------------- Phase 2 ----------------
+	# D[i,j] = beta * D[i,j] + sum_k tmp[i,k] * C[k,j]
+	movq	72(%rsp), %r14		# r14 = D
+	movq	64(%rsp), %r15		# r15 = C
+	xorq	%rbp, %rbp		# i = 0
+.L4:
+	xorq	%rbx, %rbx		# j = 0
+.L5:
+	movq	%rbp, %r12
+	imulq	%r11, %r12		# i * nl
+	addq	%rbx, %r12		# i*nl + j
+	leaq	(%r14, %r12, 8), %r12	# Did = &D[i,j]
+
+	movsd	(%r12), %xmm4
+	mulsd	%xmm1, %xmm4		# *= beta
+
+	leaq	(%r15, %rbx, 8), %r13	# Qcur = &C[0,j]
+
+	movq	%rbp, %rax
+	imulq	%rsi, %rax		# i * nj
+	leaq	(%r8, %rax, 8), %r9	# Rcur = &tmp[i,0]  (r9 reused as scratch)
+
+	xorq	%rdx, %rdx		# k = 0
+	testq	%rsi, %rsi
+	jle	.L6
+.L5K:
+	movsd	(%r9), %xmm6		# tmp[i,k]
+	movsd	(%r13), %xmm7		# C[k,j]
+	mulsd	%xmm6, %xmm7
+	addsd	%xmm7, %xmm4
+	addq	$8, %r9			# -> tmp[i,k+1]
+	leaq	(%r13, %r11, 8), %r13	# -> C[k+1,j]
+	incq	%rdx
+	cmpq	%rsi, %rdx
+	jl	.L5K
+.L6:
+	movsd	%xmm4, (%r12)
+
+	incq	%rbx
+	cmpq	%r11, %rbx
+	jl	.L5
+
+	incq	%rbp
+	cmpq	%rdi, %rbp
+	jl	.L4
+
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+	.size	mm2, .-mm2
+```

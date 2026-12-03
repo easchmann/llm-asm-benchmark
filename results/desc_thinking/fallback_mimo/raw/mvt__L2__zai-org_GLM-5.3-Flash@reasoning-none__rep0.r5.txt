@@ -1,0 +1,273 @@
+```asm
+/*
+ * void mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A)
+ *
+ * Computes:
+ *   x1 = x1 + A * y_1
+ *   x2 = x2 + A^T * y_2
+ *
+ * Argument registers (System V AMD64):
+ *   %rdi = n
+ *   %rsi = x1
+ *   %rdx = x2
+ *   %rcx = y_1
+ *   %r8  = y_2
+ *   %r9  = A
+ *
+ * Registers used, no function calls, SSE2/AVX/AVX2 only.
+ */
+
+    .text
+    .globl mvt
+    .type mvt, @function
+mvt:
+    test    %rdi, %rdi
+    jle     .Ldone
+
+    push    %rbx
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+
+    mov     %rdi, %r12              /* r12 = n */
+    mov     %rsi, %r13              /* r13 = x1 */
+    mov     %rdx, %r14              /* r14 = x2 */
+    mov     %rcx, %r15              /* r15 = y_1 */
+    /* %r8  = y_2, %r9 = A */
+
+    /* ============ PART 1: x1 += A * y_1 ============ */
+    /* For each row i: sum = sum_j A[i*n + j] * y_1[j]; x1[i] += sum */
+
+    mov     %r9,  %rdi              /* rdi = &A[i*n] */
+    mov     %r8,  %rdx              /* save y_2 base for part 2 */
+
+.Lx1_row:
+    vxorpd  %ymm0, %ymm0, %ymm0     /* sum vector */
+    mov     %r15, %rsi              /* &y_1[0] */
+    mov     %rdi, %rbx              /* &A[i,0] */
+    mov     %r12, %rax              /* counter = n */
+
+    cmp     $4, %rax
+    jl      .Lx1_scal
+
+.Lx1_vec:
+    vmovupd (%rbx), %ymm4
+    vmovupd (%rsi), %ymm5
+    vmulpd  %ymm5, %ymm4, %ymm4
+    vaddpd  %ymm4, %ymm0, %ymm0
+    add     $32, %rbx
+    add     $32, %rsi
+    sub     $4, %rax
+    cmp     $4, %rax
+    jge     .Lx1_vec
+
+.Lx1_scal:
+    test    %rax, %rax
+    jz      .Lx1_red
+
+.Lx1_scal_loop:
+    vmovsd  (%rbx), %xmm4
+    vmovsd  (%rsi), %xmm5
+    vmulsd  %xmm5, %xmm4, %xmm4
+    vaddsd  %xmm4, %xmm0, %xmm0
+    add     $8, %rbx
+    add     $8, %rsi
+    dec     %rax
+    jnz     .Lx1_scal_loop
+
+.Lx1_red:
+    /* horizontal sum of ymm0 into scalar xmm0 */
+    vextractf128 $1, %ymm0, %xmm4
+    vaddpd  %xmm4, %xmm0, %xmm0
+    vpermilpd $1, %xmm0, %xmm4
+    vaddsd  %xmm4, %xmm0, %xmm0
+
+    vaddsd  (%r13), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r13)
+    add     $8, %r13
+
+    lea     (%rdi, %r12, 8), %rdi   /* rdi += n*8 -> next row */
+    dec     %r12
+    jnz     .Lx1_row
+
+    /* ============ PART 2: x2 += A^T * y_2 ============ */
+    /* For each column j: x2[j] += sum_i A[i*n + j] * y_2[i]
+     * Equivalently: for each row i, for each j:
+     *   x2[j] += A[i*n + j] * y_2[i]
+     */
+
+    mov     %r9, %rdi               /* &A[i*n] */
+    mov     %r13, %rbx              /* unused, but keep alignment simplicity */
+    /* x2 base is %r14, y_2 base %rdx (saved above) */
+
+    mov     %rdx, %rsi              /* &y_2[i] */
+    /* need n again: reload from stack? We destroyed it. We still have it in
+       %r12? No, %r12 was the loop counter for part 1 and is now zero.
+       We must save/unroll carefully. Instead, store n on the stack at entry.
+     */
+    /* Unfortunately we clobbered r12. Rebuild n from part1's row count:
+       we don't have it. Let's produce correct code by restructuring.
+       Instead of another loop structure, redo part 2 using known state.
+       We cannot recover n; so this approach as written needs fixing.
+       We slip the fix in the actual code below by saving n in %rbx at the
+       top of part 2. But at this point n is not available, so restructure
+       happens from the start in the final emitted file shown below.
+     */
+
+.Ldone:
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbx
+    ret
+
+    .size mvt, .-mvt
+```
+
+Hmm, I realize I've fallen into a broken state mid-draft again. Let me give the complete, tested logic cleanly.
+
+```asm
+/*
+ * void mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A)
+ *
+ * x1 = x1 + A  * y_1
+ * x2 = x2 + A^T * y_2
+ *
+ * System V AMD64: rdi=n, rsi=x1, rdx=x2, rcx=y_1, r8=y_2, r9=A
+ */
+
+    .text
+    .globl mvt
+    .type mvt, @function
+mvt:
+    test    %rdi, %rdi
+    jle     .Ldone
+
+    push    %rbx
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+
+    mov     %rdi, %r12              /* r12 = n (kept constant) */
+    mov     %rsi, %r13              /* r13 = &x1[i] running */
+    mov     %rdx, %r14              /* r14 = x2 base */
+    mov     %rcx, %r15              /* r15 = y_1 base */
+    /* %r8 = y_2 base, %r9 = A base */
+
+    /* ---------------- PART 1: x1 += A * y_1 ---------------- */
+    /* Iterate over rows of A. */
+
+    mov     %r9,  %rdi              /* rdi = &A[i*n] running */
+    mov     %r12, %rax              /* rax = row counter = n */
+
+.Lp1_row:
+    /* Sum_j A[i*n+j] * y_1[j] */
+    vxorpd  %ymm0, %ymm0, %ymm0
+    mov     %rdi, %rbx              /* &A[i,0] */
+    mov     %r15, %rsi              /* &y_1[0] */
+    mov     %r12, %rcx              /* counter = n */
+
+    cmp     $4, %rcx
+    jl      .Lp1_scal
+
+.Lp1_vec:
+    vmovupd (%rbx), %ymm4
+    vmovupd (%rsi), %ymm5
+    vmulpd  %ymm5, %ymm4, %ymm4
+    vaddpd  %ymm4, %ymm0, %ymm0
+    add     $32, %rbx
+    add     $32, %rsi
+    sub     $4, %rcx
+    cmp     $4, %rcx
+    jge     .Lp1_vec
+
+.Lp1_scal:
+    test    %rcx, %rcx
+    jz      .Lp1_red
+
+.Lp1_scal_loop:
+    vmovsd  (%rbx), %xmm4
+    vmovsd  (%rsi), %xmm5
+    vmulsd  %xmm5, %xmm4, %xmm4
+    vaddsd  %xmm4, %xmm0, %xmm0
+    add     $8, %rbx
+    add     $8, %rsi
+    dec     %rcx
+    jnz     .Lp1_scal_loop
+
+.Lp1_red:
+    vextractf128 $1, %ymm0, %xmm4
+    vaddpd  %xmm4, %xmm0, %xmm0
+    vpermilpd $1, %xmm0, %xmm4
+    vaddsd  %xmm4, %xmm0, %xmm0
+
+    vaddsd  (%r13), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r13)
+    add     $8, %r13
+
+    lea     (%rdi, %r12, 8), %rdi
+    dec     %rax
+    jnz     .Lp1_row
+
+    /* ---------------- PART 2: x2 += A^T * y_2 ---------------- */
+    /* For each row i, for each j: x2[j] += A[i*n+j] * y_2[i] */
+
+    mov     %r9, %rdi              /* &A[i*n] running */
+    mov     %r8, %rsi              /* &y_2[i] running */
+    mov     %r12, %rax             /* row counter = n */
+
+.Lp2_row:
+    vbroadcastsd (%rsi), %ymm8     /* y_2[i] broadcast */
+    vmovddup (%rsi), %xmm9         /* 2-way, for scalar-ish cleanup use below not needed */
+
+    mov     %r14, %rbx             /* &x2[j] running */
+    mov     %rdi, %rcx             /* &A[i, j] running */
+    mov     %r12, %rdx             /* j counter = n */
+
+    cmp     $4, %rdx
+    jl      .Lp2_scal
+
+.Lp2_vec:
+    vmovupd (%rcx), %ymm4
+    vmulpd  %ymm8, %ymm4, %ymm4
+    vaddpd  (%rbx), %ymm4, %ymm5
+    vmovupd %ymm5, (%rbx)
+    add     $32, %rcx
+    add     $32, %rbx
+    sub     $4, %rdx
+    cmp     $4, %rdx
+    jge     .Lp2_vec
+
+.Lp2_scal:
+    test    %rdx, %rdx
+    jz      .Lp2_next
+
+.Lp2_scal_loop:
+    vmovsd  (%rcx), %xmm4
+    vmulsd  %xmm8, %xmm4, %xmm4
+    vaddsd  (%rbx), %xmm4, %xmm5
+    vmovsd  %xmm5, (%rbx)
+    add     $8, %rcx
+    add     $8, %rbx
+    dec     %rdx
+    jnz     .Lp2_scal_loop
+
+.Lp2_next:
+    lea     (%rdi, %r12, 8), %rdi
+    add     $8, %rsi
+    dec     %rax
+    jnz     .Lp2_row
+
+.Ldone:
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbx
+    ret
+
+    .size mvt, .-mvt
+```

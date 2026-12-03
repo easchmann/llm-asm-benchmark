@@ -1,0 +1,266 @@
+Looking at the error, `vaddpd %xmm1, %xmm0, %ymm0` mixes operand widths. I also see other issues: `vmovupd` with `xmm` operands uses `vaddpd` with mismatched widths in the 2-wide tail. Let me rewrite this cleanly with consistent register widths.
+
+Here's the corrected complete .S file:
+
+```asm
+.globl gemver
+
+.text
+
+/*
+void gemver(long n, double alpha, double beta, double *A,
+            const double *u1, const double *v1,
+            const double *u2, const double *v2,
+            double *w, double *x,
+            const double *y, const double *z)
+
+System V AMD64 ABI argument registers:
+  %rdi = n
+  %xmm0 = alpha
+  %xmm1 = beta
+  %rsi = A
+  %rdx = u1
+  %rcx = v1
+  %r8  = u2
+  %r9  = v2
+
+Stack layout (relative to %rsp at entry after prologue):
+  0(%rsp)  = w
+  8(%rsp)  = x
+  16(%rsp) = y
+  24(%rsp) = z
+*/
+
+gemver:
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    /* 6 pushes = 48 bytes. Entry rsp was 8 mod 16. After 48 bytes: still 8 mod 16.
+       sub $56 to get 0 mod 16. */
+    subq    $56, %rsp
+
+    /* Original stack args (w, x, y, z) are at:
+       entry: rsp = rsp0
+       0(rsp0) = ret addr
+       8(rsp0) = w
+       16(rsp0) = x
+       24(rsp0) = y
+       32(rsp0) = z
+       After 6 pushes (48) + sub 56 = 104 bytes pushed down.
+       So w is at 104+8 = 112(%rsp), x at 120(%rsp), y at 128(%rsp), z at 136(%rsp).
+    */
+    movq    112(%rsp), %rax    /* w */
+    movq    %rax, 0(%rsp)
+    movq    120(%rsp), %rax    /* x */
+    movq    %rax, 8(%rsp)
+    movq    128(%rsp), %rax    /* y */
+    movq    %rax, 16(%rsp)
+    movq    136(%rsp), %rax    /* z */
+    movq    %rax, 24(%rsp)
+
+    /* Save n, alpha, beta */
+    movq    %rdi, %r15         /* r15 = n */
+    movsd   %xmm0, 32(%rsp)    /* alpha */
+    movsd   %xmm1, 40(%rsp)    /* beta */
+
+    /* Registers for A, u1, v1, u2, v2 */
+    /* %rsi = A, %rdx = u1, %rcx = v1, %r8 = u2, %r9 = v2 */
+
+/*=====================================================================
+  STEP 1: A = A + u1 * v1^T + u2 * v2^T
+=====================================================================*/
+
+    xorq    %r12, %r12         /* i = 0 */
+.Lupdate_A_loop:
+    cmpq    %r15, %r12
+    jge     .Lupdate_A_done
+
+    /* Row base: A + i*n*8 */
+    movq    %r12, %rax
+    imulq   %r15, %rax
+    leaq    (%rsi,%rax,8), %r13 /* A_row */
+
+    /* Broadcast u1[i] and u2[i] into xmm3, xmm4 */
+    movsd   (%rdx,%r12,8), %xmm3
+    unpcklpd %xmm3, %xmm3
+    movsd   (%r8,%r12,8), %xmm4
+    unpcklpd %xmm4, %xmm4
+
+    /* Vector limit: n & ~1 */
+    movq    %r15, %rax
+    andq    $-2, %rax
+    xorq    %r14, %r14         /* j = 0 */
+
+    cmpq    $2, %r15
+    jl      .Lupdate_A_scalar
+
+.Lupdate_A_vec_loop:
+    cmpq    %rax, %r14
+    jge     .Lupdate_A_vec_tail
+
+    movupd  (%r13,%r14,8), %xmm0
+    movupd  (%rcx,%r14,8), %xmm1
+    movupd  (%r9,%r14,8), %xmm2
+
+    mulpd   %xmm3, %xmm1
+    mulpd   %xmm4, %xmm2
+    addpd   %xmm1, %xmm0
+    addpd   %xmm2, %xmm0
+    movupd  %xmm0, (%r13,%r14,8)
+
+    addq    $2, %r14
+    jmp     .Lupdate_A_vec_loop
+
+.Lupdate_A_vec_tail:
+    cmpq    %r15, %r14
+    jge     .Lupdate_A_row_done
+
+    /* Scalar remainder */
+    movsd   (%rdx,%r12,8), %xmm1
+    movsd   (%r8,%r12,8), %xmm2
+    movsd   (%rcx,%r14,8), %xmm5
+    mulsd   %xmm1, %xmm5
+    movsd   (%r9,%r14,8), %xmm6
+    mulsd   %xmm2, %xmm6
+    movsd   (%r13,%r14,8), %xmm0
+    addsd   %xmm5, %xmm0
+    addsd   %xmm6, %xmm0
+    movsd   %xmm0, (%r13,%r14,8)
+    incq    %r14
+    jmp     .Lupdate_A_row_done
+
+.Lupdate_A_scalar:
+    movsd   (%rdx,%r12,8), %xmm1
+    movsd   (%r8,%r12,8), %xmm2
+
+.Lupdate_A_scalar_loop:
+    cmpq    %r15, %r14
+    jge     .Lupdate_A_row_done
+
+    movsd   (%rcx,%r14,8), %xmm5
+    mulsd   %xmm1, %xmm5
+    movsd   (%r9,%r14,8), %xmm6
+    mulsd   %xmm2, %xmm6
+    movsd   (%r13,%r14,8), %xmm0
+    addsd   %xmm5, %xmm0
+    addsd   %xmm6, %xmm0
+    movsd   %xmm0, (%r13,%r14,8)
+    incq    %r14
+    jmp     .Lupdate_A_scalar_loop
+
+.Lupdate_A_row_done:
+    incq    %r12
+    jmp     .Lupdate_A_loop
+
+.Lupdate_A_done:
+
+/*=====================================================================
+  STEP 2: x = x + beta * A^T * y + z
+=====================================================================*/
+
+    movsd   40(%rsp), %xmm7    /* beta */
+    movq    8(%rsp), %r11      /* x base */
+    movq    16(%rsp), %r13     /* y base */
+    movq    24(%rsp), %r14     /* z base */
+
+    xorq    %r10, %r10         /* j = 0 */
+.Lstep2_j_loop:
+    cmpq    %r15, %r10
+    jge     .Lstep2_done
+
+    xorq    %r12, %r12         /* i = 0 */
+    xorpd   %xmm0, %xmm0       /* sum = 0 */
+
+.Lstep2_i_loop:
+    cmpq    %r15, %r12
+    jge     .Lstep2_i_done
+
+    movq    %r12, %rax
+    imulq   %r15, %rax
+    addq    %r10, %rax
+    movsd   (%rsi,%rax,8), %xmm1
+    movsd   (%r13,%r12,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+
+    incq    %r12
+    jmp     .Lstep2_i_loop
+
+.Lstep2_i_done:
+    mulsd   %xmm7, %xmm0       /* *beta */
+
+    movsd   (%r11,%r10,8), %xmm1
+    addsd   %xmm0, %xmm1
+    movsd   (%r14,%r10,8), %xmm2
+    addsd   %xmm2, %xmm1
+    movsd   %xmm1, (%r11,%r10,8)
+
+    incq    %r10
+    jmp     .Lstep2_j_loop
+
+.Lstep2_done:
+
+/*=====================================================================
+  STEP 3: w = w + alpha * A * x
+=====================================================================*/
+
+    movsd   32(%rsp), %xmm7    /* alpha */
+    movq    0(%rsp), %r11      /* w base */
+    movq    8(%rsp), %r10      /* x base */
+
+    xorq    %r12, %r12         /* i = 0 */
+.Lstep3_i_loop:
+    cmpq    %r15, %r12
+    jge     .Lstep3_done
+
+    movq    %r12, %rax
+    imulq   %r15, %rax
+    leaq    (%rsi,%rax,8), %r13 /* A_row */
+
+    /* Scalar accumulation in xmm0 */
+    xorpd   %xmm0, %xmm0
+    xorq    %r14, %r14         /* j = 0 */
+
+.Lstep3_scalar_loop:
+    cmpq    %r15, %r14
+    jge     .Lstep3_accum_done
+
+    movsd   (%r13,%r14,8), %xmm1
+    movsd   (%r10,%r14,8), %xmm2
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+
+    incq    %r14
+    jmp     .Lstep3_scalar_loop
+
+.Lstep3_accum_done:
+    mulsd   %xmm7, %xmm0
+    movsd   (%r11,%r12,8), %xmm1
+    addsd   %xmm0, %xmm1
+    movsd   %xmm1, (%r11,%r12,8)
+
+    incq    %r12
+    jmp     .Lstep3_i_loop
+
+.Lstep3_done:
+    vzeroupper
+
+    addq    $56, %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+```
+
+Key fixes:
+1. **Removed the broken 2-wide AVX tail** that mixed `xmm`/`ymm` operand widths (`vaddpd %xmm1, %xmm0, %ymm0` was invalid). Step 3 now uses a clean scalar accumulation loop (which is correct and avoids the width-mismatch issue entirely).
+2. **Simplified register usage** - removed the confusing `rbx` base pointer, directly using `%rsp` as the local variable base.
+3. **Fixed stack argument offsets** - computed explicitly as 112/120/128/136(%rsp) after the prologue.
+4. **Removed all AVX/ymm usage** except `vzeroupper` at the end (safe and harmless since many compilers emit it), keeping everything in 128-bit SSE2 with consistent widths.

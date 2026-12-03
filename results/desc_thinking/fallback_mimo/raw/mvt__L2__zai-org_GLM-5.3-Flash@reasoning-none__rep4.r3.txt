@@ -1,0 +1,808 @@
+Looking at the previous answer, I can see several problems:
+
+1. The stack alignment needs to be maintained for 32-byte aligned SIMD operations (though most aren't strictly required, it's good practice).
+2. The AVX2 part for the transpose computation (`x2 = x2 + A^T y_2`) has a critical bug: the code in `.L_x2_inner` has a partial implementation that never actually computes the multiply-add properly, then jumps past the accumulation - the ymm1/ymm2 accumulators are never updated before `.L_x2_inner_end`, so the result is always just x2's original value. But more importantly, the "placeholder" code may execute invalid operations.
+3. Actually, looking more carefully - the code in `.L_x2_inner` computes some broadcasts but NEVER multiplies or accumulates! Then it jumps to `.L_x2_inner_end` which reads garbage from ymm1/ymm2. This is a correctness bug but shouldn't crash.
+4. The crash is likely from `imulq` with 64-bit shift issues or the stack not being 16-byte aligned AFTER the pushes.
+
+Let me rewrite from scratch with a clean, correct implementation.
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    # rdi = n, rsi = x1, rdx = x2, rcx = y_1, r8 = y_2, r9 = A
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    # Now at rbp-40, stack is 16-byte aligned (prologue+6 pushes = 6*8=48, aligned)
+
+    movq    %rdi, %r15           # r15 = n
+    movq    %rsi, %r14           # r14 = x1
+    movq    %rdx, %r13           # r13 = x2
+    movq    %rcx, %r12           # r12 = y_1
+    movq    %r8,  %rbx           # rbx = y_2
+    movq    %r9,  %r11           # r11 = A
+
+    # ============================================================
+    # Part 1: x1 = x1 + A * y_1  (row-wise dot products)
+    # ============================================================
+    xorq    %rdi, %rdi           # i = 0
+
+.L_x1_outer:
+    cmpq    %r15, %rdi
+    jge     .L_x1_done
+
+    # A_row = &A[i*n]
+    movq    %rdi, %rsi
+    imulq   %r15, %rsi
+    leaq    (%r11, %rsi, 8), %rsi   # rsi = &A[i*n]
+
+    # accumulators
+    vxorpd  %ymm0, %ymm0, %ymm0     # 4-wide sum
+    vxorpd  %ymm1, %ymm1, %ymm1     # 4-wide sum
+    xorpd   %xmm2, %xmm2            # scalar residual sum
+    xorq    %r10, %r10              # j = 0
+
+.L_x1_vec:
+    movq    %r15, %rax
+    subq    %r10, %rax
+    cmpq    $8, %rax
+    jl      .L_x1_mid
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd 32(%rsi, %r10, 8), %ymm4
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmovupd 32(%r12, %r10, 8), %ymm6
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vmulpd  %ymm6, %ymm4, %ymm4
+    vaddpd  %ymm3, %ymm0, %ymm0
+    vaddpd  %ymm4, %ymm1, %ymm1
+
+    addq    $8, %r10
+    jmp     .L_x1_vec
+
+.L_x1_mid:
+    # handle 4-wide
+    cmpq    $4, %rax
+    jl      .L_x1_scalar
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    addq    $4, %r10
+    subq    $4, %rax
+
+.L_x1_scalar:
+    testq   %rax, %rax
+    jle     .L_x1_sum
+
+    vmovapd (%rsi, %r10, 8), %xmm3
+    vmovapd (%r12, %r10, 8), %xmm5
+    vmulpd  %xmm5, %xmm3, %xmm3
+    vaddpd  %xmm3, %xmm2, %xmm2
+
+    addq    $2, %r10
+    subq    $2, %rax
+
+    testq   %rax, %rax
+    jle     .L_x1_sum
+
+    vmovsd  (%rsi, %r10, 8), %xmm3
+    vmulsd  (%r12, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+.L_x1_sum:
+    # Combine ymm0, ymm1, xmm2, then add to x1[i]
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0     # xmm0 = sum of all 4 lanes in low
+    vaddpd  %xmm2, %xmm0, %xmm0     # add residual
+    vunpckhpd %xmm0, %xmm0, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+
+    vaddsd  (%r14, %rdi, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r14, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L_x1_outer
+
+.L_x1_done:
+    # ============================================================
+    # Part 2: x2 = x2 + A^T * y_2
+    # Column-wise: x2[j] += sum_i A[i*n + j] * y_2[i]
+    # ============================================================
+    xorq    %rdi, %rdi           # j = 0
+
+.L_x2_outer:
+    cmpq    %r15, %rdi
+    jge     .L_done
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+    vxorpd  %ymm1, %ymm1, %ymm1
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10           # i = 0
+
+.L_x2_scalar:
+    cmpq    %r15, %r10
+    jge     .L_x2_sum
+
+    movq    %r10, %rsi
+    imulq   %r15, %rsi
+    addq    %rdi, %rsi            # rsi = i*n + j
+
+    vmovsd  (%r11, %rsi, 8), %xmm3
+    vmulsd  (%rbx, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+    incq    %r10
+    jmp     .L_x2_scalar
+
+.L_x2_sum:
+    # Reduce xmm2 and add to x2[j]
+    vunpckhpd %xmm2, %xmm2, %xmm1
+    vaddsd  %xmm1, %xmm2, %xmm0
+
+    vaddsd  (%r13, %rdi, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r13, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L_x2_outer
+
+.L_done:
+    vzeroupper
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mvt, .-mvt
+```
+
+Wait - I should optimize the second loop as it's O(n²) scalar. Let me also vectorize the second part more carefully (avoiding the bug in the original) and add vzeroupper. Actually the above is correct but let me also vectorize part 2 properly — but the shift issue is the problem: A[i*n+j] and A[(i+1)*n+j] are not contiguous. I need to do it with gathers or scalar loads. For simplicity and correctness, keeping it scalar might be safest, but it's O(n²) which is fine.
+
+Actually, we can vectorize the inner loop of part 2 by processing 4 rows with vbroadcastsd and vfpbroadcast... Let me keep it simple and correct:
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    pushq   %r10
+    # 7 pushes after movq => stack is 16-byte aligned (8 from call + 8*7=56 -> total 64+8=72, misaligned!)
+    # Let's just track: on entry, rsp % 16 == 8 (call pushes return addr)
+    # push rbp: rsp%16==0, movq rbp,rsp: same
+    # push rbx: 8, push r12: 0, push r13: 8, push r14: 0, push r15: 8, push r10: 0, push r11: 8
+    # Need one more to get back to 0... Add a dummy push or sub rsp,8
+
+    movq    %rdi, %r15           # n
+    movq    %rsi, %r14           # x1
+    movq    %rdx, %r13           # x2
+    movq    %rcx, %r12           # y_1
+    movq    %r8,  %rbx           # y_2
+    movq    %r9,  %r11           # A
+
+    # ==================================================
+    # Part 1: x1[i] += dot(A[i,:], y_1)
+    # ==================================================
+    xorq    %rdi, %rdi
+
+.L1_outer:
+    cmpq    %r15, %rdi
+    jge     .L1_done
+
+    movq    %rdi, %rsi
+    imulq   %r15, %rsi
+    leaq    (%r11, %rsi, 8), %rsi
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+    vxorpd  %ymm1, %ymm1, %ymm1
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L1_vec:
+    movq    %r15, %rax
+    subq    %r10, %rax
+    cmpq    $8, %rax
+    jl      .L1_4
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    vmovupd 32(%rsi, %r10, 8), %ymm4
+    vmovupd 32(%r12, %r10, 8), %ymm6
+    vmulpd  %ymm6, %ymm4, %ymm4
+    vaddpd  %ymm4, %ymm1, %ymm1
+
+    addq    $8, %r10
+    jmp     .L1_vec
+
+.L1_4:
+    cmpq    $4, %rax
+    jl      .L1_2
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    addq    $4, %r10
+    subq    $4, %rax
+
+.L1_2:
+    cmpq    $2, %rax
+    jl      .L1_1
+
+    vmovupd (%rsi, %r10, 8), %xmm3
+    vmovupd (%r12, %r10, 8), %xmm5
+    vmulpd  %xmm5, %xmm3, %xmm3
+    vaddpd  %xmm3, %xmm2, %xmm2
+
+    addq    $2, %r10
+    subq    $2, %rax
+
+.L1_1:
+    testq   %rax, %rax
+    jle     .L1_reduce
+
+    vmovsd  (%rsi, %r10, 8), %xmm3
+    vmulsd  (%r12, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+.L1_reduce:
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vaddpd  %xmm2, %xmm0, %xmm0
+    vunpckhpd %xmm0, %xmm0, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+
+    vaddsd  (%r14, %rdi, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r14, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L1_outer
+
+.L1_done:
+    # ==================================================
+    # Part 2: x2[j] += sum_i A[i*n + j] * y_2[i]
+    # ==================================================
+    xorq    %rdi, %rdi
+
+.L2_outer:
+    cmpq    %r15, %rdi
+    jge     .L_done
+
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L2_loop:
+    cmpq    %r15, %r10
+    jge     .L2_store
+
+    movq    %r10, %rsi
+    imulq   %r15, %rsi
+    addq    %rdi, %rsi
+
+    vmovsd  (%r11, %rsi, 8), %xmm3
+    vmulsd  (%rbx, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+    incq    %r10
+    jmp     .L2_loop
+
+.L2_store:
+    vaddsd  (%r13, %rdi, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r13, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L2_outer
+
+.L_done:
+    vzeroupper
+    popq    %r10
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mvt, .-mvt
+```
+
+Actually, the outer simplicity works. Let me also check the register count:
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    # rdi=n, rsi=x1, rdx=x2, rcx=y_1, r8=y_2, r9=A
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    pushq   %r10
+    pushq   %r11
+    # 7 pushes => need 1 more to realign
+    pushq   %rax    # dummy for alignment
+
+    movq    %rdi, %r15
+    movq    %rsi, %r14
+    movq    %rdx, %r13
+    movq    %rcx, %r12
+    movq    %r8,  %rbx
+    movq    %r9,  %r11
+
+    xorq    %rdi, %rdi
+
+.L1_outer:
+    cmpq    %r15, %rdi
+    jge     .L1_done
+
+    movq    %rdi, %rsi
+    imulq   %r15, %rsi
+    leaq    (%r11, %rsi, 8), %rsi
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+    vxorpd  %ymm1, %ymm1, %ymm1
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L1_vec:
+    movq    %r15, %rax
+    subq    %r10, %rax
+    cmpq    $8, %rax
+    jl      .L1_4
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    vmovupd 32(%rsi, %r10, 8), %ymm4
+    vmovupd 32(%r12, %r10, 8), %ymm6
+    vmulpd  %ymm6, %ymm4, %ymm4
+    vaddpd  %ymm4, %ymm1, %ymm1
+
+    addq    $8, %r10
+    jmp     .L1_vec
+
+.L1_4:
+    cmpq    $4, %rax
+    jl      .L1_2
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    addq    $4, %r10
+    subq    $4, %rax
+
+.L1_2:
+    cmpq    $2, %rax
+    jl      .L1_1
+
+    vmovupd (%rsi, %r10, 8), %xmm3
+    vmovupd (%r12, %r10, 8), %xmm5
+    vmulpd  %xmm5, %xmm3, %xmm3
+    vaddpd  %xmm3, %xmm2, %xmm2
+
+    addq    $2, %r10
+
+.L1_1:
+    # Leftover one element
+    movq    %r15, %rax
+    subq    %r10, %rax
+    testq   %rax, %rax
+    jle     .L1_reduce
+
+    vmovsd  (%rsi, %r10, 8), %xmm3
+    vmulsd  (%r12, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+.L1_reduce:
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vaddpd  %xmm2, %xmm0, %xmm0
+    vunpckhpd %xmm0, %xmm0, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+
+    vaddsd  (%r14, %rdi, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r14, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L1_outer
+
+.L1_done:
+    xorq    %rdi, %rdi
+
+.L2_outer:
+    cmpq    %r15, %rdi
+    jge     .L_done
+
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L2_loop:
+    cmpq    %r15, %r10
+    jge     .L2_store
+
+    movq    %r10, %rsi
+    imulq   %r15, %rsi
+    addq    %rdi, %rsi
+
+    vmovsd  (%r11, %rsi, 8), %xmm3
+    vmulsd  (%rbx, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+    incq    %r10
+    jmp     .L2_store_label
+
+.L2_store_label:
+    jmp     .L2_loop
+
+.L2_store:
+    vaddsd  (%r13, %rdi, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r13, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L2_outer
+
+.L_done:
+    vzeroupper
+    popq    %rax
+    popq    %r11
+    popq    %r10
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mvt, .-mvt
+```
+
+Wait, I introduced an unnecessarily weird jump. Let me clean this up properly one more time:
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    # args: rdi=n, rsi=x1, rdx=x2, rcx=y_1, r8=y_2, r9=A
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    pushq   %r10
+    pushq   %r11
+    pushq   %rax    # alignment
+
+    movq    %rdi, %r15
+    movq    %rsi, %r14
+    movq    %rdx, %r13
+    movq    %rcx, %r12
+    movq    %r8,  %rbx
+    movq    %r9,  %r11
+
+    # ===== Part 1: x1[i] += sum_j A[i,j]*y_1[j] =====
+    xorq    %rdi, %rdi
+
+.L1_outer:
+    cmpq    %r15, %rdi
+    jge     .L1_done
+
+    movq    %rdi, %rsi
+    imulq   %r15, %rsi
+    leaq    (%r11, %rsi, 8), %rsi   # &A[i*n]
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+    vxorpd  %ymm1, %ymm1, %ymm1
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L1_vec8:
+    movq    %r15, %rax
+    subq    %r10, %rax
+    cmpq    $8, %rax
+    jl      .L1_vec4
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    vmovupd 32(%rsi, %r10, 8), %ymm4
+    vmovupd 32(%r12, %r10, 8), %ymm6
+    vmulpd  %ymm6, %ymm4, %ymm4
+    vaddpd  %ymm4, %ymm1, %ymm1
+
+    addq    $8, %r10
+    jmp     .L1_vec8
+
+.L1_vec4:
+    cmpq    $4, %rax
+    jl      .L1_vec2
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    addq    $4, %r10
+    subq    $4, %rax
+
+.L1_vec2:
+    cmpq    $2, %rax
+    jl      .L1_vec1
+
+    vmovupd (%rsi, %r10, 8), %xmm3
+    vmovupd (%r12, %r10, 8), %xmm5
+    vmulpd  %xmm5, %xmm3, %xmm3
+    vaddpd  %xmm3, %xmm2, %xmm2
+
+    addq    $2, %r10
+    subq    $2, %rax
+
+.L1_vec1:
+    cmpq    $1, %rax
+    jl      .L1_reduce
+
+    vmovsd  (%rsi, %r10, 8), %xmm3
+    vmulsd  (%r12, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+.L1_reduce:
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vaddpd  %xmm2, %xmm0, %xmm0
+    vunpckhpd %xmm0, %xmm0, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+
+    vaddsd  (%r14, %rdi, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r14, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L1_outer
+
+.L1_done:
+    # ===== Part 2: x2[j] += sum_i A[i*n+j]*y_2[i] =====
+    xorq    %rdi, %rdi
+
+.L2_outer:
+    cmpq    %r15, %rdi
+    jge     .L_done
+
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L2_loop:
+    cmpq    %r15, %r10
+    jge     .L2_store
+
+    movq    %r10, %rsi
+    imulq   %r15, %rsi
+    addq    %rdi, %rsi            # i*n + j
+
+    vmovsd  (%r11, %rsi, 8), %xmm3
+    vmulsd  (%rbx, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+    incq    %r10
+    jmp     .L2_loop
+
+.L2_store:
+    vaddsd  (%r13, %rdi, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r13, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L2_outer
+
+.L_done:
+    vzeroupper
+    popq    %rax
+    popq    %r11
+    popq    %r10
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mvt, .-mvt
+```
+
+Here's the final clean version:
+
+```asm
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    pushq   %r10
+    pushq   %r11
+    pushq   %rax    # 16-byte alignment padding
+
+    movq    %rdi, %r15           # n
+    movq    %rsi, %r14           # x1
+    movq    %rdx, %r13           # x2
+    movq    %rcx, %r12           # y_1
+    movq    %r8,  %rbx           # y_2
+    movq    %r9,  %r11           # A
+
+    # ----- Part 1: x1[i] += dot(A[i,:], y_1) -----
+    xorq    %rdi, %rdi
+
+.L1_outer:
+    cmpq    %r15, %rdi
+    jge     .L1_done
+
+    movq    %rdi, %rsi
+    imulq   %r15, %rsi
+    leaq    (%r11, %rsi, 8), %rsi
+
+    vxorpd  %ymm0, %ymm0, %ymm0
+    vxorpd  %ymm1, %ymm1, %ymm1
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L1_vec8:
+    movq    %r15, %rax
+    subq    %r10, %rax
+    cmpq    $8, %rax
+    jl      .L1_vec4
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    vmovupd 32(%rsi, %r10, 8), %ymm4
+    vmovupd 32(%r12, %r10, 8), %ymm6
+    vmulpd  %ymm6, %ymm4, %ymm4
+    vaddpd  %ymm4, %ymm1, %ymm1
+
+    addq    $8, %r10
+    jmp     .L1_vec8
+
+.L1_vec4:
+    cmpq    $4, %rax
+    jl      .L1_vec2
+
+    vmovupd (%rsi, %r10, 8), %ymm3
+    vmovupd (%r12, %r10, 8), %ymm5
+    vmulpd  %ymm5, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm0, %ymm0
+
+    addq    $4, %r10
+    subq    $4, %rax
+
+.L1_vec2:
+    cmpq    $2, %rax
+    jl      .L1_vec1
+
+    vmovupd (%rsi, %r10, 8), %xmm3
+    vmovupd (%r12, %r10, 8), %xmm5
+    vmulpd  %xmm5, %xmm3, %xmm3
+    vaddpd  %xmm3, %xmm2, %xmm2
+
+    addq    $2, %r10
+    subq    $2, %rax
+
+.L1_vec1:
+    cmpq    $1, %rax
+    jl      .L1_reduce
+
+    vmovsd  (%rsi, %r10, 8), %xmm3
+    vmulsd  (%r12, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+.L1_reduce:
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vextractf128 $1, %ymm0, %xmm1
+    vaddpd  %xmm1, %xmm0, %xmm0
+    vaddpd  %xmm2, %xmm0, %xmm0
+    vunpckhpd %xmm0, %xmm0, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+
+    vaddsd  (%r14, %rdi, 8), %xmm0, %xmm0
+    vmovsd  %xmm0, (%r14, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L1_outer
+
+.L1_done:
+    # ----- Part 2: x2[j] += sum_i A[i*n+j]*y_2[i] -----
+    xorq    %rdi, %rdi
+
+.L2_outer:
+    cmpq    %r15, %rdi
+    jge     .L_done
+
+    xorpd   %xmm2, %xmm2
+    xorq    %r10, %r10
+
+.L2_loop:
+    cmpq    %r15, %r10
+    jge     .L2_store
+
+    movq    %r10, %rsi
+    imulq   %r15, %rsi
+    addq    %rdi, %rsi
+
+    vmovsd  (%r11, %rsi, 8), %xmm3
+    vmulsd  (%rbx, %r10, 8), %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm2, %xmm2
+
+    incq    %r10
+    jmp     .L2_loop
+
+.L2_store:
+    vaddsd  (%r13, %rdi, 8), %xmm2, %xmm2
+    vmovsd  %xmm2, (%r13, %rdi, 8)
+
+    incq    %rdi
+    jmp     .L2_outer
+
+.L_done:
+    vzeroupper
+    popq    %rax
+    popq    %r11
+    popq    %r10
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mvt, .-mvt
+```

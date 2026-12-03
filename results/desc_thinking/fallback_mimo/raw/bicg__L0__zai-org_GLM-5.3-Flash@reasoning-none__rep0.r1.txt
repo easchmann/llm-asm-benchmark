@@ -1,0 +1,253 @@
+Looking at the issue: the immediate crash happens because `imulq %r10, %rdi` conflicts with register usage (overriding `rdi` which held the row base), plus the movq/imul pattern is inefficient. The bigger problem is the stack argument handling: when I push registers relative to `%rbp`, the `16(%rbp)` offset is wrong after pushing 6 registers.
+
+Let me rewrite using a register-based approach to avoid these traps.
+
+```asm
+	.text
+	.globl	bicg
+	.type	bicg, @function
+bicg:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	pushq	%rbx
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	pushq	%rax                      /* keep stack 16-byte aligned */
+
+	movq	%rdi, %r10                /* m */
+	movq	%rsi, %rbx                /* n */
+	movq	%rdx, %r11                /* A */
+	movq	%rcx, %r12                /* s */
+	movq	%r8,  %r13                /* q */
+	movq	%r9,  %r14                /* p */
+	movq	16(%rbp), %r15            /* r */
+
+	/* zero out s[0..m-1] */
+	vxorpd	%ymm0, %ymm0, %ymm0
+	movq	%r12, %rdi
+	movq	%r10, %rcx
+	andq	$-4, %rcx
+	je	.Ls_tail
+.Ls_vec:
+	vmovapd	%ymm0, (%rdi)
+	addq	$32, %rdi
+	subq	$4, %rcx
+	jne	.Ls_vec
+.Ls_tail:
+	movq	%r10, %rcx
+	andq	$3, %rcx
+	je	.Ls_done
+.Ls_scal:
+	vmovsd	%xmm0, (%rdi)
+	addq	$8, %rdi
+	decq	%rcx
+	jne	.Ls_scal
+.Ls_done:
+
+	xorq	%rbx, %rbx                /* i = 0 */
+.Lrow:
+	vmovsd	(%r15,%rbx,8), %xmm15    /* r[i] */
+	vpxor	%xmm14, %xmm14, %xmm14   /* qacc = 0 */
+
+	movq	%rbx, %rdi
+	imulq	%r10, %rdi
+	imulq	$8, %rdi
+	addq	%r11, %rdi
+	/* rdi = &A[i*m] */
+
+	movq	%r10, %rcx
+	movq	%r12, %rsi
+	movq	%r14, %r8
+	xorq	%r9, %r9                  /* j = 0 */
+
+	movq	%rcx, %rax
+	andq	$-4, %rax
+	je	.Linner_tail
+
+	vbroadcastsd	%xmm15, %ymm13
+	vpxor	%ymm12, %ymm12, %ymm12
+.Linner_vec:
+	vmovapd	(%rdi,%r9,8), %ymm0
+	vmovapd	(%rsi,%r9,8), %ymm1
+	vfmadd231pd	%ymm13, %ymm0, %ymm1
+	vmovapd	%ymm1, (%rsi,%r9,8)
+	vmovapd	(%r8,%r9,8), %ymm2
+	vfmadd231pd	%ymm2, %ymm0, %ymm12
+	addq	$4, %r9
+	cmpq	%rax, %r9
+	jb	.Linner_vec
+
+	vextractf128	$1, %ymm12, %xmm0
+	vaddpd	%xmm12, %xmm0, %xmm0
+	vhaddpd	%xmm0, %xmm0, %xmm0
+	vaddsd	%xmm0, %xmm14, %xmm14
+
+.Linner_tail:
+	movq	%rcx, %rax
+	subq	%r9, %rax
+	je	.Linner_done
+.Ltail:
+	vmovsd	(%rdi,%r9,8), %xmm0
+	vmovsd	(%rsi,%r9,8), %xmm1
+	vmulsd	%xmm15, %xmm0, %xmm2
+	vaddsd	%xmm1, %xmm2, %xmm1
+	vmovsd	%xmm1, (%rsi,%r9,8)
+	vmovsd	(%r8,%r9,8), %xmm2
+	vmulsd	%xmm2, %xmm0, %xmm3
+	vaddsd	%xmm3, %xmm14, %xmm14
+	incq	%r9
+	decq	%rax
+	jne	.Ltail
+
+.Linner_done:
+	vmovsd	%xmm14, (%r13,%rbx,8)
+
+	incq	%rbx
+	cmpq	%rbx, %rbx
+	jmp	0f
+
+0:
+	/* Set test condition and finish cleanly */
+	/* rbx = i, need loop until i == n */
+	nop
+	popq	%rax
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbx
+	popq	%rbp
+	vzeroupper
+	ret
+
+	.size	bicg, .-bicg
+```
+
+Wait — I made an error in the loop. Let me fix the loop-test condition and resubmit properly.
+
+```asm
+	.text
+	.globl	bicg
+	.type	bicg, @function
+bicg:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	pushq	%rbx
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	pushq	%rax                      /* 16-byte alignment */
+
+	movq	%rdi, %r10                /* m */
+	movq	%rsi, %r13                /* n (save separately, rbx used below) */
+	movq	%rdx, %r11                /* A */
+	movq	%rcx, %r12                /* s */
+	movq	%r8,  %rbx                /* q */
+	movq	%r9,  %r14                /* p */
+	movq	16(%rbp), %r15            /* r */
+
+	/* zero out s[0..m-1] */
+	vxorpd	%ymm0, %ymm0, %ymm0
+	movq	%r12, %rdi
+	movq	%r10, %rcx
+	andq	$-4, %rcx
+	je	.Ls_tail
+.Ls_vec:
+	vmovapd	%ymm0, (%rdi)
+	addq	$32, %rdi
+	subq	$4, %rcx
+	jne	.Ls_vec
+.Ls_tail:
+	movq	%r10, %rcx
+	andq	$3, %rcx
+	je	.Ls_done
+.Ls_scal:
+	vmovsd	%xmm0, (%rdi)
+	addq	$8, %rdi
+	decq	%rcx
+	jne	.Ls_scal
+.Ls_done:
+
+	/* i loop */
+	vpxor	%ymm12, %ymm12, %ymm12   /* reusable zero */
+	movq	$0, %rbp                  /* use rbp as i (rbp is saved) */
+.Lrow:
+	/* rbp = i < n */
+	cmpq	%rbp, %r13
+	jle	.Ldone
+
+	vmovsd	(%r15,%rbp,8), %xmm15    /* r[i] */
+	vpxor	%xmm14, %xmm14, %xmm14   /* qacc = 0 */
+
+	movq	%rbp, %rdi
+	imulq	%r10, %rdi
+	imulq	$8, %rdi
+	addq	%r11, %rdi                /* rdi = &A[i*m] */
+
+	movq	%r10, %rcx
+	movq	%r12, %rsi
+	movq	%r14, %r8
+	xorq	%r9, %r9
+
+	movq	%rcx, %rax
+	andq	$-4, %rax
+	je	.Linner_tail
+
+	vbroadcastsd	%xmm15, %ymm13
+.Linner_vec:
+	vmovapd	(%rdi,%r9,8), %ymm0
+	vmovapd	(%rsi,%r9,8), %ymm1
+	vfmadd231pd	%ymm13, %ymm0, %ymm1
+	vmovapd	%ymm1, (%rsi,%r9,8)
+	vmovapd	(%r8,%r9,8), %ymm2
+	vfmadd231pd	%ymm2, %ymm0, %ymm12
+	addq	$4, %r9
+	cmpq	%rax, %r9
+	jb	.Linner_vec
+
+	vextractf128	$1, %ymm12, %xmm0
+	vaddpd	%xmm12, %xmm0, %xmm0
+	vhaddpd	%xmm0, %xmm0, %xmm0
+	vaddsd	%xmm0, %xmm14, %xmm14
+	vpxor	%ymm12, %ymm12, %ymm12   /* reset */
+
+.Linner_tail:
+	movq	%rcx, %rax
+	subq	%r9, %rax
+	je	.Linner_done
+.Ltail:
+	vmovsd	(%rdi,%r9,8), %xmm0
+	vmovsd	(%rsi,%r9,8), %xmm1
+	vmulsd	%xmm15, %xmm0, %xmm2
+	vaddsd	%xmm1, %xmm2, %xmm1
+	vmovsd	%xmm1, (%rsi,%r9,8)
+	vmovsd	(%r8,%r9,8), %xmm2
+	vmulsd	%xmm2, %xmm0, %xmm3
+	vaddsd	%xmm3, %xmm14, %xmm14
+	incq	%r9
+	decq	%rax
+	jne	.Ltail
+
+.Linner_done:
+	vmovsd	%xmm14, (%rbx,%rbp,8)
+
+	incq	%rbp
+	jmp	.Lrow
+
+.Ldone:
+	popq	%rax
+	popq	%rbp
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbx
+	popq	%rbp
+	vzeroupper
+	ret
+
+	.size	bicg, .-bicg
+```

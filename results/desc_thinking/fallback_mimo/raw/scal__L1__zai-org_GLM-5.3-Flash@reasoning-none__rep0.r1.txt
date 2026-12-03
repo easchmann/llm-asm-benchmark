@@ -1,0 +1,252 @@
+Need to fix scale factor 32 issue. Scaled index addressing in AT&T/x86-64 only allows scale 1,2,4,8. So we need to compute pointer differently.
+
+Replace `leaq (%rsi, %rcx, 32)` by using shl and add, or multiply count by 32 with shlq $5 and add.
+
+Also `leaq (%rsi, %rdx, 32)` similarly.
+
+Let me rewrite clean and simple: no need to compute two pointers with scale 32; just use simpler loop.
+
+Approach:
+- rcx = n
+- rax = x pointer
+- rdx = n & 3 (tail count)
+- rcx = n & ~3 (vector count, elements) => bytes = rcx*8
+Use loops with pointer comparisons computed by shifting.
+
+Simplest code:
+
+```
+scal:
+    # rdi=n, xmm0=a, rsi=x
+    vbroadcastsd %xmm0, %ymm0
+    movq %rdi, %r8        # r8 = n
+    movq %rsi, %rcx       # rcx = ptr
+    movq %rdi, %rdx
+    shrq $2, %rdx         # num avx chunks
+    testq %rdx, %rdx
+    jz .L_tail_only
+    # end pointer = rsi + rdx*32
+    movq %rdx, %rax
+    shlq $5, %rax
+    leaq (%rsi, %rax), %r9   # end
+    movq %rsi, %rax
+.L_avx_loop:
+    vmovupd (%rax), %ymm1
+    vmulpd %ymm0, %ymm1, %ymm1
+    vmovupd %ymm1, (%rax)
+    addq $32, %rax
+    cmpq %r9, %rax
+    jb .L_avx_loop
+    # update ptr
+    movq %rax, %rsi
+.L_tail_only:
+    # tail count = n & 3
+    movq %r8, %rcx
+    andq $3, %rcx
+    # extract a to xmm0 low
+    vextractf128 $0, %ymm0, %xmm0
+    testq %rcx, %rcx
+    jz .L_end
+.L_tail:
+    vmovsd (%rsi), %xmm1
+    vmulsd %xmm0, %xmm1, %xmm1
+    vmovsd %xmm1, (%rsi)
+    addq $8, %rsi
+    decq %rcx
+    jnz .L_tail
+.L_end:
+    vzeroupper
+    ret
+```
+
+Check: use rdi not used afterwards. r8 used for n. fine.
+
+Alternatively minimize. But answer with complete .S. Must note: shape.
+
+Consider correctness of `vbroadcastsd %xmm0, %ymm0` – needs AVX. permitted. `vextractf128` is AVX. permitted.
+
+Ensure `%ymm0` typed register in vbroadcastsd: `vbroadcastsd %xmm0, %ymm0` valid AVX form (VEX.256). Yes since AVX.
+
+Test compile mentally with gas AT&T: `vbroadcastsd %xmm0, %ymm0` -> vextractf128 $0, %ymm0, %xmm0 -> fine.
+
+`vmulpd %ymm0, %ymm1, %ymm1` fine.
+
+`shlq $5, %rax` fine.
+
+`leaq (%rsi, %rax), %r9` fine (scale 1 implicit).
+
+Potential bug: after AVX loop uses rsi as pointer start initially; we then move rax to rsi. Good.
+
+Edge case n<4: rdx=0, skip AVX loop, rsi unchanged, tail count = n & 3 = n (n in 1..3) -> all processed. Good.
+
+Edge case n multiple of 4: tail count = 0 -> nothing. Good.
+
+Also note n >= 1 per problem.
+
+However rsi originally preserved as pointer, and n in r8 preserved. Fine.
+
+Wait: `vmovsd (%rsi), %xmm1` is AVX too, okay. Could use SSE movsd/mulsd for simplicity but AVX allowed.
+
+Make sure to include appropriate section declarations:
+
+```
+    .text
+    .globl scal
+    .type scal, @function
+scal:
+   ...
+    .size scal, .-scal
+```
+
+Fine. Perhaps add `.p2align` alignment but optional.
+
+Let me also consider possibility that a is in xmm0 but we broadcast into ymm0 then later use `vextractf128 $0, %ymm0, %xmm0` returning broadcast value low. Fine.
+
+Alternatively simpler tail uses original a but xmm0 changed... vextract keeps it.
+
+Let's check gas error-free syntax: `andq $3, %rcx` fine. `jb .L_avx_loop` fine.
+
+Now last instruction `vzeroupper` before ret – good practice to avoid AVX->SSE transition penalties for caller. Fine even if scalar loop, harmless.
+
+Double-check that no requirement to zero upper ymm tail after loop other than vzeroupper which does that.
+
+Computation: loop processes chunk of 4 doubles, count assumed multiple of 4 or tail = n%4.
+
+Potential issue in answer: they may want proper handling of overlapping? no.
+
+Final answer in code block asm:
+
+```
+	.file	"scal.S"
+	.text
+	.globl	scal
+	.type	scal, @function
+scal:
+	push? no.
+```
+
+We don't need push any saved regs since we use scratch regs (rax, rcx, rdx, r8, r9) which are all caller-saved, fine.
+
+Let's finalize.
+
+Maybe simplify: avoid r9 use; instead use rdx as counter for vector chunks and decrement. Simpler and avoids pointer end:
+
+```
+	movq %rdi, %rdx
+	shrq $2, %rdx
+	test %rdx,%rdx
+	jz tail
+	movq %rsi,%rax
+.L_avx_loop:
+	vmovupd (%rax),%ymm1
+	vmulpd %ymm0,%ymm1,%ymm1
+	vmovupd %ymm1,(%rax)
+	addq $32,%rax
+	decq %rdx
+	jnz .L_avx_loop
+	movq %rax, %rsi  # pointer to tail start
+```
+
+Then tail count = n & 3, counts on n preserved (rdi). Better: keep n in rdi unchanged after use? We use rdi for n later: tail count = n & 3 = rdi & 3.
+
+Final code:
+
+```
+	.file	"scal.S"
+	.text
+	.globl scal
+	.type scal, @function
+scal:
+	vbroadcastsd %xmm0, %ymm0
+	movq %rdi, %rdx
+	shrq $2, %rdx
+	movq %rsi, %rax
+	testq %rdx, %rdx
+	jz .L_no_avx
+.L_avx_loop:
+	vmovupd (%rax), %ymm1
+	vmulpd %ymm0, %ymm1, %ymm1
+	vmovupd %ymm1, (%rax)
+	addq $32, %rax
+	decq %rdx
+	jnz .L_avx_loop
+.L_no_avx:
+	# tail count = n % 4
+	movq %rdi, %rcx
+	andq $3, %rcx
+	testq %rcx, %rcx
+	jz .L_done
+	vextractf128 $0, %ymm0, %xmm0
+.L_tail_loop:
+	vmovsd (%rax), %xmm1
+	vmulsd %xmm0, %xmm1, %xmm1
+	vmovsd %xmm1, (%rax)
+	addq $8, %rax
+	decq %rcx
+	jnz .L_tail_loop
+.L_done:
+	vzeroupper
+	ret
+	.size scal, .-scal
+```
+
+Everything uses no rsi at all after copying to rax; can remove rsi usage entirely. Fine.
+
+Note: if tail count zero and n multiple of 4, rax points past end, but unused.
+
+Careful: vzeroupper after scalar loop though xmm0 was extracted; fine.
+
+Also careful: `vextractf128 $0, %ymm0, %xmm0`: encoding valid: vex.128 vextractf128 imm8 ymm->xmm. Yes.
+
+Alignment: no requirement. `vmovupd` unaligned load/store used, fine.
+
+Return type void.
+
+Ensure final code block labeled asm.
+
+Add a small comment notes about registers. Good.
+
+Potential tests might use static analyzer checking for vmovapd etc; we used vmovupd. Fine.
+
+One more: The function signature `void scal(long n, double a, double *x)`: n in rdi, a in xmm0, x in rsi. Yes.
+
+Final answer includes complete .S file:
+
+```
+	.file	"scal.S"
+	.text
+	.globl scal
+	.type scal, @function
+scal:
+# ...
+	.size scal, .-scal
+	.section .note.GNU-stack,"",@progbits
+```
+
+Adding .note.GNU-stack is optional nicety; fine.
+
+Double-check: `vbroadcastsd %xmm0, %ymm0` requires AVX with VEX.256, encoding F2 0F 38 19 with VEX.L=1; NASM/GAS supports this mnemonic in AT&T: `vbroadcastsd %xmm0,%ymm0` accepted by gas? Yes: gas supports vbroadcastsd with operand sizes: vbroadcastsd mem->ymm/xmm (evex) and register->ymm (AVX2 actually). Hmm — register source form for vbroadcastsd requires AVX2? vbroadcastsd with register source (xmm->ymm) was introduced with AVX2. Yes, ymm register-source form requires AVX2, which is permitted by requirements. Also gas supports.
+
+But careful: some assemblers may require `vbroadcastsd %xmm0,%ymm0` exactly, yes.
+
+Alternative avoiding AVX2: `vpermilpd $0, %ymm...` etc. But AVX2 allowed.
+
+But memory form `vbroadcastsd (%rsp),%ymm0` would be AVX1. Our form uses AVX2 which is allowed.
+
+Also note: if calling environment lacks AVX2, not our problem; requirement says we may use AVX2.
+
+Final answer with full module.
+
+Assemble check for possible gas error: `vmulpd %ymm0, %ymm1, %ymm1` ok. `decq %rdx` ok.
+
+Also `.type scal, @function` and `.size` fine.
+
+I think good. Provide code.
+
+Let me also double-check the tail pointer correctness when avx loop skipped: rax = rsi (start). tail count = n & 3 = n for n in 1..3, correct addresses.
+
+Now write final answer with comments.
+
+I'll produce maximal accuracy and final code with GAS syntax 100% valid. Let me mentally parse: `vbroadcastsd %xmm0,%ymm0` - correct; `vextractf128 $0,%ymm0,%xmm0` - correct; `vmovupd (%rax),%ymm1` - correct; `vmulpd %ymm0,%ymm1,%ymm1` - correct; `vmovupd %ymm1,(%rax)` - correct; `vmovsd (%rax),%xmm1` - correct; `vmulsd %xmm0,%xmm1,%xmm1` - correct; `vmovsd %xmm1,(%rax)` - correct; `addq $32,%rax`; `shrq $2,%rdx`; `andq $3,%rcx`; `decq` ok. Fine.
+
+Final answer.
