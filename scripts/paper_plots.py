@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # pgfplots figures for the paper: python3 scripts/paper_plots.py [--out results/paper_plots]
-# each <out>/fig_*.tex goes into its figure environment with \input; colours from the rocket palette (rk*), bar styles from figures/preamble.tex
+# WS-Z: 21 variants; pass rates are the strict endpoint over all requested cells (WS2, cells.jsonl);
+# speed from the unlimited/retimed textbook report
+# each <out>/fig_*.tex goes into its figure environment with \input; colours and fill styles from pinkteal.sty (seaborn colorblind and mako), bar styles from figures/preamble.tex
 
 import argparse
 import collections
@@ -13,7 +15,9 @@ from desc_analysis import bootstrap, rate, short
 from desc_repair import trajectories
 from gen_desc import ROOT, load_records
 
-PERF = os.path.expanduser("~/llm-asm-perf/results/perf/report.md")
+PERF = os.path.expanduser("~/paper_gaps/analysis_unlimited/report_textbook.md")   # unlimited rerun + histogram retime
+RESULTS = os.path.expanduser("~/paper_gaps/freeze/results")                       # frozen run records
+STRICT = os.path.expanduser("~/paper_gaps/analysis_unlimited/strict/cells.jsonl")  # WS2 strict endpoint per requested cell
 FAILURES = os.path.join(ROOT, "results", "error_analysis", "failures.csv")
 VARIANTS = [
     ("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
@@ -32,26 +36,35 @@ VARIANTS = [
     ("desc_full", "deepseek-ai/DeepSeek-V4-Flash", "DeepSeek-V4-Flash"),
     ("desc_full", "Qwen/Qwen3.8-27B@reasoning-none", "Qwen3.8-27B"),
     ("desc_thinking", "Qwen/Qwen3.8-27B@reasoning-low", "Qwen3.8-27B (reasoning)"),
+    ("desc_full", "moonshotai/Kimi-K3.1-Pro", "Kimi-K3.1-Pro"),
+    ("desc_full", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "MiMo-V2.6-Pro-RL"),
+    ("desc_full", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B", "Nemotron-3-Ultra"),
+    ("desc_thinking", "XiaomiMiMo/MiMo-V2.6-Pro-RL@reasoning-none", "MiMo-V2.6-Pro-RL (no reasoning)"),
+    ("desc_thinking", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none", "Nemotron-3-Ultra (no reasoning)"),
 ]
 PAIRS = [("Claude Opus 5 (no thinking)", "Claude Opus 5"), ("Claude Sonnet 5 (no thinking)", "Claude Sonnet 5"),
          ("Claude Haiku 4.5 (no thinking)", "Claude Haiku 4.5"), ("DeepSeek-V4-Flash", "DeepSeek-V4-Flash (reasoning)"),
-         ("Qwen3.8-27B", "Qwen3.8-27B (reasoning)"), ("GLM-5.3-Flash (``no reasoning'')", "GLM-5.3-Flash")]
+         ("Qwen3.8-27B", "Qwen3.8-27B (reasoning)"),
+         ("MiMo-V2.6-Pro-RL (no reasoning)", "MiMo-V2.6-Pro-RL"), ("Nemotron-3-Ultra (no reasoning)", "Nemotron-3-Ultra")]
 SHORT = {"Claude Opus 5": ("Opus 5", "south east"), "Claude Opus 5.5": ("Opus 5.5", "east"),
          "Claude Sonnet 5.5": ("Sonnet 5.5", "south east"), "Claude Haiku 5.5": ("Haiku 5.5", "north east"),
-         "Claude Sonnet 5": ("Sonnet 5", "north east"), "Kimi-K3": ("Kimi", "north"),
+         "Claude Sonnet 5": ("Sonnet 5", "north east"), "Kimi-K3": ("Kimi-K3", "north"),
          "Claude Opus 5 (no thinking)": ("Opus 5 off", "east"), "Claude Sonnet 5 (no thinking)": ("Sonnet 5 off", "south"),
          "DeepSeek-V4-Flash (reasoning)": ("DeepSeek r.", "north west"), "Claude Haiku 4.5": ("Haiku 4.5", "north"),
-         "GLM-5.3-Flash": ("GLM", "west"), "GLM-5.3-Flash (``no reasoning'')": ("GLM ``off''", "east"),
+         "GLM-5.3-Flash": ("GLM", "west"), "GLM-5.3-Flash (``no reasoning'')": ("GLM ``no r.''", "east"),
          "Claude Haiku 4.5 (no thinking)": ("Haiku 4.5 off", "north west"), "DeepSeek-V4-Flash": ("DeepSeek", "south"),
-         "Qwen3.8-27B": ("Qwen", "north"), "Qwen3.8-27B (reasoning)": ("Qwen r.", "south west")}
+         "Qwen3.8-27B": ("Qwen", "north"), "Qwen3.8-27B (reasoning)": ("Qwen r.", "south west"),
+         "Kimi-K3.1-Pro": ("Kimi-K3.1", "south"), "MiMo-V2.6-Pro-RL": ("MiMo", "north west"),
+         "Nemotron-3-Ultra": ("Nemotron", "north"), "MiMo-V2.6-Pro-RL (no reasoning)": ("MiMo off", "south"),
+         "Nemotron-3-Ultra (no reasoning)": ("Nemotron off", "north east")}
 REPAIR = ["GLM-5.3-Flash", "Claude Haiku 4.5", "DeepSeek-V4-Flash (reasoning)", "Claude Sonnet 5 (no thinking)",
           "Kimi-K3", "Claude Opus 5", "DeepSeek-V4-Flash", "Qwen3.8-27B"]
 KERNELS = ["axpy", "dot", "nrm2", "scal", "atax", "bicg", "gemver", "gesummv", "mvt", "trmv", "gemm", "2mm", "3mm",
            "syrk", "trmm", "jacobi1d", "jacobi2d", "heat3d", "prefix_sum", "histogram", "popcount", "spmv",
            "lower_bound", "sort8"]
-CATEGORIES = [("A", "assembler", "rkAubergine"), ("B", "link", "rkCoral"), ("C", "ABI", "rkBerry"),
-              ("D", "semantics", "rkPeach"), ("E", "tails", "rkPlum"), ("F", "algorithm", "rkRed"),
-              ("G", "crash", "rkGrey!70"), ("X", "no code", "rkGrey!35")]
+CATEGORIES = [("A", "assembler", "fcatA"), ("B", "link", "fcatB"), ("C", "ABI", "fcatC"),
+              ("D", "semantics", "fcatD"), ("E", "tails", "fcatE"), ("F", "algorithm", "fcatF"),
+              ("G", "crash", "fcatG"), ("X", "no code", "fcatX")]
 STYLE = (r"axis lines*=left, axis line style={rkGrey}, tick style={rkGrey}, grid style={rkGrey!15, line width=0.4pt},"
          r" tick label style={font=\scriptsize, text=rkGrey}, label style={font=\footnotesize, text=rkGrey},"
          r" title style={font=\footnotesize}, legend style={draw=none, fill=none, font=\scriptsize, text=rkGrey},"
@@ -59,8 +72,38 @@ STYLE = (r"axis lines*=left, axis line style={rkGrey}, tick style={rkGrey}, grid
 
 
 def load():
-    runs = {run: trajectories(load_records(os.path.join(ROOT, "results", run))) for run, _, _ in VARIANTS}
+    runs = {run: trajectories(load_records(os.path.join(RESULTS, run))) for run, _, _ in VARIANTS}
     return {label: [c for c in runs[run].values() if c[0]["model"] == model] for run, model, label in VARIANTS}
+
+
+def load_strict():
+    """label -> list of (kernel, first, final): strict pass (WS2) of every requested textbook cell."""
+    labels = {(run, model): label for run, model, label in VARIANTS}
+    out = collections.defaultdict(list)
+    import json
+    for line in open(STRICT):
+        r = json.loads(line)
+        if r["kset"] == "textbook" and (r["run"], r["model"]) in labels:
+            ok = bool(r.get("strict_ok"))
+            out[labels[(r["run"], r["model"])]].append((r["kernel"], ok and bool(r["first"]), ok and bool(r["final"])))
+    return {label: out[label] for _, _, label in VARIANTS}
+
+
+def srate(cells, final):
+    return sum(c[2 if final else 1] for c in cells) / len(cells)
+
+
+def sboot(cells, final, n=2000, seed=0):
+    """95% interval of the strict rate, bootstrap over kernels (as desc_analysis.bootstrap)."""
+    import random
+    by = collections.defaultdict(list)
+    for c in cells:
+        by[c[0]].append(c)
+    ks, rng, vals = sorted(by), random.Random(seed), []
+    for _ in range(n):
+        vals.append(srate([c for k in (rng.choice(ks) for _ in ks) for c in by[k]], final))
+    vals.sort()
+    return vals[int(0.025 * (n - 1))], vals[int(0.975 * (n - 1))]
 
 
 def speeds(size):
@@ -93,22 +136,22 @@ def axis(options, body):
 
 
 def colour(label):
-    return "rkPlum" if label.startswith("Claude") else "rkCoral"
+    return "grpClaude" if label.startswith("Claude") else "grpOpen"
 
 
 def fig_pass(cells):
-    rows = sorted(((rate(c, False), rate(c, True), l) for l, c in cells.items()), reverse=True)
+    rows = sorted(((srate(c, False), srate(c, True), l) for l, c in cells.items()), reverse=True)
     n = len(rows)
     body = []
-    for col in ("rkPlum", "rkCoral"):
+    for col in ("grpClaude", "grpOpen"):
         sel = [(n - 1 - i, f, r) for i, (f, r, l) in enumerate(rows) if colour(l) == col]
         body.append("\\addplot[repaired=%s, forget plot] coordinates {%s};" % (col, coords((100 * r, y) for y, f, r in sel)))
         body.append("\\addplot[firsttry=%s, forget plot] coordinates {%s};" % (col, coords((100 * f, y) for y, f, r in sel)))
-    body += ["\\addlegendimage{area legend, firsttry=rkPlum}\\addlegendentry{Claude}",
-             "\\addlegendimage{area legend, firsttry=rkCoral}\\addlegendentry{open-weight}",
+    body += ["\\addlegendimage{area legend, firsttry=grpClaude}\\addlegendentry{Claude}",
+             "\\addlegendimage{area legend, firsttry=grpOpen}\\addlegendentry{open-weight}",
              "\\addlegendimage{area legend, firsttry=rkGrey}\\addlegendentry{first try}",
              "\\addlegendimage{area legend, repaired=rkGrey}\\addlegendentry{after repair}"]
-    return axis("xbar, bar shift=0pt, bar width=4.5pt, scale only axis, width=0.46\\linewidth, height=6.2cm, xmin=0, xmax=100, "
+    return axis("xbar, bar shift=0pt, bar width=4.5pt, scale only axis, width=0.46\\linewidth, height=7.8cm, xmin=0, xmax=100, "
                 "xtick={0,25,50,75,100}, xmajorgrids, xlabel={pass rate (\\%%)}, ytick={0,...,%d}, yticklabels={%s}, "
                 "ymin=-0.7, ymax=%g, legend columns=4, legend style={at={(1,1.02)}, anchor=south east}" % (n - 1, ticks(l for _, _, l in reversed(rows)), n - 0.3), body)
 
@@ -117,27 +160,28 @@ def fig_speed():
     small, large = speeds("small"), speeds("large")
     labels = sorted(small, key=lambda l: small[l][0])
     body = []
-    for data, shift, mark, col, name in ((small, 0.17, "*", "rkPlum", "small"), (large, -0.17, "square*", "rkCoral", "large")):
+    for data, shift, mark, col, name in ((small, 0.17, "*", "seqDark", "small"), (large, -0.17, "square*", "seqLight", "large")):
         pts = " ".join("(%g,%g) += (%g,0) -= (%g,0)" % (data[l][0], y + shift, data[l][2] - data[l][0], data[l][0] - data[l][1])
                        for y, l in enumerate(labels))
         body.append("\\addplot[only marks, mark=%s, mark size=1.4pt, color=%s, error bars/.cd, x dir=both, x explicit] "
                     "coordinates {%s};\\addlegendentry{%s}" % (mark, col, pts, name))
     body.append("\\draw[rkGrey, dashed] (axis cs:1,-1) -- (axis cs:1,%d);" % len(labels))
     return axis("xmode=log, xmin=0.4, xmax=8, xtick={0.5,1,2,4}, xticklabels={0.5,1,2,4}, xmajorgrids, scale only axis, "
-                "width=0.47\\linewidth, height=6.2cm, xlabel={speedup over gcc -O3 -march=native}, ytick={0,...,%d}, yticklabels={%s}, "
+                "width=0.47\\linewidth, height=7.8cm, xlabel={speedup over gcc -O3 -march=native}, ytick={0,...,%d}, yticklabels={%s}, "
                 "ymin=-0.7, ymax=%g, legend pos=south east" % (len(labels) - 1, ticks(labels), len(labels) - 0.3), body)
 
 
 def fig_summary(cells):
     speed = speeds("small")
-    first = {l: (rate(c, False), *bootstrap(c, lambda cs: rate(cs, False))) for l, c in cells.items()}
+    first = {l: (srate(c, False), *sboot(c, False)) for l, c in cells.items()}
     body = []
-    for col in ("rkPlum", "rkCoral"):
+    for col in ("grpClaude", "grpOpen"):
         pts = " ".join("(%g,%g) += (%g,%g) -= (%g,%g)" % (
             100 * f[0], speed[l][0], 100 * (f[2] - f[0]), speed[l][2] - speed[l][0], 100 * (f[0] - f[1]),
             speed[l][0] - speed[l][1]) for l, f in first.items() if colour(l) == col)
-        body.append("\\addplot[only marks, mark=*, mark size=1.2pt, color=%s, error bars/.cd, x dir=both, x explicit, "
-                    "y dir=both, y explicit, error bar style={line width=0.3pt, opacity=0.5}] coordinates {%s};" % (col, pts))
+        body.append("\\addplot[only marks, mark=%s, mark size=1.4pt, color=%s, error bars/.cd, x dir=both, x explicit, "
+                    "y dir=both, y explicit, error bar style={line width=0.3pt, opacity=0.5}] coordinates {%s};"
+                    % ("*" if col == "grpClaude" else "triangle*", col, pts))
     for l, f in first.items():
         body.append("\\node[font=\\tiny, text=rkGrey, anchor=%s, inner sep=1.5pt] at (axis cs:%g,%g) {%s};"
                     % (SHORT[l][1], 100 * f[0], speed[l][0], SHORT[l][0]))
@@ -162,7 +206,7 @@ def fig_failures():
     for cat, name, col in CATEGORIES:
         if any(counts[k][cat] for k in rows):
             pts = coords((100 * counts[k][cat] / sum(counts[k].values()), y) for y, k in enumerate(rows))
-            body.append("\\addplot[fill=%s, draw=white, line width=0.4pt] coordinates {%s};\\addlegendentry{%s %s}"
+            body.append("\\addplot[%s, draw=white, line width=0.4pt] coordinates {%s};\\addlegendentry{%s %s}"
                         % (col, pts, cat, name))
     return axis("xbar stacked, bar width=6pt, scale only axis, width=0.56\\linewidth, height=4.2cm, xmin=0, xmax=100, xtick={0,25,50,75,100}, "
                 "xlabel={share of failed attempts (\\%%)}, ytick={0,...,%d}, yticklabels={%s}, ymin=-0.7, ymax=%g, "
@@ -182,8 +226,8 @@ def fig_repair(cells):
         t1 = sum(tokens(c[0]) for c in cs) / len(cs) / 1000
         res = [(k * t1, 100 * sum(1 - math.comb(len(t) - sum(t), k) / math.comb(len(t), k) for t in tasks.values() if len(t) >= k)
                 / sum(len(t) >= k for t in tasks.values())) for k in range(1, 6)]
-        panels.append("\\nextgroupplot[title={%s}]\n\\addplot[rkPlum, mark=*, mark size=1pt] coordinates {%s};\n"
-                      "\\addplot[rkCoral, dashed, mark=o, mark size=1pt] coordinates {%s};" % (label, coords(rep), coords(res)))
+        panels.append("\\nextgroupplot[title={%s}]\n\\addplot[seqDark, mark=*, mark size=1pt] coordinates {%s};\n"
+                      "\\addplot[seqLight, dashed, mark=o, mark size=1pt] coordinates {%s};" % (label, coords(rep), coords(res)))
     panels[0] += "\\addlegendentry{repair}\\addlegendentry{resampling}"
     return ("\\begin{tikzpicture}\n\\begin{groupplot}[%s, group style={group size=2 by %d, horizontal sep=0.7cm, "
             "vertical sep=1.1cm, xlabels at=edge bottom, ylabels at=edge left}, width=0.53\\linewidth, height=3.4cm, "
@@ -196,13 +240,13 @@ def fig_kernels(cells):
     labels = list(cells)
     panels = []
     for final, title in ((False, "first try"), (True, "after repair")):
-        pts = " ".join("(%d,%d) [%g]" % (x, y, 100 * rate([c for c in cells[l] if c[0]["kernel"] == k], final))
+        pts = " ".join("(%d,%d) [%g]" % (x, y, 100 * srate([c for c in cells[l] if c[0] == k], final))
                        for y, k in enumerate(KERNELS) for x, l in enumerate(labels))
         panels.append("\\nextgroupplot[title={%s}%s]\n\\addplot[matrix plot*, mesh/cols=%d, point meta=explicit] "
                       "coordinates {%s};" % (title, ", colorbar" if final else "", len(labels), pts))
     return ("\\begin{tikzpicture}\n\\begin{groupplot}[%s, group style={group size=2 by 1, horizontal sep=0.4cm, "
             "yticklabels at=edge left}, width=0.5\\textwidth, height=9cm, enlargelimits=false, y dir=reverse, "
-            "colormap name=rocket, point meta min=0, point meta max=100, "
+            "colormap name=mako, point meta min=0, point meta max=100, "
             "xtick={0,...,%d}, xticklabels={%s}, xticklabel style={rotate=60, anchor=east, font=\\tiny}, "
             "ytick={0,...,%d}, yticklabels={%s}, yticklabel style={font=\\tiny\\ttfamily}, "
             "colorbar style={y dir=normal, width=0.2cm, ytick={0,50,100}, yticklabel style={font=\\tiny}}]\n%s\n\\end{groupplot}\n"
@@ -215,9 +259,11 @@ def main():
     p.add_argument("--out", default=os.path.join(ROOT, "results", "paper_plots"))
     out = p.parse_args().out
     os.makedirs(out, exist_ok=True)
-    cells = load()
+    # fig_failures comes from WS9 (step3/fig_failures.tex, seven models) and fig_repair from WS8
+    # (fig_repair_final.tex, fresh resampling); the old generators below are kept but not run.
+    cells = load_strict()
     figures = {"fig_summary": fig_summary(cells), "fig_pass": fig_pass(cells), "fig_speed": fig_speed(),
-               "fig_failures": fig_failures(), "fig_repair": fig_repair(cells), "fig_kernels": fig_kernels(cells)}
+               "fig_kernels": fig_kernels(cells)}
     for name, tex in figures.items():
         with open(os.path.join(out, name + ".tex"), "w") as f:
             f.write(tex)
