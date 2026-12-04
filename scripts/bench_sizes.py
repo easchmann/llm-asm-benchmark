@@ -23,6 +23,14 @@ Rules
 - Programs without a final timing row at a size are run in check mode here: executable = bench.c + ref.c (compiled -O2
   -I common, from the HARNESS_REV files) + the answer object, run under the harness limits (120 s wall, 300 s CPU, 4000
   MB address space). The row is marked source "check". No time is taken from these runs.
+- A program with status timeout at a size (the timing process kills a run after 120 s wall / 300 s CPU, and the
+  check above has the same limits) is run again in check mode at that size without those limits (--long-seconds wall and
+  CPU, default 3600). If it then computes the correct result its status becomes ok_slow (counts as correct at the
+  benchmark size, the way the paper counts the programs that exceed the timing limit but compute the right result); any
+  other outcome is kept (wrong_large, crash) and a run that exceeds even --long-seconds stays timeout, which does not
+  count as correct. Results are cached in long_checks.jsonl.
+- Identical programs (same kernel and object hash) are checked once; check results are cached in checks.jsonl so that
+  an interrupted run resumes.
 - A cell counts as correct at the benchmark sizes if status is ok at both sizes.
 
 usage: python3 scripts/bench_sizes.py --freeze DIR --codes DIR --out DIR [--jobs 8]
@@ -121,6 +129,34 @@ class Checker:
             self.objs[kernel] = objs
         return self.objs[kernel]
 
+    def run_long(self, kernel, path, size, seconds):
+        with tempfile.TemporaryDirectory(prefix="bsz_", dir=self.work) as tmp:
+            obj, exe = os.path.join(tmp, "a.o"), os.path.join(tmp, "a")
+            subprocess.run(["gcc", *(C_FLAGS if path.endswith(".c") else []), "-c", path, "-o", obj], check=True)
+            subprocess.run(["gcc", *self.harness(kernel), obj, "-o", exe, "-lm"], check=True)
+
+            def lim():
+                resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))
+                resource.setrlimit(resource.RLIMIT_AS, (P.MEM_MB << 20, P.MEM_MB << 20))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
+            t0 = time.time()
+            try:
+                p = subprocess.run([exe, size, "check"], capture_output=True, text=True, timeout=seconds, preexec_fn=lim)
+                rc, out = p.returncode, p.stdout
+            except subprocess.TimeoutExpired:
+                rc, out = None, ""
+            lines = out.strip().splitlines()
+            if rc is None or rc == -24:
+                row = {"status": "timeout"}
+            elif rc < 0:
+                row = {"status": "crash", "signal": -rc}
+            elif lines and lines[-1].startswith("{"):
+                row = json.loads(lines[-1])
+            else:
+                row = {"status": "error"}
+            row["seconds"] = round(time.time() - t0, 1)
+            return row
+
     def run(self, kernel, path):
         with tempfile.TemporaryDirectory(prefix="bsz_", dir=self.work) as tmp:
             obj, exe = os.path.join(tmp, "a.o"), os.path.join(tmp, "a")
@@ -158,6 +194,7 @@ def main():
     p.add_argument("--codes", required=True, help="dir with <run>/code from scripts/answer_code.py")
     p.add_argument("--out", required=True)
     p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--long-seconds", type=int, default=3600)
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     work = os.path.join(args.out, "build")
@@ -212,14 +249,54 @@ def main():
     print(f"{len(answers)} final passing answers, {len(todo)} without a timing row at both sizes: running checks")
 
     checker = Checker(desc, work)
-    for a in todo:   # build each kernel's harness once, serially
+    cache_path = os.path.join(args.out, "checks.jsonl")
+    cache = {}
+    if os.path.exists(cache_path):
+        for l in open(cache_path):
+            r = json.loads(l)
+            cache[r["key"]] = r["res"]
+    groups = collections.defaultdict(list)
+    for a in todo:
+        groups[f"{a['kernel']} {a['hash']}"].append(a)
+    pending = [(k, v[0]) for k, v in sorted(groups.items()) if k not in cache]
+    print(f"{len(groups)} distinct programs to check, {len(pending)} not in the cache", flush=True)
+    for _, a in pending:   # build each kernel's harness once, serially
         checker.harness(a["kernel"])
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda a: checker.run(a["kernel"], a["path"]), todo))
-    for a, res in zip(todo, results):
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool, open(cache_path, "a") as f:
+        for (k, a), res in zip(pending, pool.map(lambda t: checker.run(t[1]["kernel"], t[1]["path"]), pending)):
+            cache[k] = res
+            f.write(json.dumps({"key": k, "res": res}) + "\n")
+            f.flush()
+    for a in todo:
+        res = cache[f"{a['kernel']} {a['hash']}"]
         for s in P.SIZES:
             if s not in a["sizes"]:
                 a["sizes"][s] = {"status": res[s]["status"], "source": "check"}
+
+    slow = {}
+    for a in answers:
+        for s in P.SIZES:
+            if a["sizes"][s]["status"] == "timeout":
+                slow.setdefault((a["kernel"], a["hash"], s), a["path"])
+    long_path = os.path.join(args.out, "long_checks.jsonl")
+    long_cache = {}
+    if os.path.exists(long_path):
+        for l in open(long_path):
+            r = json.loads(l)
+            long_cache[r["key"]] = r["res"]
+    pend = [(k, v) for k, v in sorted(slow.items()) if " ".join(k) not in long_cache]
+    print(f"{len(slow)} distinct programs with a timeout, {len(pend)} to run without the timing limits", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool, open(long_path, "a") as f:
+        for (k, _), res in zip(pend, pool.map(lambda t: checker.run_long(t[0][0], t[1], t[0][2], args.long_seconds), pend)):
+            long_cache[" ".join(k)] = res
+            f.write(json.dumps({"key": " ".join(k), "res": res}) + "\n")
+            f.flush()
+    for a in answers:
+        for s in P.SIZES:
+            if a["sizes"][s]["status"] == "timeout":
+                res = long_cache[" ".join((a["kernel"], a["hash"], s))]
+                a["sizes"][s] = {"status": "ok_slow" if res["status"] == "ok" else res["status"],
+                                 "source": a["sizes"][s]["source"] + "+long"}
 
     with open(os.path.join(args.out, "sizes.jsonl"), "w") as f:
         for a in answers:

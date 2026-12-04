@@ -18,7 +18,8 @@ Fields
   cpp_rescue       the cell's final record failed with a C-preprocessor error and a round that failed with it passes
                    when its '#' comment lines are turned into '//' comments (cpp_recheck.py); information only, such a
                    cell is not strict_ok because its final answer fails the visible tests
-  scale            for a final passing answer: "ok" if the status is ok at both benchmark sizes, else
+  scale            for a final passing answer: "ok" if the status is ok (or ok_slow: exceeded the 120 s timing limit but
+                   computes the correct result when run without it, see bench_sizes.py) at both benchmark sizes, else
                    "<size>:<status>[,<size>:<status>]" (bench_sizes.py); null otherwise
   poison           for a final passing answer: "pass" if it passes with poisoned registers, "fail" if it fails
                    that while its control build passes, "control_fail" if its control build fails, "missing" if the
@@ -116,7 +117,7 @@ def main():
                 row = {"kernel_set": kset, "variant": label, "run": run, "model": model, "display_name": display,
                        "cohort": cohort, "kernel": kernel, "level": level, "repeat": repeat, "cell": cell,
                        "state": "no answer", "first": False, "final": False, "final_round": None, "final_stage": None,
-                       "cpp_rescue": False, "scale": None, "poison": None, "heldout": None, "heldout_nan_only": False,
+                       "cpp_rescue": False, "scale": None, "scale_slow": False, "poison": None, "heldout": None, "heldout_nan_only": False,
                        "strict_ok": False, "strict_first": False}
                 if rounds and rounds[0]["stage"] != "no_answer":
                     last = rounds[-1]
@@ -130,7 +131,8 @@ def main():
                         if s is None:
                             row["scale"] = "missing"
                         else:
-                            bad = [f"{z}:{s[z]}" for z in ("small", "large") if s[z] != "ok"]
+                            bad = [f"{z}:{s[z]}" for z in ("small", "large") if s[z] not in ("ok", "ok_slow")]
+                            row["scale_slow"] = "ok_slow" in (s["small"], s["large"])
                             row["scale"] = ",".join(bad) if bad else "ok"
                         ctl, pz = poison.get(f"{run} {cell} control"), poison.get(f"{run} {cell} poisoned")
                         row["poison"] = ("missing" if not ctl or not pz else "control_fail" if ctl["stage"] != "pass"
