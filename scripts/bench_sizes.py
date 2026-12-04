@@ -33,7 +33,9 @@ Rules
   an interrupted run resumes.
 - A cell counts as correct at the benchmark sizes if status is ok at both sizes.
 
-usage: python3 scripts/bench_sizes.py --freeze DIR --codes DIR --out DIR [--jobs 8]
+usage: python3 scripts/bench_sizes.py --freeze DIR --codes DIR --out DIR [--jobs 8] [--long-seconds 3600]
+          [--skip-long KERNEL...] [--sizes-file NAME]   (--skip-long leaves those kernels' timeouts as timeout and
+          writes NAME, for a provisional result while the slow runs of those kernels are still going)
 """
 
 import argparse
@@ -195,9 +197,12 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--jobs", type=int, default=8)
     p.add_argument("--long-seconds", type=int, default=3600)
+    p.add_argument("--skip-long", nargs="*", default=[], help="kernels whose timeouts are not rerun (they stay timeout)")
+    p.add_argument("--sizes-file", default="sizes.jsonl", help="name of the result file in --out")
+    p.add_argument("--work", help="scratch directory (default: OUT/build); use another one for a second run in the same OUT")
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    work = os.path.join(args.out, "build")
+    work = args.work or os.path.join(args.out, "build")
     desc = harness_source(os.path.join(work, "harness_src"))
     ids = harness_ids(desc)
 
@@ -276,7 +281,7 @@ def main():
     slow = {}
     for a in answers:
         for s in P.SIZES:
-            if a["sizes"][s]["status"] == "timeout":
+            if a["sizes"][s]["status"] == "timeout" and a["kernel"] not in args.skip_long:
                 slow.setdefault((a["kernel"], a["hash"], s), a["path"])
     long_path = os.path.join(args.out, "long_checks.jsonl")
     long_cache = {}
@@ -284,7 +289,8 @@ def main():
         for l in open(long_path):
             r = json.loads(l)
             long_cache[r["key"]] = r["res"]
-    pend = [(k, v) for k, v in sorted(slow.items()) if " ".join(k) not in long_cache]
+    # the quick ones first (the O(n^2) fft programs of the library set take about 0.5-2 h each at the large size)
+    pend = [(k, v) for k, v in sorted(slow.items(), key=lambda kv: (kv[0][0] == "fft", kv[0])) if " ".join(k) not in long_cache]
     print(f"{len(slow)} distinct programs with a timeout, {len(pend)} to run without the timing limits", flush=True)
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool, open(long_path, "a") as f:
         for (k, _), res in zip(pend, pool.map(lambda t: checker.run_long(t[0][0], t[1], t[0][2], args.long_seconds), pend)):
@@ -293,12 +299,12 @@ def main():
             f.flush()
     for a in answers:
         for s in P.SIZES:
-            if a["sizes"][s]["status"] == "timeout":
+            if a["sizes"][s]["status"] == "timeout" and a["kernel"] not in args.skip_long:
                 res = long_cache[" ".join((a["kernel"], a["hash"], s))]
                 a["sizes"][s] = {"status": "ok_slow" if res["status"] == "ok" else res["status"],
                                  "source": a["sizes"][s]["source"] + "+long"}
 
-    with open(os.path.join(args.out, "sizes.jsonl"), "w") as f:
+    with open(os.path.join(args.out, args.sizes_file), "w") as f:
         for a in answers:
             f.write(json.dumps({"run": a["run"], "cell": a["cell"], "model": a["model"], "kernel": a["kernel"],
                                 "kernel_set": a["kernel_set"], "round": a["round"], "hash": a["hash"],
