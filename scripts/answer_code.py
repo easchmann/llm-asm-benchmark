@@ -76,7 +76,7 @@ def main():
             k = tag(r)
             if k not in latest or r["time"] >= latest[k]["time"]:
                 latest[k] = r
-        outdir = os.path.join(args.out, "code", run)
+        outdir = os.path.join(args.out, run, "code")
         os.makedirs(outdir, exist_ok=True)
         for r in records:
             want = r.get("asm_sha")

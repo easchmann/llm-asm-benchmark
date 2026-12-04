@@ -5,7 +5,8 @@
 # (directives the answer uses on purpose are kept) and run through the usual check, in order; the cell counts as rescued
 # at the first round that then passes. The official harness and results are not touched.
 # usage: python3 scripts/cpp_recheck.py RUN_DIR... --out DIR [--jobs 12] > cpp_recheck.md
-# results are cached in DIR/cpp_recheck.jsonl
+#        a RUN_DIR may be RECORDS_DIR=CODE_DIR (records from a frozen copy without code/, code from CODE_DIR/code)
+# results are cached in DIR/cpp_recheck.jsonl; the final attempt of a cell is the one that finished last by its time field
 
 import argparse
 import collections
@@ -55,7 +56,8 @@ def main():
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     cells, totals = [], collections.Counter()
-    for d in args.run_dirs:
+    for arg in args.run_dirs:
+        d, codes = arg.split("=", 1) if "=" in arg else (arg, arg)
         run_name = os.path.basename(os.path.normpath(d))
         for rounds in trajectories(load_records(d)).values():
             last = rounds[-1]
@@ -63,7 +65,7 @@ def main():
                 continue
             totals[run_name, last["model"]] += 1
             if last["stage"] != "pass" and cpp_failed(last):
-                hits = [(r, answer_file(d, r)) for r in rounds if cpp_failed(r)]
+                hits = [(r, answer_file(codes, r)) for r in rounds if cpp_failed(r)]
                 cells.append((run_name, last["model"], last["kernel"], last["cell"], [(r["round"], f) for r, f in hits if f]))
     cache_path = os.path.join(args.out, "cpp_recheck.jsonl")
     cache = {}
