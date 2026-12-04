@@ -216,6 +216,7 @@ def main():
     if a.test:
         perf_run.MAX_TRIES = 1           # prototype host is shared: no retries, no warm-up
     else:
+        perf_run.ONLY_KERNELS = {k for k, _ in progs}   # warm up with the kernels of the selection only
         perf_run.warm_up(builder, machine, log)
     rng = random.Random(a.seed)
     jobs = [(rep, g, key, size) for rep in range(1, a.reps + 1) for g in CORE_GROUPS for key in progs for size in SIZES]
