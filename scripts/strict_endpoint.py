@@ -185,8 +185,8 @@ def main():
             a, b = 100 * c["strict_first"] / c["cells"], 100 * c["strict_ok"] / c["cells"]
             p = paper.get(name) or paper.get(name.replace(" (no reasoning)", " (\"no reasoning\")"))
             seen.add(name)
-            f.write(f"| {name} | {a:.1f} | {p[0] if p else '-'} | {f'{a - p[0]:+.1f}' if p else '-'} | {b:.1f} | "
-                    f"{p[1] if p else '-'} | {f'{b - p[1]:+.1f}' if p else '-'} |\n")
+            f.write(f"| {name} | {a:.4f} | {p[0] if p else '-'} | {f'{a - p[0]:+.4f}' if p else '-'} | {b:.4f} | "
+                    f"{p[1] if p else '-'} | {f'{b - p[1]:+.4f}' if p else '-'} |\n")
         f.write(f"\nPaper variants without a match in the rebuilt data: {sorted(set(paper) - seen)}\n")
         f.write("\n## Missing checks (final passing answers without a row in the check; counted as not ok)\n\n")
         f.write(", ".join(f"{k}: {v}" for k, v in sorted(missing.items())) or "none")
