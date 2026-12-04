@@ -4,6 +4,7 @@
 
 import argparse
 import collections
+import datetime
 
 from gen_desc import load_records
 from md import heading, table
@@ -31,7 +32,17 @@ CATEGORY = {
 }
 
 
-def trajectories(records):
+def finished_at(attempt):
+    """when an attempt ended: the time of its last record (all timestamps carry the same UTC offset format)"""
+    return datetime.datetime.strptime(attempt[-1]["time"], "%Y-%m-%dT%H:%M:%S%z")
+
+
+def trajectories(records, by_time=True):
+    """one list of round records per cell: the final attempt.
+    An attempt starts at a round-0 record and is complete if its last record has a stop_reason (an attempt that ended
+    without an answer is complete, with stop_reason api_error). Cells with several complete attempts (a retry after a
+    gateway time-out or truncation) take the attempt that finished last by its time field; by_time=False takes the
+    last one in file order, which picks an earlier failed attempt when the retry sits in an earlier file."""
     attempts = collections.defaultdict(list)
     for r in records:
         if r["round"] == 0:
@@ -42,7 +53,7 @@ def trajectories(records):
     for cell, tries in attempts.items():
         complete = [t for t in tries if t[-1].get("stop_reason")]
         if complete:
-            cells[cell] = complete[-1]
+            cells[cell] = max(complete, key=finished_at) if by_time else complete[-1]
     return cells
 
 
