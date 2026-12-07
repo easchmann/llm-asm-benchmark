@@ -5,7 +5,7 @@
 #    *-rerun*, which trajectories() resolves by keeping the last complete try in file order)
 #  - for desc_lib (merged from two worktrees): every shard file name is unique and, for cells with complete tries in
 #    both sources, the kept try comes from the later shard
-# usage: python3 scripts/freeze_check.py ~/paper_gaps/freeze/results
+# usage: python3 scripts/freeze_check.py $FREEZE_DIR/results
 import collections
 import json
 import os

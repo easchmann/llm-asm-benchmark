@@ -2,11 +2,11 @@
 # Freeze of the paper's run records: copy results/<run>/{calls,RUN.txt} of the paper's runs into one read-only tree,
 # with desc_lib merged from ~/llm-asm-lib (old models) and ~/llm-asm-newmodels (new models, GLM and Kimi-K3 reruns),
 # check it (freeze_check.py), write the manifest (manifest.py), SHA256SUMS, chmod -R a-w, then touch FROZEN.
-# usage: scripts/freeze.sh [target]        (default ~/paper_gaps/freeze; refuses to run if target/FROZEN exists)
+# usage: scripts/freeze.sh [target]        (default $FREEZE_DIR; refuses to run if target/FROZEN exists)
 #        NO_LOCK=1 scripts/freeze.sh /tmp/x  (dry run into a scratch dir: no chmod, no FROZEN)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-T=${1:-$HOME/paper_gaps/freeze}
+T=${1:-${FREEZE_DIR:?give a target or set FREEZE_DIR}}
 NM=$HOME/llm-asm-newmodels/results
 LIB=$HOME/llm-asm-lib/results
 RUNS="desc_full desc_claude desc_viac desc_thinking desc_spark desc_lib desc_plan desc_refplan"

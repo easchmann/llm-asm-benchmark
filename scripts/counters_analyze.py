@@ -3,8 +3,8 @@
 #   1. counters per unit of work for the best LLM answers vs gcc -O3, clang -O3 and OpenBLAS (both sizes)
 #   2. summary vs gcc -O3: instruction factor, IPC factor, miss ratios (geomean over kernels)
 #   3. BLAS-3 at the large size: misses per flop and achieved bandwidth, best and median LLM answers vs OpenBLAS
-# usage: python3 -I scripts/counters_analyze.py --perf ~/paper_gaps/counters/perf --sel ~/paper_gaps/counters/selection.json \
-#            [--tex ~/paper_gaps/counters/tables.tex] > ~/paper_gaps/counters/counters.md
+# usage: python3 -I scripts/counters_analyze.py --perf $OUT/perf --sel $OUT/selection.json \
+#            [--tex $OUT/tables.tex] > $OUT/counters.md
 import argparse
 import collections
 import json

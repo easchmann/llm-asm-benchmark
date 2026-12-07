@@ -2,7 +2,7 @@
 # result manifest of the frozen data set: one row per (run, variant, kernel set) with the model id, display name,
 # reasoning setting, cells expected / attempted / answered / no answer / interrupted, pass first try and after repair,
 # and the paper's cohort; optional check against the pass-rate table of the paper (tab:pass)
-# usage: python3 scripts/manifest.py --results ~/paper_gaps/freeze/results [--out manifest.csv] [--check-tab 05-results.tex]
+# usage: python3 scripts/manifest.py --results $FREEZE_DIR/results [--out manifest.csv] [--check-tab 05-results.tex]
 #
 # Definitions (as the paper's scripts: desc_repair.trajectories, desc_analysis.rate):
 #   attempted   cells with at least one record

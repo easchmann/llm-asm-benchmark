@@ -4,8 +4,9 @@
 # of the core's CCX and the Data Fabric DRAM channels of the core's NUMA node. Same machine code as the main timings
 # (the stripped-object hash is checked against the selection), same pinning and busy checks as perf_run.py.
 # usage (supercomp01a, under the timing lock):
-#   flock ~/paper_gaps/locks/zen2.lock python3 scripts/counters_measure.py --sel ~/paper_gaps/counters/selection.json \
-#       --out ~/paper_gaps/counters/perf [--reps 2] [--core 20]
+# LOCK: the lock file every timing job holds; OUT: output directory of the counter session
+#   flock $LOCK python3 scripts/counters_measure.py --sel $OUT/selection.json \
+#       --out $OUT/perf [--reps 2] [--core 20]
 # --test: allow another host (prototype; numbers not for the paper)
 import argparse
 import json

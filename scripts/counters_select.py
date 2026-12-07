@@ -3,7 +3,8 @@
 # (cycles, instructions, branch misses, L1D read misses, L2 demand misses), LLM answers vs gcc/clang -O3 and OpenBLAS.
 # Per (model, kernel): the best answer = highest geomean speedup over gcc-O2-v3 across both sizes (ok at both sizes),
 # and the median answer (median of that geomean among the model's passing programs), from the main runs.
-# usage: python3 -I scripts/counters_select.py --out ~/paper_gaps/counters/selection.json > ~/paper_gaps/counters/existing_counters.md
+# OUT: output directory of the counter session
+# usage: python3 -I scripts/counters_select.py --out $OUT/selection.json > $OUT/existing_counters.md
 import argparse
 import json
 import math

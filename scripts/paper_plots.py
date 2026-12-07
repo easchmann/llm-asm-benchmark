@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # pgfplots figures for the paper: python3 scripts/paper_plots.py [--out results/paper_plots]
-# WS-Z: 21 variants; pass rates are the strict endpoint over all requested cells (WS2, cells.jsonl);
-# speed from the unlimited/retimed textbook report
+# 21 variants; pass rates are the strict endpoint over all requested cells (cells.jsonl);
+# speed from the textbook report without the time limit
+# inputs: FREEZE_DIR (frozen run records), STRICT_CELLS (strict endpoint per cell), PERF_REPORT (textbook speed report)
 # each <out>/fig_*.tex goes into its figure environment with \input; colours and fill styles from pinkteal.sty (seaborn colorblind and mako), bar styles from figures/preamble.tex
 
 import argparse
@@ -15,9 +16,9 @@ from desc_analysis import bootstrap, rate, short
 from desc_repair import trajectories
 from gen_desc import ROOT, load_records
 
-PERF = os.path.expanduser("~/paper_gaps/analysis_unlimited/report_textbook.md")   # unlimited rerun + histogram retime
-RESULTS = os.path.expanduser("~/paper_gaps/freeze/results")                       # frozen run records
-STRICT = os.path.expanduser("~/paper_gaps/analysis_unlimited/strict/cells.jsonl")  # WS2 strict endpoint per requested cell
+PERF = os.environ.get("PERF_REPORT", os.path.join(ROOT, "results", "perf_unlimited", "report_textbook.md"))  # textbook speed, no time limit
+RESULTS = os.path.join(os.environ.get("FREEZE_DIR", os.path.join(ROOT, "freeze")), "results")  # frozen run records
+STRICT = os.environ.get("STRICT_CELLS", os.path.join(ROOT, "results", "strict", "cells.jsonl"))  # strict endpoint per requested cell
 FAILURES = os.path.join(ROOT, "results", "error_analysis", "failures.csv")
 VARIANTS = [
     ("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
@@ -77,7 +78,7 @@ def load():
 
 
 def load_strict():
-    """label -> list of (kernel, first, final): strict pass (WS2) of every requested textbook cell."""
+    """label -> list of (kernel, first, final): strict pass of every requested textbook cell."""
     labels = {(run, model): label for run, model, label in VARIANTS}
     out = collections.defaultdict(list)
     import json
@@ -259,8 +260,7 @@ def main():
     p.add_argument("--out", default=os.path.join(ROOT, "results", "paper_plots"))
     out = p.parse_args().out
     os.makedirs(out, exist_ok=True)
-    # fig_failures comes from WS9 (step3/fig_failures.tex, seven models) and fig_repair from WS8
-    # (fig_repair_final.tex, fresh resampling); the old generators below are kept but not run.
+    # fig_failures (seven models) and fig_repair (fresh resampling, scripts/resample.py budget) are made separately; the old generators below are kept but not run.
     cells = load_strict()
     figures = {"fig_summary": fig_summary(cells), "fig_pass": fig_pass(cells), "fig_speed": fig_speed(),
                "fig_kernels": fig_kernels(cells)}

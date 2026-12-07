@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # tables for paper_inputs.md from the frozen manifest: cohort definitions and totals, the pass-rate table (tab:pass)
 # in LaTeX, and the "no answer" / interrupted table for Threats
-# usage: python3 scripts/manifest_report.py ~/paper_gaps/freeze/manifest.csv [05-results.tex (keep tab:pass's row order)]
+# usage: python3 scripts/manifest_report.py $FREEZE_DIR/manifest.csv [05-results.tex (keep tab:pass's row order)]
 import collections
 import csv
 import sys
