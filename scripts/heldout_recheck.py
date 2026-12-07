@@ -156,10 +156,12 @@ def driver_hash(kernel):
 
 
 def same_code(path, want):
-    """the code file is the one the record was graded on (gen_desc saves asm.rstrip() + newline, asm_sha = sha(asm))"""
+    """the code file is the one the record was graded on (gen_desc saves asm.rstrip() + newline, asm_sha = sha(asm)):
+    its hash matches with the trailing whitespace the reply had, which is any run of blank lines"""
     text = open(path).read()
-    return want is None or any(hashlib.sha256(t.encode()).hexdigest()[:12] == want
-                               for t in (text, text[:-1], text.rstrip()))
+    body = text.rstrip()
+    wanted = {hashlib.sha256((body + tail).encode()).hexdigest()[:12] for tail in ("",) + tuple("\n" * k for k in range(1, 12))}
+    return want is None or want in wanted or hashlib.sha256(text[:-1].encode()).hexdigest()[:12] == want
 
 
 def answers_main(args):

@@ -6,7 +6,9 @@
 # answer cannot depend on them; the official harness leaves them as the test program had them (often zero).
 # Each answer is also rebuilt against the unchanged headers (control). The official harness and results are not touched.
 # usage: python3 scripts/poison_recheck.py RUN_DIR... --out DIR [--jobs 12] > recheck.md
-# results are cached in DIR/recheck.jsonl
+#        a RUN_DIR may be RECORDS_DIR=CODE_DIR (records from a frozen copy without code/, code from CODE_DIR/code)
+# results are cached in DIR/recheck.jsonl; rows already there are not rechecked (copy earlier rows in to skip them)
+# the final attempt of a cell is the one that finished last by its time field (desc_repair.trajectories)
 
 import argparse
 import collections
@@ -76,12 +78,13 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     inc = headers(args.out)
     answers = []
-    for d in args.run_dirs:
+    for arg in args.run_dirs:
+        d, codes = arg.split("=", 1) if "=" in arg else (arg, arg)
         run_name = os.path.basename(os.path.normpath(d))
         for rounds in trajectories(load_records(d)).values():
             r = rounds[-1]
             if r["stage"] == "pass":
-                answers.append((run_name, r["model"], r["kernel"], r["cell"], answer_file(d, r)))
+                answers.append((run_name, r["model"], r["kernel"], r["cell"], answer_file(codes, r)))
     cache_path = os.path.join(args.out, "recheck.jsonl")
     cache = {}
     if os.path.exists(cache_path):
