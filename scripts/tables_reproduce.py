@@ -20,7 +20,7 @@ def check(name, mine, paper, tol):
     return ok
 
 
-P("# Task 1: reproduction of the existing entries\n")
+P("# Reproduction of the existing table entries\n")
 P(f"Cells: {len(cells)} final attempts of desc_claude, desc_full, desc_thinking (final = attempt that finished last by `time`), "
   f"programs timed in the main timings plus the 9 untimed programs (own session). Tolerance for rounding to two decimals: {TOL}.\n")
 
