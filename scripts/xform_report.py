@@ -5,7 +5,7 @@
 #      gcc -O3, gcc -O3 -ffast-math, clang -O3), session-to-session spread
 #   2. the table of the paper (tab:xform): xC/O3 and, per model, geomean speed over gcc -O3 and over the control
 #   3. the fastest passing assembly of each kernel against the control
-# usage: python3 scripts/xform_report.py DIR [--paper ~/paper_review_1203/paper/sections/appendix.tex] > DIR/report.md
+# usage: python3 scripts/xform_report.py DIR [--paper SECTIONS/appendix.tex] > DIR/report.md
 import argparse
 import collections
 import json
@@ -19,9 +19,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_perf import Data, cells_of, geomean  # noqa: E402
 from perf_run import REFERENCE, SIZES, final, load_timings, valid_rows  # noqa: E402
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser("~")
 MAIN = os.path.join(HOME, "llm-asm-benchmark", "results", "perf")
-FREEZE = os.path.join(HOME, "paper_gaps", "freeze", "results")
+FREEZE = os.path.join(os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze")), "results")
 MODELS = [("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
           ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),
           ("desc_full", "moonshotai/Kimi-K3", "Kimi-K3")]
@@ -44,7 +45,7 @@ def paper_table(path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("dir")
-    p.add_argument("--paper", default=os.path.join(HOME, "paper_review_1203", "paper", "sections", "appendix.tex"))
+    p.add_argument("--paper", default=os.path.join(os.environ.get("PAPER_SECTIONS", "paper/sections"), "appendix.tex"))
     a = p.parse_args()
     rows = load_timings(a.dir)
     envs = [r for r in rows if r.get("type") == "env"]

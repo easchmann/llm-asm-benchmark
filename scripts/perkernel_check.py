@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Per-kernel speed table of the paper (tab:perkernel, speedup over gcc -O3 per kernel, geomean over the passing cells,
 # small and large size) recomputed from the main timings, and the cells that differ from the paper's table.
-# usage: python3 scripts/perkernel_check.py [--paper ~/paper_review_1203/paper/sections/appendix.tex] > report.md
+# usage: python3 scripts/perkernel_check.py [--paper SECTIONS/appendix.tex] > report.md
 import argparse
 import os
 import re
@@ -10,8 +10,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_perf import Data, cells_of, geomean  # noqa: E402
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser("~")
-FREEZE = os.path.join(HOME, "paper_gaps", "freeze", "results")
+FREEZE = os.path.join(os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze")), "results")
 MODELS = [("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
           ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),
           ("desc_full", "moonshotai/Kimi-K3", "Kimi-K3"),
@@ -21,7 +22,7 @@ SIZES = ["small", "large"]
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--paper", default=os.path.join(HOME, "paper_review_1203", "paper", "sections", "appendix.tex"))
+    p.add_argument("--paper", default=os.path.join(os.environ.get("PAPER_SECTIONS", "paper/sections"), "appendix.tex"))
     p.add_argument("--perf", default=os.path.join(HOME, "llm-asm-benchmark", "results", "perf"))
     p.add_argument("--tol", type=float, default=0.0151, help="differences up to this are rounding")
     a = p.parse_args()

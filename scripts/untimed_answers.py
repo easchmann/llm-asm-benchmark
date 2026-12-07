@@ -21,8 +21,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_repair import trajectories  # noqa: E402
 from gen_desc import DESC, extract_asm, load_records, sha  # noqa: E402
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser("~")
-FREEZE = os.path.join(HOME, "paper_gaps", "freeze", "results")
+FREEZE = os.path.join(os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze")), "results")
 MAIN = os.path.join(HOME, "llm-asm-benchmark", "results")
 PERF = {"desc_full": "perf", "desc_thinking": "perf", "desc_viac": "perf", "desc_claude": "perf",
         "desc_spark": os.path.join("desc_spark", "perf"), "desc_lib": "perf_lib"}

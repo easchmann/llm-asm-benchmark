@@ -25,6 +25,7 @@ MODELS = [("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
           ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),
           ("desc_full", "moonshotai/Kimi-K3", "Kimi-K3"),
           ("desc_full", "moonshotai/Kimi-K3.1-Pro", "Kimi-K3.1-Pro")]
+EXTRA = {"mimo": [("desc_full", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "MiMo-V2.6-Pro-RL")]}   # separate session, --models mimo
 KERNELS = ["2mm", "3mm", "sort8", "bicg", "dot", "gemm", "syrk", "trmm"]
 BASE = ["gcc-O2-v3", "gcc-O3-native", "gcc-O3-native-fastmath", "clang-O3-native"]
 
@@ -34,12 +35,15 @@ def main():
     p.add_argument("--perf", default=os.path.join(NM, "perf"))
     p.add_argument("--lib", default=os.path.join(HOME, "llm-asm-lib", "results", "perf_lib"))
     p.add_argument("--out", required=True)
+    p.add_argument("--models", choices=["main", *EXTRA], default="main",
+                   help="main: the four models of the paper's counter table; mimo: MiMo only (later session)")
     a = p.parse_args()
+    models = MODELS if a.models == "main" else EXTRA[a.models]
     data = Data(a.perf, "med")
     lib = Data(a.lib, "med")
     cells = cells_of(list(RUNS.values()), data)
     sel, rows = [], []
-    for run, model, label in MODELS:
+    for run, model, label in models:
         for k in KERNELS:
             mine = {}
             for c in cells:

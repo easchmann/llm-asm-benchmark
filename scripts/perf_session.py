@@ -3,7 +3,7 @@
 # measurements the main runner does not do: the same binary timed twice in one session, and a re-timing of a random
 # sample of the main timings to see how much the times moved between sessions.
 # usage (under the timing lock):
-#   flock ~/paper_gaps/locks/zen2.lock python3 scripts/perf_session.py repeat --out DIR [--core 20] [--seed 0]
+#   flock $LOCK python3 scripts/perf_session.py repeat --out DIR [--core 20] [--seed 0]
 #       [--repeat-programs 200] [--drift-programs 50]
 # Rows go to DIR/timings.jsonl in the format of perf_run.py (role "repeat" with "pass" 1 or 2, role "drift");
 # DIR/sample.json lists the sampled programs and their timings in the main runs. DIR/run.log is the log.

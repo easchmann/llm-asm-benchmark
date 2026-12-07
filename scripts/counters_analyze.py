@@ -21,7 +21,7 @@ SIZE = {"2mm": {"small": (64, 72, 56, 80), "large": (800, 850, 750, 900)},
         "sort8": {"small": (8192,), "large": (16 << 20,)}}
 BLAS3 = ["gemm", "2mm", "3mm", "syrk", "trmm"]
 KERNELS = ["2mm", "3mm", "gemm", "syrk", "trmm", "bicg", "dot", "sort8"]
-LLM = ["Claude Opus 5", "Claude Opus 5.5", "Kimi-K3", "Kimi-K3.1-Pro"]
+LLM = ["Claude Opus 5", "Claude Opus 5.5", "Kimi-K3", "Kimi-K3.1-Pro", "MiMo-V2.6-Pro-RL"]
 BASE = ["gcc-O3-native", "clang-O3-native", "openblas", "gcc-O2-v3", "gcc-O3-native-fastmath"]
 SHORT = {"gcc-O3-native": "gcc -O3", "clang-O3-native": "clang -O3", "openblas": "OpenBLAS", "gcc-O2-v3": "gcc -O2",
          "gcc-O3-native-fastmath": "gcc -O3 -ffast-math"}

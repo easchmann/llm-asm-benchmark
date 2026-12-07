@@ -5,7 +5,7 @@
 # Order: textbook programs first, then the library programs (fft) from the shortest to the longest expected time; the
 # expected time is the median time of the program at the small size in the main timings.
 # usage (under the timing lock):
-#   flock ~/paper_gaps/locks/zen2.lock python3 scripts/perf_unlimited.py --out DIR [--hours 48] [--core 20]
+#   flock $LOCK python3 scripts/perf_unlimited.py --out DIR [--hours 48] [--core 20]
 #   python3 scripts/perf_unlimited.py --out DIR --list      print the programs and the order, run nothing
 # No new program is started once the programs run so far have used --hours of wall time.
 import argparse
@@ -70,8 +70,8 @@ def main():
                   f"{(r['small_ns'] or 0) / 1e6:9.3f} ms  cells {len(r['cells'])} {dict(sorted(levels.items()))}")
         return
 
-    perf_run.TIMEOUT = int(1e8)          # no limit: neither the wall-clock timeout nor the CPU-time limit of perf_run.py
-    perf_run.CPU_SECONDS = int(1e8)
+    perf_run.TIMEOUT = int(1e6)          # no limit: neither the wall-clock timeout nor the CPU-time limit of perf_run.py
+    perf_run.CPU_SECONDS = int(1e6)
     s = Session(a.out, a.core, sorted({r["kernel"] for r in plan}))
     s.log(f"session {s.id} on {s.env['host']} core {a.core}, kernel {s.env['kernel']}, {s.env['gcc']}")
     path = os.path.join(a.out, "unlimited.jsonl")
