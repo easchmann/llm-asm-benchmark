@@ -6,7 +6,7 @@
 # usage (supercomp01a, under the timing lock):
 # LOCK: the lock file every timing job holds; OUT: output directory of the counter session
 #   flock $LOCK python3 scripts/counters_measure.py --sel $OUT/selection.json \
-#       --out $OUT/perf [--reps 2] [--core 20]
+#       --out $OUT/perf [--reps 2] [--core 20] [--no-pad]
 # --test: allow another host (prototype; numbers not for the paper)
 import argparse
 import json
@@ -67,9 +67,10 @@ def spec(events):
 
 
 class CounterBuilder(Builder):
-    def __init__(self, out):
+    def __init__(self, out, match_layout=True):
         super().__init__(out)
         self.layout = {}
+        self.match_layout = match_layout   # False: link as it comes (first session of layout_measure.py)
 
     # the main timings' objects, linked with the counter bench.h (kernels/counters) instead of kernels/desc/common/bench.h
     def exe(self, kernel, h):
@@ -92,14 +93,16 @@ class CounterBuilder(Builder):
         # perf_run.py binary (kernels/desc/common/bench.h harness), whose timings the paper reports.
         want = self.entry(kernel, h, main=True)
         have = self.entry(kernel, h, main=False, pad=0)
-        pad = (want - have) % 64 if want is not None and have is not None else 0
+        pad = (want - have) % 64 if self.match_layout and want is not None and have is not None else 0
         objs = [*self.harness[kernel], *([self.pad(pad)] if pad else []), obj]
         r = subprocess.run(["gcc", *objs, "-o", path, *libs, "-lm"], capture_output=True, text=True)
-        if r.returncode == 0 and want is not None:
-            got = self.address(path, function_name(kernel))
+        got = self.address(path, function_name(kernel)) if r.returncode == 0 else None
+        if self.match_layout and r.returncode == 0 and want is not None:
             if got is None or got % 64 != want % 64:
                 return None, f"layout: entry {got} mod 64 != {want} mod 64"
-        self.layout[kernel, h] = {"pad": pad, "entry_mod64": want % 64 if want is not None else None}
+        here = want if self.match_layout else got
+        self.layout[kernel, h] = {"pad": pad, "entry_mod64": here % 64 if here is not None else None,
+                                  "main_entry_mod64": want % 64 if want is not None else None}
         return (path, "") if r.returncode == 0 else (None, r.stderr[-2000:])
 
     def address(self, exe, name):
@@ -151,6 +154,8 @@ def main():
     p.add_argument("--seed", type=int, default=5)
     p.add_argument("--only", nargs="*", help="only these kernels (test)")
     p.add_argument("--test", action="store_true")
+    p.add_argument("--no-pad", action="store_true", help="link the objects without matching the entry point's address "
+                   "mod 64 to the perf_run.py binaries (the unmatched session of layout_measure.py)")
     a = p.parse_args()
     if platform.node() != HOST and not a.test:
         sys.exit(f"not on {HOST}; use --test for a prototype run")
@@ -159,7 +164,7 @@ def main():
     os.sched_setaffinity(0, [c for c in os.sched_getaffinity(0)
                              if c not in cpu_list(f"/sys/devices/system/node/node{machine.node}/cpulist")]
                          or os.sched_getaffinity(0))
-    builder = CounterBuilder(a.out)
+    builder = CounterBuilder(a.out, match_layout=not a.no_pad)
     log_path = os.path.join(a.out, "run.log")
     rows_path = os.path.join(a.out, "counters.jsonl")
 
@@ -212,6 +217,7 @@ def main():
     if a.test:
         perf_run.MAX_TRIES = 1           # prototype host is shared: no retries, no warm-up
     else:
+        perf_run.ONLY_KERNELS = {k for k, _ in progs}   # warm up with the kernels of the selection only
         perf_run.warm_up(builder, machine, log)
     rng = random.Random(a.seed)
     jobs = [(rep, g, key, size) for rep in range(1, a.reps + 1) for g in CORE_GROUPS for key in progs for size in SIZES]
