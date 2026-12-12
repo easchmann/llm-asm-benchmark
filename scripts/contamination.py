@@ -98,6 +98,9 @@ def load_cells(run_dirs):
 def raw_index(raw_dirs):
     files = {}
     for d in raw_dirs:
+        if not os.path.isdir(d):   # replies not available: mention counts are left empty
+            print(f"(no replies in {d})\n")
+            continue
         for f in os.listdir(d):
             files.setdefault(f, os.path.join(d, f))
     return files
