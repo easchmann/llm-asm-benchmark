@@ -1,6 +1,10 @@
-# Re-timed histogram answers: not re-timed (reason not clear)
+# Re-timed histogram answers
 
-Nothing was timed for this task. What was found:
+Update 2026-12-15: all passing histogram answers were re-timed at both sizes, see `retime/`. The large size
+reproduces; the small size is bimodal between processes (70 of 441 programs change by more than 1.5x), so the paper's
+small-size values lie within the spread between sessions.
+
+What was found before the re-time:
 
 1. `perkernel_check.md` (scripts/perkernel_check.py) recomputes the per-kernel table of the paper (tab:perkernel, 240 cells) from the main
    timings. 217 cells agree to rounding. 19 differ by 0.02-0.06 (<=0.4%; 2mm, 3mm, bicg, gesummv, syrk, trmv; not explained). The only
@@ -16,5 +20,4 @@ Nothing was timed for this task. What was found:
    can therefore be bimodal between processes. That would make a separate re-timing plausible, but it does not say which
    programs the paper re-timed.
 
-Not done, because the programs and the reason are not identified. To settle it, the paper author would have to say which
-histogram programs/size were re-timed; timing all 568 programs at the small size takes about 10 minutes.
+The programs and the reason of the paper's re-time are still not identified; `retime/` times all of them instead.
