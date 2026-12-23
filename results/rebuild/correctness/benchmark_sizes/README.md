@@ -5,7 +5,7 @@ sizes.jsonl: status at both sizes for every final passing answer (ok / ok_slow /
 ## Command
 
 ```
-cd <repository> && python3 -u scripts/bench_sizes.py --freeze $FREEZE_DIR --codes results/rebuild/correctness/answer_code --out results/rebuild/correctness/benchmark_sizes --jobs 14 --long-seconds 14400 (then the 9 timeouts: --jobs 9 --long-seconds 43200)
+python3 -u scripts/bench_sizes.py --out results/rebuild/correctness/benchmark_sizes --jobs 14 --long-seconds 14400 (then the 9 timeouts: --jobs 9 --long-seconds 43200)
 ```
 
 ## Inputs (SHA-256)

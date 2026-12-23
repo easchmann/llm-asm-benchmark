@@ -2,7 +2,7 @@
 
 ## 1. Method check on the 24 reference kernels (`work/reference.jsonl`, `scripts/simd_reference.py`, large size)
 
-- gcc -O2 (both `-march=x86-64` and `-march=x86-64-v3`): 48 of 48 builds have no executed packed instruction. All come out scalar, as the paper says.
+- gcc -O2 (both `-march=x86-64` and `-march=x86-64-v3`): 48 of 48 builds have no executed packed instruction. All come out scalar.
 - gcc -O3 -march=native against gcc's own report (`-fopt-info-vec-optimized`, column "gcc loops"): kernels where gcc vectorised the hot loop come out vectorised
   (axpy, scal, gemm, syrk, heat3d, jacobi1d/2d: share 0.98-1.00); kernels with no vectorised loop come out scalar with static packed 0 (2mm, 3mm, bicg, gesummv, mvt, trmm, trmv, histogram,
   lower_bound, prefix_sum, sort8, spmv). The mixed cases were looked at by hand (executed counts): atax and gemver have one vectorised loop nest of several (the others are in-order reductions or
@@ -62,7 +62,7 @@ They were recounted with the whole process collected and the instructions filter
 
 ## 5. Programs without a dynamic label
 
-18 of the 8,205 passing programs have no count: 7 crash (SIGSEGV) and 11 fail the correctness check at the large size. These are the 7 crashes and 11 wrong results of the benchmark-size check in the paper;
+18 of the 8,205 passing programs have no count: 7 crash (SIGSEGV) and 11 fail the correctness check at the large size. These are the 7 crashes and 11 wrong results of the benchmark-size check;
 none is strict-correct, so no rate in `rates.md` depends on them. One strict-correct `lower_bound` program (Qwen3.8-27B reasoning low, L1, repeat 0) takes about 1,000 s per call natively at the large size; it was counted at the small size
 (scalar, share 0.00) and is the only program whose label does not come from the large size.
 

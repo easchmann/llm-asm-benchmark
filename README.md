@@ -91,6 +91,10 @@ answers.
 
 ## Notes on the data
 
+- The READMEs in `results/` record how each data set was made. Their Inputs and Run sections give the state at the
+  time, on the machines and in the run directories used then (`answer_code` is the code later exported to `answers/`,
+  `$FREEZE_DIR` is `freeze/`); their commands are written for this repository.
+
 - `freeze/manifest.csv` was written when the freeze was made, before the final attempt was defined by the `time`
   field. Five Kimi-K3 cells of `spark_rkupdate` and one interrupted Qwen3.8-27B cell of `desc_spark` count differently
   there; `results/analysis/manifest/manifest.csv` uses the current definition.

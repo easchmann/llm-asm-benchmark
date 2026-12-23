@@ -6,13 +6,12 @@ Files: heldout.jsonl (cache: one row per answer, all configurations), heldout.cs
 
 Result: 20,393 final passing answers (17,425 textbook, 1,998 application, 970 library). Every control build passes again (no control mismatch). Held-out failures (four main configurations): textbook 104 cells, application 4, library 0; further 27 textbook answers fail only the NaN guard-zone run (reported separately, not part of the held-out verdict). Counts are over cells (answers), not distinct programs.
 
-Code files: the recovered code of answer_code/ (each file's hash is checked against the record by same_code; the check was widened in the worktree to accept the trailing blank lines the reply had).
+Code files: answers/<run>/ (each file's hash is checked against the record by same_code).
 
 ## Command
 
 ```
-cd scripts; R=$FREEZE_DIR/results; C=results/rebuild/correctness/answer_code; O=results/rebuild/correctness/heldout
-nice -n 10 taskset -c 16-31 python3 heldout_recheck.py $R/desc_full=$C/desc_full $R/desc_claude=$C/desc_claude $R/desc_thinking=$C/desc_thinking $R/desc_viac=$C/desc_viac $R/desc_plan=$C/desc_plan $R/desc_refplan=$C/desc_refplan $R/desc_spark=$C/desc_spark $R/desc_lib=$C/desc_lib --out $O --jobs 16 --csv $O/heldout.csv > $O/heldout.md
+python3 scripts/heldout_recheck.py freeze/results/desc_full freeze/results/desc_claude freeze/results/desc_thinking freeze/results/desc_viac freeze/results/desc_plan freeze/results/desc_refplan freeze/results/desc_spark freeze/results/desc_lib --out results/rebuild/correctness/heldout --jobs 16 --csv results/rebuild/correctness/heldout/heldout.csv > results/rebuild/correctness/heldout/heldout.md
 ```
 
 ## Inputs (SHA-256)

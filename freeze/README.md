@@ -1,6 +1,6 @@
 # Frozen run records
 
-The model answers of the ten runs the paper uses (`results/<run>/calls/*.jsonl`, `results/<run>/RUN.txt`), made
+The model answers of the ten runs (`results/<run>/calls/*.jsonl`, `results/<run>/RUN.txt`), made
 read-only on 2026-11-18 with `scripts/freeze.sh`, checked with `scripts/freeze_check.py` (`freeze_check.txt`), and
 listed in `manifest.csv` (`scripts/manifest.py`; the eight main runs). Every script that reads the frozen records takes this folder from
 `FREEZE_DIR` and falls back to `freeze/` in the repository.

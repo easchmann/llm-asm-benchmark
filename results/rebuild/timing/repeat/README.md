@@ -22,7 +22,7 @@ Files: `run/timings.jsonl` (rows as perf_run.py, roles repeat/drift/baseline/bas
 `run/run.log`, `report.md` (generated), `session.out/err` (console).
 
 ## Result
-- Same binary twice: 400 (program, size) pairs, median relative difference 0.23%, 86.0% within 1% (paper: 0.2%, 86%).
+- Same binary twice: 400 (program, size) pairs, median relative difference 0.23%, 86.0% within 1%.
   94.5% within 2%, 98.0% within 5%, max 23.8% (cholesky small). No trend between passes (+0.06%).
 - Re-timing of the 50 main-timing programs: see report.md. Median |deviation| of the time 0.38% (raw), 0.50% after
   normalising by gcc -O2 of each session. Outliers: one histogram program at the small size (see ../histogram), and the

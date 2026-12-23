@@ -5,7 +5,7 @@ Sensitivity check of the .S convention (scripts/cpp_recheck.py): for every cell 
 ## Command
 
 ```
-nice -n 10 taskset -c 16-31 python3 scripts/cpp_recheck.py $R/<run>=$C/<run> (all 8 runs) --out results/rebuild/correctness/cpp_recheck --jobs 3 > cpp_recheck.md
+python3 scripts/cpp_recheck.py freeze/results/<run> (all 8 runs) --out results/rebuild/correctness/cpp_recheck --jobs 3 > cpp_recheck.md
 ```
 
 ## Inputs (SHA-256)

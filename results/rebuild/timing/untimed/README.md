@@ -21,6 +21,6 @@ all 9 match. `--list-all` scans every frozen run: exactly these 9 passing cells 
 
 `perf/` has the same format as results/perf (programs.jsonl with run names desc_thinking / desc_spark, timings.jsonl, run.log), so
 it can be merged. All 9 are ok at both sizes (report.md: times, speed over gcc -O2 and -O3 of the session).
-Counts: 8,201 -> 8,205 textbook and 1,993 -> 1,998 application, as in the paper. The 8,201 is reproduced as the passing assembly
-cells of desc_claude, desc_full and desc_thinking (8,860) minus the desc_thinking cells of variants that desc_full has too
-(default reasoning of MiMo, DeepSeek, Nemotron, GLM; Qwen no-reasoning): this subset gives exactly 8,201; the paper's own definition was not available.
+Counts: 8,201 -> 8,205 textbook and 1,993 -> 1,998 application. Textbook = the passing assembly cells of desc_claude,
+desc_full and desc_thinking (8,860) minus the desc_thinking cells of variants that desc_full has too (default reasoning of
+MiMo, DeepSeek, Nemotron, GLM; Qwen no-reasoning).

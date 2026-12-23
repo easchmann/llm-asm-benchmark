@@ -11,9 +11,9 @@ Rows taken over from main carry no hash of the code they were made with. `spot_c
 ## Command
 
 ```
-(coverage and seeding: python snippet in this README's task, see coverage.csv; rows of results/recheck*/recheck.jsonl for covered answers copied into recheck.jsonl first)
-cd scripts; nice -n 10 taskset -c 16-31 python3 poison_recheck.py $R/desc_full=$C/desc_full ... (all 8 runs, RECORDS=CODE as in heldout) --out results/rebuild/correctness/poison --jobs 16 > recheck.md
-nice -n 10 taskset -c 16-31 python3 poison_spotcheck.py --freeze $FREEZE_DIR --codes results/rebuild/correctness/answer_code --cache poison/recheck.jsonl --coverage poison/coverage.csv --out poison/spot_check --n 600
+(coverage and seeding: python snippet in the rebuild, see coverage.csv; rows of results/recheck*/recheck.jsonl for covered answers copied into recheck.jsonl first)
+python3 scripts/poison_recheck.py freeze/results/desc_full ... (all 8 runs, as in heldout) --out results/rebuild/correctness/poison --jobs 16 > recheck.md
+python3 scripts/poison_spotcheck.py --cache poison/recheck.jsonl --coverage poison/coverage.csv --out poison/spot_check --n 600
 ```
 
 ## Inputs (SHA-256)

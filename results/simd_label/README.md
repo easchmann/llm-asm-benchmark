@@ -85,7 +85,7 @@ The size-agreement sample and the one slow program counted at the small size wer
 ## Commands (all from `<repository>`, niced, at most 8 processes, host supercomp02a, 2026-12-04 to 2026-12-07)
 
 ```
-python3 scripts/simd_programs.py --endpoint results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl --code results/rebuild/correctness/answer_code --out work/programs_in.jsonl
+python3 scripts/simd_programs.py --endpoint results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl --out work/programs_in.jsonl
 python3 scripts/simd_reference.py --out work/reference.jsonl
 nice -n 19 python3 scripts/simd_count.py --programs work/programs_unique.jsonl --out work/counts_large.jsonl --size large --jobs 8 --collect function   # first run, toggled
 nice -n 19 python3 scripts/simd_count.py --programs work/programs_range.jsonl  --out work/counts_range.jsonl --size large --jobs 8 --collect range      # recount + controls

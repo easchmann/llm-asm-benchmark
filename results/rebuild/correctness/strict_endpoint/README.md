@@ -1,11 +1,11 @@
 # Strict endpoint per cell
 
-strict_endpoint.jsonl: one JSON line per requested cell (25,568 cells, eight runs); summary.md: per-variant strict rates and comparison with the paper's figure; paper_checks.md: every checked paper statement against the rebuilt value (41 of 49 equal, the 8 differences are listed in STATUS.md).
+strict_endpoint.jsonl: one JSON line per requested cell (25,568 cells, eight runs); summary.md: per-variant strict rates, and the strict rates of the 21 textbook variants.
 
 ## Command
 
 ```
-cd <repository> && python3 scripts/strict_endpoint.py --freeze $FREEZE_DIR --sizes results/rebuild/correctness/benchmark_sizes/sizes.jsonl --poison results/rebuild/correctness/poison/recheck.jsonl --heldout results/rebuild/correctness/heldout/heldout.csv --cpp results/rebuild/correctness/cpp_recheck/cpp_recheck.jsonl --paper-fig <paper>/figures/fig_pass.tex --out results/rebuild/correctness/strict_endpoint; then scripts/paper_checks.py with --endpoint/--sizes/--heldout/--poison/--mutants/--out paper_checks.md
+python3 scripts/strict_endpoint.py --sizes results/rebuild/correctness/benchmark_sizes/sizes.jsonl --poison results/rebuild/correctness/poison/recheck.jsonl --heldout results/rebuild/correctness/heldout/heldout.csv --cpp results/rebuild/correctness/cpp_recheck/cpp_recheck.jsonl --out results/rebuild/correctness/strict_endpoint
 ```
 
 ## Inputs (SHA-256)

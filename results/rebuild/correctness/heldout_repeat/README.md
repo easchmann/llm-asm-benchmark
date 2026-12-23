@@ -5,7 +5,7 @@ heldout_repeat.csv: the 108 answers that fail the held-out tests and the 27 that
 ## Command
 
 ```
-cd <repository> && python3 -u scripts/heldout_repeat.py --endpoint results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl --heldout results/rebuild/correctness/heldout/heldout.csv --codes results/rebuild/correctness/answer_code --out results/rebuild/correctness/heldout_repeat --times 3 --jobs 4 --nan-only
+python3 -u scripts/heldout_repeat.py --endpoint results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl --heldout results/rebuild/correctness/heldout/heldout.csv --out results/rebuild/correctness/heldout_repeat --times 3 --jobs 4 --nan-only
 ```
 
 ## Inputs (SHA-256)

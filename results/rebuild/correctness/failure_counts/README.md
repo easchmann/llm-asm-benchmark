@@ -5,7 +5,7 @@ Failed attempts of the final attempt of each cell, by category, first try (round
 ## Command
 
 ```
-nice -n 10 taskset -c 16-31 python3 scripts/failure_counts.py --freeze $FREEZE_DIR --errors results/error_analysis --out results/rebuild/correctness/failure_counts
+python3 scripts/failure_counts.py --errors results/error_analysis --out results/rebuild/correctness/failure_counts
 ```
 
 ## Inputs (SHA-256)
