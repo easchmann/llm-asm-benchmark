@@ -23,7 +23,7 @@ VARIANTS = [
     ("desc_full", "moonshotai/Kimi-K3", "Kimi-K3"),
     ("desc_claude", "claude-opus-5@thinking-off", "Claude Opus 5 (no thinking)"),
     ("desc_full", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "MiMo-V2.6-Pro-RL"),
-    ("desc_thinking", "zai-org/GLM-5.3-Flash@reasoning-none", "GLM-5.3-Flash (``no reasoning'')"),
+    ("desc_thinking", "zai-org/GLM-5.3-Flash@reasoning-none", "GLM-5.3-Flash (no reasoning)"),
     ("desc_claude", "claude-sonnet-5@thinking-off", "Claude Sonnet 5 (no thinking)"),
     ("desc_thinking", "deepseek-ai/DeepSeek-V4-Flash@reasoning-medium", "DeepSeek-V4-Flash (reasoning)"),
     ("desc_claude", "claude-haiku-4-5-20251001@thinking-on", "Claude Haiku 4.5"),

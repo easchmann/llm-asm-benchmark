@@ -12,7 +12,6 @@ MAIN = os.path.join(REPO, "results", "perf")
 LIB = os.path.join(REPO, "results", "perf_lib")
 UNTIMED = os.path.join(REPO, "results", "rebuild", "timing", "untimed", "perf")
 FREEZE = os.path.join(os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze")), "results")
-PAPER = os.environ.get("PAPER_SECTIONS", "paper/sections")  # the paper's sections/ folder
 TEXTBOOK_RUNS = ["desc_claude", "desc_full", "desc_thinking"]
 
 CL, FU, TH = "desc_claude", "desc_full", "desc_thinking"
@@ -21,7 +20,7 @@ SPEED_VARIANTS = [
     ("Claude Opus 5 (no thinking)", CL, "claude-opus-5@thinking-off"),
     ("Claude Opus 5.5", CL, "claude-opus-5-5@thinking-on"),
     ("MiMo-V2.6-Pro-RL", FU, "XiaomiMiMo/MiMo-V2.6-Pro-RL"),
-    ("GLM-5.3-Flash (``no reasoning'')", TH, "zai-org/GLM-5.3-Flash@reasoning-none"),
+    ("GLM-5.3-Flash (no reasoning)", TH, "zai-org/GLM-5.3-Flash@reasoning-none"),
     ("Kimi-K3", FU, "moonshotai/Kimi-K3"),
     ("Kimi-K3.1-Pro", FU, "moonshotai/Kimi-K3.1-Pro"),
     ("GLM-5.3-Flash", FU, "zai-org/GLM-5.3-Flash"),

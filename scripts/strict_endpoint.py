@@ -32,11 +32,11 @@ Fields
                    check makes strict_ok false (and is counted in the summary). Unanswered cells are failures.
   strict_first     first and strict_ok (a cell that passes in round 0 has its round-0 answer as its final answer)
 
-summary.md gives, per variant, the strict first-try and after-repair rates over the requested cells and the comparison
-with the paper's figure (fig_pass.tex) for the 21 textbook variants.
+summary.md gives, per variant, the strict first-try and after-repair rates over the requested cells, and the rates of
+the 21 textbook variants compared on the same kernels (cohort textbook-21).
 
 usage: python3 scripts/strict_endpoint.py --freeze DIR --sizes sizes.jsonl --poison recheck.jsonl
-          --heldout heldout.csv --cpp cpp_recheck.jsonl --paper-fig fig_pass.tex --out DIR
+          --heldout heldout.csv --cpp cpp_recheck.jsonl --out DIR
 """
 
 import argparse
@@ -44,7 +44,6 @@ import collections
 import csv
 import json
 import os
-import re
 
 import manifest as M
 from cpp_recheck import cpp_failed
@@ -57,22 +56,6 @@ def read_jsonl(path):
     return [json.loads(l) for l in open(path) if l.strip()]
 
 
-def paper_rates(path):
-    """display name -> (first try %, after repair %) from the pgfplots coordinates of fig_pass.tex"""
-    text = open(path).read()
-    names = re.search(r"yticklabels=\{(.*?)\}, ymin", text, re.S).group(1)
-    names = [n.replace("``", '"').replace("''", '"') for n in re.findall(r"\{([^{}]*)\}", names)]
-    out = collections.defaultdict(dict)
-    for kind, coords in re.findall(r"\\addplot\[(repaired|firsttry)=\w+, forget plot\] coordinates \{(.*?)\}", text):
-        for x, y in re.findall(r"\(([\d.]+),(\d+)\)", coords):
-            out[names[int(y)]]["repair" if kind == "repaired" else "first"] = float(x)
-    return {n: (v["first"], v["repair"]) for n, v in out.items()}
-
-
-def norm(name):
-    return name.replace("``", '"').replace("''", '"')
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--freeze", default=os.path.dirname(FREEZE))
@@ -80,7 +63,6 @@ def main():
     ap.add_argument("--poison", nargs="+", required=True)
     ap.add_argument("--heldout", required=True)
     ap.add_argument("--cpp", required=True)
-    ap.add_argument("--paper-fig")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -162,7 +144,6 @@ def main():
             f.write(json.dumps(r) + "\n")
 
     pct = lambda a, b: f"{100 * a / b:.1f}" if b else "-"
-    paper = paper_rates(args.paper_fig) if args.paper_fig else {}
     with open(os.path.join(args.out, "summary.md"), "w") as f:
         f.write("# Strict endpoint per variant\n\nRates are over all requested cells (unanswered cells count as "
                 "failures). first = passes the visible tests in round 0, final = passes after repair, strict = also "
@@ -174,21 +155,14 @@ def main():
             f.write(f"| {run} | {label} | {kset} | {cohort[run, label, kset]} | {c['cells']} | {c['answered']} | "
                     f"{pct(c['first'], c['cells'])} | {pct(c['final'], c['cells'])} | {pct(c['strict_first'], c['cells'])} | "
                     f"{pct(c['strict_ok'], c['cells'])} | {c['cpp_rescue']} |\n")
-        f.write("\n## Comparison with the paper's figure of strict pass rates (21 textbook variants)\n\n")
-        f.write("| variant | first (rebuilt) | first (paper) | diff | after repair (rebuilt) | after repair (paper) | diff |\n"
-                "|---|---|---|---|---|---|---|\n")
-        seen = set()
+        f.write("\n## Strict pass rates of the 21 textbook variants (cohort textbook-21)\n\n")
+        f.write("| variant | strict first % | strict after repair % |\n|---|---|---|\n")
         for (run, label, kset), c in sorted(per_variant.items()):
             if cohort[run, label, kset] != "textbook-21":
                 continue
-            name = norm(M.TAB_NAMES.get(label, M.display(label)))
-            name = {"Claude Opus 5 (no thinking)": "Claude Opus 5 (no thinking)"}.get(name, name)
+            name = M.TAB_NAMES.get(label, M.display(label))
             a, b = 100 * c["strict_first"] / c["cells"], 100 * c["strict_ok"] / c["cells"]
-            p = paper.get(name) or paper.get(name.replace(" (no reasoning)", " (\"no reasoning\")"))
-            seen.add(name)
-            f.write(f"| {name} | {a:.4f} | {p[0] if p else '-'} | {f'{a - p[0]:+.4f}' if p else '-'} | {b:.4f} | "
-                    f"{p[1] if p else '-'} | {f'{b - p[1]:+.4f}' if p else '-'} |\n")
-        f.write(f"\nPaper variants without a match in the rebuilt data: {sorted(set(paper) - seen)}\n")
+            f.write(f"| {name} | {a:.4f} | {b:.4f} |\n")
         f.write("\n## Missing checks (final passing answers without a row in the check; counted as not ok)\n\n")
         f.write(", ".join(f"{k}: {v}" for k, v in sorted(missing.items())) or "none")
         f.write("\n")

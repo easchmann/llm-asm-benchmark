@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# tab:plan: pass rates (visible tests) of the open-weight models without a plan (desc_full), with their own plan
+# Pass rates (visible tests) of the open-weight models without a plan (desc_full), with their own plan
 # (desc_plan) and with the teacher plan (desc_refplan), on the cells answered in all three runs (same model, kernel,
 # level, repeat). Delta: difference to no plan in points, 95% CI from a bootstrap over kernels (2000 resamples, seed 0,
 # percentile: indices 50 and 1949 of the sorted resamples, i.e. 2.5% cut from each tail; kernels in sorted order; paired
 # by cell). Point estimates are exact fractions. Half-up rounding.
-# usage: python3 scripts/tables_plan.py [--out results/tables/plan]
+# usage: python3 scripts/tables_plan.py [--out results/analysis/plan]
 # frozen records: FREEZE_DIR (default freeze/ in the repository)
 
 import argparse
@@ -37,7 +37,7 @@ def half_up(x, q):
 
 def signed(x):
     v = half_up(x, "0.1")
-    return f"${'+' if v >= 0 else '-'}{abs(v)}$"
+    return f"{'+' if v >= 0 else '-'}{abs(v)}"
 
 
 def answered(run_dir):
@@ -69,27 +69,29 @@ def rows(name, triples):
     for i, (label, final) in enumerate([("first", False), ("repair", True)]):
         cells = [str(half_up(100 * rate(triples, s, final), "1")) for s in range(3)]
         d1, d2 = delta(triples, 1, final), delta(triples, 2, final)
-        ci = lambda d: f"{signed(d[0])} \\ci{{{signed(d[1])}}}{{{signed(d[2])}}}"
-        out.append(f"    {name if i == 0 else ''} & {label} & {cells[0]} & {cells[1]} & {ci(d1)} & {cells[2]} & {ci(d2)} \\\\")
+        ci = lambda d: f"{signed(d[0])} [{signed(d[1])}, {signed(d[2])}]"
+        out.append(f"| {name} | {label} | {cells[0]} | {cells[1]} | {ci(d1)} | {cells[2]} | {ci(d2)} |")
     return out, d1
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(REPO, "results", "tables", "plan"))
+    ap.add_argument("--out", default=os.path.join(REPO, "results", "analysis", "plan"))
     args = ap.parse_args()
     freeze = os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze"))
     runs = [answered(os.path.join(freeze, "results", r)) for r in RUNS]
     keys = sorted(set.intersection(*(set(r) for r in runs)), key=str)
     keys = [k for k in keys if k[0] in {m for _, m in MODELS}]
     triples = [tuple(r[k] for r in runs) for k in keys]
-    lines = []
+    lines = ["# Pass rates without a plan, with the model's own plan and with the teacher plan", "",
+             f"Visible tests, on the {len(keys)} cells answered in all three runs. Differences to no plan in points with "
+             "95% bootstrap intervals over kernels (paired by cell). Half-up rounding.", "",
+             "| model | | no plan | own plan | own - none | teacher plan | teacher - none |", "|---|---|---|---|---|---|---|"]
     for name, m in MODELS:
         lines += rows(name, [t for t, k in zip(triples, keys) if k[0] == m])[0]
-    lines.append(r"    \midrule")
     lines += rows("all", triples)[0]
     os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "tab_plan_rows.tex"), "w") as f:
+    with open(os.path.join(args.out, "report.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     counts = collections.Counter(k[0] for k in keys)
     with open(os.path.join(args.out, "cells.md"), "w") as f:

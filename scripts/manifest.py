@@ -74,7 +74,7 @@ TAB_PASS = [("desc_claude", f"{m}@thinking-on") for m in ("claude-opus-5", "clau
                                       "XiaomiMiMo/MiMo-V2.6-Pro-RL@reasoning-none", "Qwen/Qwen3.8-27B@reasoning-low",
                                       "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none")]
 # display names that differ from the generated ones 
-TAB_NAMES = {"Qwen/Qwen3.8-27B@reasoning-none": "Qwen3.8-27B", "zai-org/GLM-5.3-Flash@reasoning-none": "GLM-5.3-Flash (``no reasoning'')"}
+TAB_NAMES = {"Qwen/Qwen3.8-27B@reasoning-none": "Qwen3.8-27B", "zai-org/GLM-5.3-Flash@reasoning-none": "GLM-5.3-Flash (no reasoning)"}
 # runs whose cohort is "every variant in the run" (Spark and library-grade: 7 open-weight + 9 Claude = 16 variants)
 FULL_COHORT = {"desc_spark": "spark", "desc_lib": "library"}
 

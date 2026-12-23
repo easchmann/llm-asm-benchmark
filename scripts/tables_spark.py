@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # RQ5: application (desc_spark) and library-grade (desc_lib) kernels against the textbook kernels (desc_full for the
 # open-weight models, desc_claude for the Claude models), from the strict endpoint per cell:
-#  - tab:spark rows: pass rate on the visible tests (answered cells), difference to textbook (points), strict pass rate
+#  - per variant: pass rate on the visible tests (answered cells), difference to textbook (points), strict pass rate
 #    (all requested cells);
 #  - the drop against the textbook kernels: mean over the variants of (set - textbook), strict and visible, with a 95% CI
 #    from resampling the kernels of both sets independently (2000 resamples, seed 0, kernels in sorted order, 2.5% cut from
 #    each tail), and the same per variant;
 #  - per-variant rates quoted in the text.
 # Point estimates are exact fractions; half-up rounding.
-# usage: python3 scripts/tables_spark.py [--endpoint FILE] [--out results/tables/spark]
+# usage: python3 scripts/tables_spark.py [--endpoint FILE] [--out results/analysis/spark]
 
 import argparse
 import collections
@@ -28,7 +28,7 @@ NAMES = {"claude-opus-5@thinking-on": "Claude Opus 5", "claude-opus-5@thinking-o
          "claude-sonnet-5-5@thinking-on": "Claude Sonnet 5.5", "claude-haiku-5-5@thinking-on": "Claude Haiku 5.5",
          "claude-haiku-4-5-20251001@thinking-on": "Claude Haiku 4.5",
          "claude-haiku-4-5-20251001@thinking-off": "Claude Haiku 4.5 (no thinking)",
-         "moonshotai/Kimi-K3": "Kimi-K3$^\\ast$", "moonshotai/Kimi-K3.1-Pro": "Kimi-K3.1-Pro",
+         "moonshotai/Kimi-K3": "Kimi-K3", "moonshotai/Kimi-K3.1-Pro": "Kimi-K3.1-Pro",
          "XiaomiMiMo/MiMo-V2.6-Pro-RL": "MiMo-V2.6-Pro-RL", "zai-org/GLM-5.3-Flash": "GLM-5.3-Flash",
          "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B": "Nemotron-3-Ultra", "deepseek-ai/DeepSeek-V4-Flash": "DeepSeek-V4-Flash",
          "Qwen/Qwen3.8-27B@reasoning-none": "Qwen3.8-27B"}
@@ -97,11 +97,11 @@ def fmt_ci(d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", default=os.path.join(REPO, "results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl"))
-    ap.add_argument("--out", default=os.path.join(REPO, "results/tables/spark"))
+    ap.add_argument("--out", default=os.path.join(REPO, "results/analysis/spark"))
     args = ap.parse_args()
     rows = [json.loads(l) for l in open(args.endpoint)]
     textbook = [r for r in rows if r["run"] in TEXTBOOK_RUNS]
-    tex, md = [], ["# Application and library-grade kernels against the textbook kernels", "",
+    md = ["# Application and library-grade kernels against the textbook kernels", "",
                    f"Source: `{os.path.relpath(args.endpoint, REPO)}`. Visible tests: answered cells; strict: all "
                    "requested cells. Textbook: desc_full (open-weight) and desc_claude (Claude).", ""]
     for title, run in SETS:
@@ -113,23 +113,21 @@ def main():
             t = [c for c in textbook if c["variant"] == v]
             per[v] = {(m, f): (rate(s, m, f), rate(t, m, f)) for m in ("visible", "strict") for f in (False, True)}
         order = sorted(variants, key=lambda v: (-per[v][("visible", False)][0], -per[v][("visible", True)][0]))
-        tex.append(f"    \\multicolumn{{7}}{{l}}{{\\emph{{{title}}}}} \\\\")
         md += [f"## {title} ({run})", "",
-               "| variant | answered | visible first | repair | textbook first | repair | strict first | repair | textbook strict first | repair | strict drop first [CI] | repair [CI] |",
-               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+               "| variant | answered | visible first | repair | textbook first | repair | - textbook first | repair | strict first | repair | textbook strict first | repair | strict drop first [CI] | repair [CI] |",
+               "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for v in order:
             p = per[v]
             vis = [100 * p[("visible", f)][0] for f in (False, True)]
             dif = [100 * (p[("visible", f)][0] - p[("visible", f)][1]) for f in (False, True)]
             st = [100 * p[("strict", f)][0] for f in (False, True)]
-            tex.append(f"    {NAMES.get(v, v)} & {half_up(vis[0])} & {half_up(vis[1])} & ${signed(dif[0])}$ & "
-                       f"${signed(dif[1])}$ & {half_up(st[0])} & {half_up(st[1])} \\\\")
             s = [c for c in cells if c["variant"] == v]
             t = [c for c in textbook if c["variant"] == v]
             dv = [drop(s, t, [v], "strict", f) for f in (False, True)]
             md.append(f"| {NAMES.get(v, v)} | {sum(c['state'] == 'answered' for c in s)}/{len(s)} | "
                       f"{half_up(vis[0])} | {half_up(vis[1])} | "
                       f"{half_up(100 * p[('visible', False)][1])} | {half_up(100 * p[('visible', True)][1])} | "
+                      f"{signed(dif[0])} | {signed(dif[1])} | "
                       f"{half_up(st[0])} | {half_up(st[1])} | "
                       f"{half_up(100 * p[('strict', False)][1])} | {half_up(100 * p[('strict', True)][1])} | "
                       f"{fmt_ci(dv[0])} | {fmt_ci(dv[1])} |")
@@ -144,11 +142,7 @@ def main():
             d = [drop(cells, textbook, variants, m, f) for f in (False, True)]
             md.append(f"- {m}: first try {fmt_ci(d[0])}, after repair {fmt_ci(d[1])}")
         md.append("")
-        tex.append("    \\midrule")
-    tex.pop()
     os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "tab_spark_rows.tex"), "w") as f:
-        f.write("\n".join(tex) + "\n")
     with open(os.path.join(args.out, "report.md"), "w") as f:
         f.write("\n".join(md) + "\n")
     print("\n".join(md))
