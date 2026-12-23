@@ -1,0 +1,168 @@
+    .text
+    .globl ni_flattening
+    .type ni_flattening, @function
+
+// void ni_flattening(long n, const double *q, double *flat)
+// rdi = n, rsi = q, rdx = flat
+
+ni_flattening:
+    // Save callee-saved registers
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    push %rbp
+
+    // rbx = n
+    mov %rdi, %rbx
+    // r12 = q
+    mov %rsi, %r12
+    // r13 = flat
+    mov %rdx, %r13
+
+    // i = 0
+    xor %r14, %r14
+
+    // Constants we'll use
+    movsd .L_1_0(%rip), %xmm15
+    movsd .L_0_85(%rip), %xmm14
+    movsd .L_0_75(%rip), %xmm13
+    movsd .L_0_10(%rip), %xmm12
+    movsd .L_0_50(%rip), %xmm11
+    movsd .L_e_minus_99(%rip), %xmm10
+
+.L_loop:
+    // if i >= n, exit
+    cmp %rbx, %r14
+    jge .L_done
+
+    // Compute base index for cell i: 7*(i+2) = 7*i + 14
+    mov %r14, %rax
+    imul $7, %rax, %rax        // 7*i
+    add $14, %rax              // 7*(i+2)
+
+    // p[i-1] index = 7*(i+1)+4 = 7*i+11
+    mov %rax, %r15
+    sub $7, %r15               // 7*i+7
+    add $4, %r15               // 7*i+11
+    movsd (%r12,%r15,8), %xmm0
+
+    // p[i+1] index = 7*(i+3)+4 = 7*i+25
+    mov %rax, %r15
+    add $7, %r15               // 7*i+21
+    add $4, %r15               // 7*i+25
+    movsd (%r12,%r15,8), %xmm1
+
+    // d = |p[i+1] - p[i-1]|
+    subsd %xmm0, %xmm1
+    andpd .L_abs_mask(%rip), %xmm1   // d in xmm1
+
+    // p[i-2] index = 7*i+4
+    mov %rax, %r15
+    sub $14, %r15
+    add $4, %r15
+    movsd (%r12,%r15,8), %xmm0
+
+    // p[i+2] index = 7*i+32
+    mov %rax, %r15
+    add $14, %r15
+    add $4, %r15
+    movsd (%r12,%r15,8), %xmm2
+
+    // denominator = |p[i+2] - p[i-2]|
+    subsd %xmm0, %xmm2
+    andpd .L_abs_mask(%rip), %xmm2
+
+    // clamp denominator to >= 1e-99
+    maxsd %xmm10, %xmm2
+
+    // b = d / denominator
+    divsd %xmm2, %xmm1        // b in xmm1
+
+    // z = d / (gamma * p[i])
+    // gamma[i] index = 7*i+19
+    mov %rax, %r15
+    add $5, %r15
+    movsd (%r12,%r15,8), %xmm3
+
+    // p[i] index = 7*i+18
+    mov %rax, %r15
+    add $4, %r15
+    movsd (%r12,%r15,8), %xmm4
+
+    mulsd %xmm4, %xmm3        // gamma*p[i]
+    movapd %xmm1, %xmm5       // save d (still in xmm1, but we need it for b too)
+    divsd %xmm3, %xmm5        // z in xmm5
+
+    // (0.85 - b)/0.10, clamped [0,1]
+    movapd %xmm14, %xmm6
+    subsd %xmm1, %xmm6
+    divsd %xmm12, %xmm6
+    // clamp to [0,1]
+    xorpd %xmm7, %xmm7
+    maxsd %xmm7, %xmm6
+    movsd .L_1_0(%rip), %xmm7
+    minsd %xmm7, %xmm6        // term1 in xmm6
+
+    // (0.75 - z)/0.50, capped at 1
+    movapd %xmm13, %xmm8
+    subsd %xmm5, %xmm8
+    divsd %xmm11, %xmm8
+    // clamp to [0,1]
+    xorpd %xmm9, %xmm9
+    maxsd %xmm9, %xmm8
+    movsd .L_1_0(%rip), %xmm9
+    minsd %xmm9, %xmm8        // term2 in xmm8
+
+    // take larger
+    maxsd %xmm6, %xmm8        // computed flatten in xmm8
+
+    // Check condition: xvel[i+1] < xvel[i] ?
+    // xvel[i] index = 7*i+15
+    mov %rax, %r15
+    add $1, %r15
+    movsd (%r12,%r15,8), %xmm0
+
+    // xvel[i+1] index = 7*i+22
+    mov %rax, %r15
+    add $8, %r15
+    movsd (%r12,%r15,8), %xmm1
+
+    comisd %xmm0, %xmm1
+    jae .L_set_one
+
+    // xvel[i+1] < xvel[i] => use computed flatten
+    movapd %xmm8, %xmm0
+    jmp .L_store
+
+.L_set_one:
+    movsd .L_1_0(%rip), %xmm0
+
+.L_store:
+    // store flat[i]
+    movsd %xmm0, (%r13,%r14,8)
+
+    // i++
+    inc %r14
+    jmp .L_loop
+
+.L_done:
+    pop %rbp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    ret
+
+    .section .rodata
+.L_1_0:      .double 1.0
+.L_0_85:     .double 0.85
+.L_0_75:     .double 0.75
+.L_0_10:     .double 0.10
+.L_0_50:     .double 0.50
+.L_e_minus_99: .double 1e-99
+.L_abs_mask: .quad 0x7fffffffffffffff
+
+    .size ni_flattening, .-ni_flattening

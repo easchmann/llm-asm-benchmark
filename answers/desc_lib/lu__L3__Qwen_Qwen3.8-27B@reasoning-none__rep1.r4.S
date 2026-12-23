@@ -1,0 +1,232 @@
+	.text
+	.globl lu
+	.type lu, @function
+	.code64
+
+	# System V calling convention:
+	#   %rdi = n (long)
+	#   %rsi = A (double *)
+	#   %rdx = ipiv (long *)
+	# Return: %rax
+	#
+	# Clobbers: %rax, %rcx, %rdx, %rsi, %rdi, %r8, %r9, %r10, %r11
+	#            %xmm0-%xmm7
+	# Preserved: %rbx, %r12, %r13, %r14, %r15
+
+lu:
+	# Save callee-saved registers we will use
+	pushq	%rbx
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+
+	movq	%rdi, %r12		# r12 = n
+	movq	%rsi, %r13		# r13 = A base pointer
+	movq	%rdx, %r14		# r14 = ipiv base pointer
+
+	movq	$0, %rax		# return value: 0 means no zero pivot found
+	movq	$0, %rbx		# rbx = k, current column
+
+.Lcol_loop:
+	cmpq	%rbx, %r12
+	je	.Lend
+
+	# ---- Find pivot row in column k among rows k..n-1 ----
+	# We want the row p in [k, n-1] with largest |A[p][k]|.
+	# Tie-break: smallest p (first such row).
+
+	# Initialize: max_row = k, max_abs = |A[k][k]|
+	movq	%rbx, %r9		# r9 = max_row = k
+
+	# Compute A[k][k] = A[k*n + k]
+	movq	%rbx, %r8
+	imulq	%r12, %r8		# r8 = k * n
+	addq	%rbx, %r8		# r8 = k*n + k
+	movsd	(%r13, %r8), %xmm0	# xmm0 = A[k][k]
+
+	# Compute |A[k][k]|
+	movsd	%xmm0, %xmm1
+	movapd	%xmm1, %xmm2
+	andpd	%xmm1, %xmm1		# xmm1 = |A[k][k]| (clear sign bit)
+	movsd	%xmm1, %xmm2		# xmm2 = max_abs
+
+	# Loop p from k+1 to n-1
+	movq	%rbx, %r10
+	incq	%r10			# r10 = p = k+1
+
+.Lfind_pivot:
+	cmpq	%r12, %r10		# p >= n?
+	je	.Lfound_pivot
+
+	# Compute A[p][k]
+	movq	%r10, %r8
+	imulq	%r12, %r8		# r8 = p * n
+	addq	%rbx, %r8		# r8 = p*n + k
+	movsd	(%r13, %r8), %xmm0	# xmm0 = A[p][k]
+
+	# Compute |A[p][k]|
+	movsd	%xmm0, %xmm1
+	andpd	%xmm1, %xmm1		# xmm1 = |A[p][k]|
+
+	# Compare |A[p][k]| with max_abs (xmm2)
+	# ucomisd xmm2, xmm1: compares xmm2 (max_abs) with xmm1 (new_abs)
+	# Sets ZF if equal, CF if xmm2 < xmm1 (i.e., new > max)
+	ucomisd	%xmm2, %xmm1	# compare max_abs with new_abs
+	jbe	.Lfind_pivot_next	# if new <= max: skip
+	# new > max: update
+	movsd	%xmm1, %xmm2	# xmm2 = new max_abs
+	movq	%r10, %r9		# r9 = new max_row
+
+.Lfind_pivot_next:
+	incq	%r10
+	jmp	.Lfind_pivot
+
+.Lfound_pivot:
+	# r9 = pivot row p
+	# Store ipiv[k] = p
+	movq	%r9, (%r14, %rbx, 8)
+
+	# Check if the pivot value A[p][k] is zero
+	# Compute A[p][k] as integer bits to test for zero
+	movq	%r9, %r8
+	imulq	%r12, %r8		# r8 = p * n
+	addq	%rbx, %r8		# r8 = p*n + k
+	movq	(%r13, %r8), %r11	# r11 = bit pattern of A[p][k]
+	cmpq	$0, %r11
+	je	.Lzero_pivot		# if zero, return k+1
+
+	# ---- Swap rows k and p if k != p ----
+	cmpq	%rbx, %r9
+	je	.Lno_swap
+
+	# Compute base pointers for row k and row p
+	movq	%rbx, %r8
+	imulq	%r12, %r8		# r8 = k * n (byte offset from A)
+	leaq	(%r13, %r8), %r8	# r8 = A + k*n (pointer to row k)
+
+	movq	%r9, %r10
+	imulq	%r12, %r10		# r10 = p * n
+	leaq	(%r13, %r10), %r10	# r10 = A + p*n (pointer to row p)
+
+	# Swap n doubles
+	movq	$0, %r11		# r11 = j (loop counter for columns 0 to n-1)
+
+.Lswap_rows:
+	cmpq	%r12, %r11		# j >= n?
+	je	.Lswap_done
+	# Swap A[k*n + r11] and A[p*n + r11]
+	# Using r8 (row k base) and r10 (row p base), offset by r11*8
+	# addr_k = r8 + r11*8
+	# addr_p = r10 + r11*8
+	movq	%r11, %r15
+	salq	$3, %r15		# r15 = r11 * 8
+	movsd	(%r8, %r15), %xmm0
+	movsd	(%r10, %r15), %xmm1
+	movsd	%xmm0, (%r10, %r15)
+	movsd	%xmm1, (%r8, %r15)
+	incq	%r11
+	jmp	.Lswap_rows
+
+.Lswap_done:
+.Lno_swap:
+	# After swap, A[k][k] holds the pivot
+	# Load pivot = A[k][k]
+	movq	%rbx, %r8
+	imulq	%r12, %r8
+	addq	%rbx, %r8
+	movsd	(%r13, %r8), %xmm6	# xmm6 = pivot
+
+	# For each row i from k+1 to n-1:
+	movq	%rbx, %r10
+	incq	%r10			# i = k+1
+
+.Lrow_loop:
+	cmpq	%r12, %r10		# i >= n?
+	je	.Lnext_col
+
+	# Compute A[i][k]
+	movq	%r10, %r8
+	imulq	%r12, %r8		# r8 = i * n
+	addq	%rbx, %r8		# r8 = i*n + k
+	movsd	(%r13, %r8), %xmm0	# xmm0 = A[i][k]
+
+	# Divide by pivot
+	divsd	%xmm6, %xmm0		# xmm0 = A[i][k] / pivot
+	movsd	%xmm0, (%r13, %r8)	# store back
+
+	# Update row i for columns j = k+1 to n-1:
+	#   A[i][j] -= A[i][k] * A[k][j]
+	# A[i][k] is in xmm0
+	# Need A[k][j] for j = k+1..n-1
+	# A[k][j] = A[k*n + j]
+	# A[i][j] = A[i*n + j]
+
+	# Base for row k, starting at column k+1:
+	# addr = A + k*n + (k+1)*8
+	movq	%rbx, %r8
+	imulq	%r12, %r8		# r8 = k*n
+	leaq	(%r13, %r8), %r8	# r8 = A + k*n (pointer to row k)
+	# Now r8 points to A[k][0], we need A[k][k+1]
+	# Offset: (k+1)*8
+	movq	%rbx, %r15
+	incq	%r15			# r15 = k+1
+	salq	$3, %r15		# r15 = (k+1)*8
+	leaq	(%r8, %r15), %r8	# r8 = pointer to A[k][k+1]
+
+	# Base for row i, starting at column k+1:
+	# addr = A + i*n + (k+1)*8
+	movq	%r10, %r11
+	imulq	%r12, %r11		# r11 = i * n
+	leaq	(%r13, %r11), %r9	# r9 = A + i*n (pointer to row i)
+	# Offset: (k+1)*8, we already have r15 = (k+1)*8
+	leaq	(%r9, %r15), %r9	# r9 = pointer to A[i][k+1]
+
+	# Number of columns to update: n - (k+1)
+	movq	%r12, %r11		# r11 = n
+	subq	%rbx, %r11		# r11 = n - k
+	decq	%r11			# r11 = n - k - 1 = number of columns to update
+	cmpq	$0, %r11
+	jle	.Lupdate_done	# if no columns to update, skip
+
+	# Loop over columns
+	movq	$0, %r15		# r15 = column offset counter
+.Lupdate_inner:
+	cmpq	%r11, %r15
+	je	.Lupdate_done
+	# r8 = A[k][k+1+r15], r9 = A[i][k+1+r15]
+	# A[i][j] -= A[i][k] * A[k][j]
+	movsd	(%r8, %r15, 8), %xmm1	# xmm1 = A[k][j]
+	mulsd	%xmm1, %xmm0		# xmm0 *= A[k][j]
+	movsd	(%r9, %r15, 8), %xmm1	# xmm1 = A[i][j]
+	subsd	%xmm0, %xmm1		# xmm1 = A[i][j] - A[i][k]*A[k][j]
+	movsd	%xmm1, (%r9, %r15, 8)	# store back
+	incq	%r15
+	jmp	.Lupdate_inner
+
+.Lupdate_done:
+	# Next row
+	incq	%r10
+	jmp	.Lrow_loop
+
+.Lnext_col:
+	incq	%rbx
+	jmp	.Lcol_loop
+
+.Lzero_pivot:
+	leaq	1(%rbx), %rax		# return k+1
+	jmp	.Lend
+
+.Lend:
+	# Restore callee-saved registers
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbx
+
+	ret
+
+	.size lu, .-lu
+
+	.file	"lu.S"

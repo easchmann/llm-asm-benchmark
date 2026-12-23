@@ -1,0 +1,183 @@
+/* atax.S — y = A^T * (A * x) */
+
+    .text
+    .globl atax
+    .type atax, @function
+
+atax:
+    /* Save callee-saved registers */
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    /* Move arguments to callee-saved registers */
+    movq    %rdi, %rbx          /* m */
+    movq    %rsi, %r12          /* n */
+    movq    %rdx, %r13          /* A */
+    movq    %rcx, %r14          /* x */
+    movq    %r8,  %r15          /* y */
+    movq    %r9,  %rbp          /* tmp */
+
+    /* -------------------------------------------------- */
+    /* Phase 1: tmp = A * x */
+    /* for i in 0..m-1: tmp[i] = sum_j A[i*n+j]*x[j]     */
+    /* -------------------------------------------------- */
+    xorl    %eax, %eax          /* i = 0 */
+.L1_outer:
+    cmpq    %rbx, %rax
+    jge     .L1_done
+
+    /* row_base = i * n  -> rcx */
+    movq    %rax, %rcx
+    imulq   %r12, %rcx          /* i*n */
+    /* row pointer = A + rcx*8 */
+    leaq    (%r13,%rcx,8), %rdx
+
+    /* j = 0 */
+    xorl    %esi, %esi
+
+    /* vector accumulator = 0 */
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    /* main 4-wide loop over j */
+.L1_vec_loop:
+    leaq    4(%rsi), %rdi
+    cmpq    %r12, %rdi
+    jg      .L1_vec_done        /* if j+4 > n, exit */
+    
+    vmovupd (%rdx,%rsi,8), %ymm1         /* A[i*n + j .. j+3] */
+    vmovupd (%r14,%rsi,8), %ymm2         /* x[j .. j+3]        */
+    vmulpd  %ymm1, %ymm2, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+
+    addq    $4, %rsi
+    jmp     .L1_vec_loop
+
+.L1_vec_done:
+    /* scalar tail for remaining j (0..3) */
+    cmpq    %r12, %rsi
+    jge     .L1_tail_done
+
+.L1_tail:
+    movsd   (%rdx,%rsi,8), %xmm1   /* A[i*n+j] */
+    movsd   (%r14,%rsi,8), %xmm2   /* x[j]      */
+    mulsd   %xmm2, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0    /* accumulate into low lane of ymm0 */
+    incq    %rsi
+    cmpq    %r12, %rsi
+    jl      .L1_tail
+
+.L1_tail_done:
+    /* horizontal sum of ymm0 -> tmp[i] */
+    vhaddpd %ymm0, %ymm0, %ymm0
+    vperm2f128 $1, %ymm0, %ymm0, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vmovsd  %xmm0, (%rbp,%rax,8)   /* tmp[i] = sum */
+
+    /* next i */
+    incq    %rax
+    jmp     .L1_outer
+
+.L1_done:
+
+    /* -------------------------------------------------- */
+    /* Phase 2: y = A^T * tmp                              */
+    /* for j in 0..n-1: y[j] = sum_i A[i*n+j]*tmp[i]      */
+    /* Process 4 columns at a time when possible,         */
+    /* otherwise handle remaining columns with scalar     */
+    /* -------------------------------------------------- */
+
+    /* Main loop: process 4 columns at a time */
+    xorl    %r10d, %r10d        /* r10 = j_block */
+    movq    %r12, %r11
+    andq    $-4, %r11           /* r11 = n - (n%4) = number of full 4-column blocks */
+
+.L2_outer:
+    cmpq    %r11, %r10
+    jge     .L2_main_done
+
+    /* zero accumulator vector for 4 columns */
+    vxorpd  %ymm5, %ymm5, %ymm5
+
+    /* row loop i = 0 .. m-1 */
+    xorl    %eax, %eax          /* i = 0 */
+
+.L2_inner:
+    cmpq    %rbx, %rax
+    jge     .L2_inner_done
+
+    /* compute address A[i*n + j_block] */
+    movq    %rax, %rcx
+    imulq   %r12, %rcx          /* i*n */
+    addq    %r10, %rcx          /* + j_block */
+    leaq    (%r13,%rcx,8), %rdx /* pointer to A[i][j_block] */
+
+    /* load tmp[i] and broadcast to 4 lanes */
+    vbroadcastsd (%rbp,%rax,8), %ymm6
+
+    /* full 4-wide multiply-add */
+    vmovupd (%rdx), %ymm7       /* A[i][j_block .. +3] */
+    vmulpd  %ymm6, %ymm7, %ymm7
+    vaddpd  %ymm7, %ymm5, %ymm5
+
+    incq    %rax
+    jmp     .L2_inner
+
+.L2_inner_done:
+    /* store full ymm5 to y[j_block..j_block+3] */
+    vmovupd %ymm5, (%r15,%r10,8)
+
+    addq    $4, %r10
+    jmp     .L2_outer
+
+.L2_main_done:
+
+    /* Handle remaining columns (n%4) with scalar dot product */
+    movq    %r12, %rax
+    andq    $3, %rax            /* rax = n % 4 */
+    jz      .L_all_done
+    movq    %r12, %rcx
+    subq    %rax, %rcx          /* start_j = n - (n%4) */
+
+.L_tail_col:
+    cmpq    %r12, %rcx
+    jge     .L_all_done
+
+    /* sum = 0 */
+    vxorpd  %xmm0, %xmm0, %xmm0
+
+    xorl    %eax, %eax          /* i = 0 */
+.L_tail_row:
+    cmpq    %rbx, %rax
+    jge     .L_tail_row_done
+
+    /* A[i*n + j] */
+    movq    %rax, %rdx
+    imulq   %r12, %rdx
+    addq    %rcx, %rdx
+    movsd   (%r13,%rdx,8), %xmm1
+    movsd   (%rbp,%rax,8), %xmm2   /* tmp[i] */
+    mulsd   %xmm2, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+
+    incq    %rax
+    jmp     .L_tail_row
+
+.L_tail_row_done:
+    movsd   %xmm0, (%r15,%rcx,8)   /* y[j] = sum */
+    incq    %rcx
+    jmp     .L_tail_col
+
+.L_all_done:
+    /* Restore callee-saved registers */
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+    .size atax, .-atax

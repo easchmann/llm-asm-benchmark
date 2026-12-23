@@ -1,0 +1,122 @@
+    .globl bicg
+    .type bicg, @function
+
+bicg:
+    push %rbx
+    push %r11
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    sub  $8, %rsp
+
+    mov    %rdi, %rbx       # m
+    mov    %rsi, %r12       # n
+    mov    %rdx, %r13       # A
+    mov    %rcx, %r14       # s
+    mov    %r8,  %r15       # q
+    mov    %r9,  %r11       # p
+    # %r10 = r
+
+    # --- Zero s[0..m-1] ---
+    vxorpd %ymm0, %ymm0, %ymm0
+    mov    %rbx, %rsi
+    shr    $3, %rsi         # m >> 3
+    mov    %r14, %rdx       # rdx = s
+.Lzero:
+    vmovupd %ymm0, (%rdx)
+    add    $64, %rdx
+    dec    %rsi
+    jne    .Lzero
+    mov    %rbx, %rsi
+    and    $7, %rsi
+    jz     .Lzero_done
+.Lzero_tail:
+    movq   $0, (%rdx)
+    add    $8, %rdx
+    dec    %rsi
+    jne    .Lzero_tail
+.Lzero_done:
+
+    # --- Main loop: for i = 0 .. n-1 ---
+    xor    %rax, %rax       # i = 0
+.Louter:
+    cmp    %r12, %rax
+    jge    .Lfinish
+
+    # rdx = &A[i*m]  (row start)
+    mov    %rbx, %rdx
+    imul   %rax, %rdx       # rdx = i * m
+    lea    (%r13, %rdx, 8), %rdx   # rdx = A + i*m*8
+
+    mov    %r11, %r8        # r8 = p (working ptr)
+    mov    %r14, %rcx       # rcx = s (working ptr)
+
+    mov    %rbx, %rsi
+    shr    $3, %rsi         # inner loop count = m >> 3
+
+    vxorpd %ymm0, %ymm0, %ymm0  # ymm0 = 0 (dot-product accumulator for q[i])
+
+    vmovsd (%r10, %rax, 8), %xmm1
+    vpbroadcastsd %xmm1, %ymm1  # ymm1 = [r[i]] broadcast
+
+.Linner:
+    vmovupd (%rdx), %ymm3       # ymm3 = A[row..row+7]
+    vmovupd (%r8),  %ymm4       # ymm4 = p[j..j+7]
+    vmulpd  %ymm3, %ymm4, %ymm4 # ymm4 = A * p
+    vaddpd  %ymm4, %ymm0, %ymm0 # q_acc += A * p
+
+    vmulpd  %ymm3, %ymm1, %ymm5 # ymm5 = A * r[i]
+    vmovupd (%rcx), %ymm6        # ymm6 = s[j..j+7]
+    vaddpd  %ymm5, %ymm6, %ymm6  # s += A * r[i]
+    vmovupd %ymm6, (%rcx)        # store s
+
+    add    $64, %rdx
+    add    $64, %r8
+    add    $64, %rcx
+    dec    %rsi
+    jne    .Linner
+
+    # Horizontal sum of ymm0 → xmm0 (scalar result for q[i])
+    vextractf128 %xmm2, %ymm0, 1
+    vaddpd       %xmm2, %xmm0, %xmm0   # [a0+a4, a1+a5, a2+a6, a3+a7]
+    vhaddpd      %xmm0, %xmm0, %xmm0   # [s01, s01, s23, s23]
+    vmovhlps     %xmm0, %xmm2          # xmm2 lo = s23
+    vaddsd       %xmm2, %xmm0, %xmm0   # xmm0[0] = s01 + s23 = total
+
+    # Scalar tail (m & 7 remaining elements)
+    mov    %rbx, %rsi
+    and    $7, %rsi
+    jz     .Lstore_q
+    # rdx, r8, rcx already point to the tail positions
+.Ltail:
+    movsd  (%rdx), %xmm3
+    movsd  %xmm3, %xmm4
+    mulsd  (%r8), %xmm3        # xmm3 = a * p[j]
+    addsd  %xmm3, %xmm0        # q_acc += a * p[j]
+    mulsd  %xmm1, %xmm4        # xmm4 = a * r[i]
+    addsd  %xmm4, (%rcx)       # s[j] += a * r[i]
+    add    $8, %rdx
+    add    $8, %r8
+    add    $8, %rcx
+    dec    %rsi
+    jne    .Ltail
+
+.Lstore_q:
+    movsd  %xmm0, (%r15, %rax, 8)   # q[i] = accumulated value
+
+    inc    %rax
+    jmp    .Louter
+
+.Lfinish:
+    vzeroupper
+    add    $8, %rsp
+    pop    %r15
+    pop    %r14
+    pop    %r13
+    pop    %r12
+    pop    %r11
+    pop    %rbx
+    ret
+
+    .size bicg, .-bicg

@@ -1,0 +1,92 @@
+.globl syrk
+.type syrk, @function
+syrk:
+    /* Arguments (System V calling convention):
+     * rdi = n
+     * rsi = m
+     * xmm0 = alpha
+     * xmm1 = beta
+     * rdx = C
+     * rcx = A
+     */
+    
+    test %rdi, %rdi          /* if n <= 0, return */
+    jle .done
+    
+    xor %rax, %rax           /* rax = i (outer loop) */
+    
+.loop_i:
+    cmp %rax, %rdi           /* if i >= n, done */
+    jge .done
+    
+    /* First pass: C[i*n + j] *= beta for j <= i */
+    xor %r8, %r8             /* r8 = j */
+    
+.loop_j_beta:
+    cmp %r8, %rax            /* if j > i, done with beta loop */
+    jg .beta_done
+    
+    /* C[i*n + j] *= beta */
+    /* index = i*n + j */
+    mov %rax, %r10
+    imul %rdi, %r10          /* r10 = i*n */
+    add %r8, %r10            /* r10 = i*n + j */
+    
+    movsd (%rdx, %r10, 8), %xmm2  /* load C[i*n + j] */
+    mulsd %xmm1, %xmm2            /* C[i*n + j] *= beta */
+    movsd %xmm2, (%rdx, %r10, 8)  /* store back */
+    
+    inc %r8
+    jmp .loop_j_beta
+    
+.beta_done:
+    /* Second pass: C[i*n + j] += alpha * A[i*m + k] * A[j*m + k] for k=0..m-1, j=0..i */
+    xor %r9, %r9             /* r9 = k */
+    
+.loop_k:
+    cmp %r9, %rsi            /* if k >= m, done with k loop */
+    jge .k_done
+    
+    /* Load A[i*m + k] */
+    mov %rax, %r10
+    imul %rsi, %r10          /* r10 = i*m */
+    add %r9, %r10            /* r10 = i*m + k */
+    movsd (%rcx, %r10, 8), %xmm2  /* xmm2 = A[i*m + k] */
+    
+    xor %r8, %r8             /* r8 = j */
+    
+.loop_j_k:
+    cmp %r8, %rax            /* if j > i, done with j loop */
+    jg .j_done
+    
+    /* Load A[j*m + k] */
+    mov %r8, %r10
+    imul %rsi, %r10          /* r10 = j*m */
+    add %r9, %r10            /* r10 = j*m + k */
+    movsd (%rcx, %r10, 8), %xmm3  /* xmm3 = A[j*m + k] */
+    
+    /* Compute alpha * A[i*m + k] * A[j*m + k] */
+    movsd %xmm0, %xmm4       /* xmm4 = alpha */
+    mulsd %xmm2, %xmm4       /* xmm4 = alpha * A[i*m + k] */
+    mulsd %xmm3, %xmm4       /* xmm4 = alpha * A[i*m + k] * A[j*m + k] */
+    
+    /* Add to C[i*n + j] */
+    mov %rax, %r10
+    imul %rdi, %r10          /* r10 = i*n */
+    add %r8, %r10            /* r10 = i*n + j */
+    addsd (%rdx, %r10, 8), %xmm4
+    movsd %xmm4, (%rdx, %r10, 8)
+    
+    inc %r8
+    jmp .loop_j_k
+    
+.j_done:
+    inc %r9
+    jmp .loop_k
+    
+.k_done:
+    inc %rax
+    jmp .loop_i
+    
+.done:
+    ret

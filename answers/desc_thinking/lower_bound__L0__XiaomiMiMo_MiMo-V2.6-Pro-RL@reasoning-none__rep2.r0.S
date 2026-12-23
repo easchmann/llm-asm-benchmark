@@ -1,0 +1,51 @@
+.global lower_bound
+.lower_bound:
+.globl lower_bound
+lower_bound:
+    # Arguments (System V):
+    # rdi: n
+    # rsi: sorted
+    # rdx: q
+    # rcx: keys
+    # r8:  idx
+
+    xor     %eax, %eax              # t = 0
+.Louter_loop:
+    cmp     %rdx, %rax              # t < q?
+    jge     .Ldone
+
+    mov     (%rcx, %rax, 8), %r9    # key = keys[t]
+
+    xor     %r10d, %r10d            # lo = 0
+    mov     %rdi, %r11              # hi = n
+
+.Lwhile_loop:
+    cmp     %r11, %r10
+    jge     .Lwrite_idx
+
+    mov     %r11, %r12
+    sub     %r10, %r12              # r12 = hi - lo
+    shr     $1, %r12                # r12 = (hi - lo) / 2
+    lea     (%r10, %r12), %r13      # r13 = mid = lo + (hi - lo) / 2
+
+    mov     (%rsi, %r13, 8), %r14   # r14 = sorted[mid]
+    cmp     %r9, %r14               # sorted[mid] < key?
+    jl      .Lupdate_lo
+
+    # else hi = mid
+    mov     %r13, %r11
+    jmp     .Lwhile_loop
+
+.Lupdate_lo:
+    inc     %r13                    # mid + 1
+    mov     %r13, %r10              # lo = mid + 1
+    jmp     .Lwhile_loop
+
+.Lwrite_idx:
+    mov     %r10, (%r8, %rax, 8)    # idx[t] = lo
+
+    inc     %rax
+    jmp     .Louter_loop
+
+.Ldone:
+    ret

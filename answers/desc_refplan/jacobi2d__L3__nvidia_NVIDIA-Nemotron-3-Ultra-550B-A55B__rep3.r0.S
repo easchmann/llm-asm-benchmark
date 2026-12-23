@@ -1,0 +1,96 @@
+.section .rodata
+.align 32
+const_0_2:
+    .double 0.2, 0.2, 0.2, 0.2
+
+.section .text
+.globl jacobi2d
+.type jacobi2d, @function
+jacobi2d:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+
+    # rdi = tsteps, rsi = n, rdx = A, rcx = B
+    # Half-step counter = 2 * tsteps
+    shlq $1, %rdi
+
+    # Broadcast 0.2 to ymm15
+    vmovupd const_0_2(%rip), %ymm15
+
+    # Precompute n-1 in r13, vector-end column in rax
+    movq %rsi, %r13
+    subq $1, %r13                 # r13 = n-1
+    movq %rsi, %rax
+    subq $2, %rax                 # n-2
+    andq $-4, %rax                # round down to multiple of 4
+    addq $1, %rax                 # rax = 1 + ((n-2) & -4)
+
+.Lhalf_step:
+    # Set up row pointers for first interior row (i = 1)
+    leaq (%rdx,%rsi,8), %r10      # r10 = src row 1
+    movq %rdx, %rbx               # rbx = src row 0
+    leaq (%rdx,%rsi,16), %r12     # r12 = src row 2
+    leaq (%rcx,%rsi,8), %r11      # r11 = dst row 1
+
+    movq $1, %r8                  # r8 = row index i
+
+.Lrow_loop:
+    # Vectorized part: j = 1, 5, 9, ... while j < rax
+    movq $1, %r9                  # r9 = column index j
+.Lvec_loop:
+    # Load centre, left, right, up, down
+    vmovupd (%r10,%r9,8), %ymm0           # centre
+    vmovupd -8(%r10,%r9,8), %ymm1         # left
+    vmovupd 8(%r10,%r9,8), %ymm2          # right
+    vaddpd %ymm1, %ymm0, %ymm0            # centre + left
+    vaddpd %ymm2, %ymm0, %ymm0            # + right
+    vmovupd (%rbx,%r9,8), %ymm1           # up
+    vaddpd %ymm1, %ymm0, %ymm0            # + up
+    vmovupd (%r12,%r9,8), %ymm1           # down
+    vaddpd %ymm1, %ymm0, %ymm0            # + down
+    vmulpd %ymm15, %ymm0, %ymm0           # * 0.2
+    vmovupd %ymm0, (%r11,%r9,8)           # store
+
+    addq $4, %r9
+    cmpq %rax, %r9
+    jl .Lvec_loop
+
+    # Scalar cleanup: j from rax to n-2
+    movq %rax, %r9
+.Lscalar_loop:
+    vmovsd (%r10,%r9,8), %xmm0
+    vaddsd -8(%r10,%r9,8), %xmm0, %xmm0
+    vaddsd 8(%r10,%r9,8), %xmm0, %xmm0
+    vaddsd (%rbx,%r9,8), %xmm0, %xmm0
+    vaddsd (%r12,%r9,8), %xmm0, %xmm0
+    vmulsd %xmm15, %xmm0, %xmm0
+    vmovsd %xmm0, (%r11,%r9,8)
+
+    addq $1, %r9
+    cmpq %r13, %r9              # j < n-1 ?
+    jl .Lscalar_loop
+
+    # Advance all row pointers by one row (8*n bytes)
+    leaq (%r10,%rsi,8), %r10
+    leaq (%rbx,%rsi,8), %rbx
+    leaq (%r12,%rsi,8), %r12
+    leaq (%r11,%rsi,8), %r11
+
+    addq $1, %r8
+    cmpq %r13, %r8              # i < n-1 ?
+    jl .Lrow_loop
+
+    # Swap source and destination for next half-step
+    xchgq %rdx, %rcx
+
+    decq %rdi
+    jnz .Lhalf_step
+
+    popq %r13
+    popq %r12
+    popq %rbx
+    vzeroupper
+    ret
+
+.size jacobi2d, .-jacobi2d

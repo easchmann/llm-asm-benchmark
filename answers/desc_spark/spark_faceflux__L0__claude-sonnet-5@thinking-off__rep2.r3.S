@@ -1,0 +1,1184 @@
+/* spark_faceflux: x86-64 SysV implementation */
+
+    .text
+    .globl spark_faceflux
+    .type spark_faceflux,@function
+
+.equ FR_n,        0
+.equ FR_q,        8
+.equ FR_shock,    16
+.equ FR_hybrid,   24
+.equ FR_tiny,     32
+.equ FR_smalldens,40
+.equ FR_smallpres,48
+.equ FR_cvisc,    56
+.equ FR_flux,     64
+.equ FR_prevp,    72        /* 7 doubles : 72..127 */
+.equ FR_qm,       128       /* 7 doubles : 128..183 */
+.equ FR_qp,       184       /* 7 doubles : 184..239 */
+.equ FR_c,        240
+.equ FR_a,        248
+.equ FR_b,        256
+.equ FR_F,        264
+.equ FR_hll,      272
+.equ FR_SL,       280
+.equ FR_SR,       288
+.equ FR_UL,       296       /* 5 doubles */
+.equ FR_UR,       336
+.equ FR_FL,       376
+.equ FR_FRv,      416
+.equ FR_Ftmp,     456
+.equ FR_qs,       464
+.equ FR_dL,       472
+.equ FR_dR,       480
+.equ FR_ps,       488
+.equ FR_nL,       496
+.equ FR_nR,       504
+.equ FR_ea,       512
+.equ FR_eb,       520
+.equ FR_rL,       528
+.equ FR_uL,       536
+.equ FR_pL,       544
+.equ FR_rR,       552
+.equ FR_uR,       560
+.equ FR_pR,       568
+.equ FR_SCR,      576       /* scratch block, 8 doubles = 64 bytes */
+.equ FR_SIZE,     656
+
+spark_faceflux:
+    push    %rbp
+    push    %rbx
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+    sub     $FR_SIZE, %rsp
+
+    movq    %rdi, FR_n(%rsp)
+    movq    %rsi, FR_q(%rsp)
+    movq    %rdx, FR_shock(%rsp)
+    movq    %rcx, FR_hybrid(%rsp)
+    movsd   %xmm0, FR_tiny(%rsp)
+    movsd   %xmm1, FR_smalldens(%rsp)
+    movsd   %xmm2, FR_smallpres(%rsp)
+    movsd   %xmm3, FR_cvisc(%rsp)
+    movq    %r8, FR_flux(%rsp)
+
+    movq    $-1, FR_c(%rsp)
+
+.Lloop_c:
+    movq    FR_c(%rsp), %rax
+    movq    FR_n(%rsp), %rbx
+    cmpq    %rbx, %rax
+    jg      .Lloop_c_end
+
+    movq    %rax, %r12          /* r12 = c */
+
+    /* ===== flattening(q, c) ===== */
+    movsd   .LC_one(%rip), %xmm15   /* m */
+
+    movq    %r12, %r13
+    subq    $1, %r13            /* ii = c-1 */
+    movq    %r12, %r14
+    addq    $1, %r14            /* bound = c+1 */
+
+.Lflat_loop:
+    cmpq    %r14, %r13
+    jg      .Lflat_done
+
+    movq    FR_q(%rsp), %rbx
+    leaq    4(%r13), %rax
+    imulq   $56, %rax, %rax
+    addq    %rbx, %rax
+    movq    %rax, %r15           /* &Q(ii,0) */
+
+    movsd   56+32(%r15), %xmm0
+    movsd   -56+32(%r15), %xmm1
+    subsd   %xmm1, %xmm0             /* dp */
+
+    movsd   112+32(%r15), %xmm2
+    movsd   -112+32(%r15), %xmm3
+    subsd   %xmm3, %xmm2             /* dp2 */
+
+    movapd  %xmm0, %xmm4
+    andpd   .LC_absmask(%rip), %xmm4  /* ad */
+    movapd  %xmm2, %xmm5
+    andpd   .LC_absmask(%rip), %xmm5  /* ad2 */
+
+    movsd   .LC_tinybeta(%rip), %xmm6
+    maxsd   %xmm6, %xmm5
+    movapd  %xmm4, %xmm6
+    divsd   %xmm5, %xmm6              /* beta */
+
+    movsd   40(%r15), %xmm7
+    movsd   32(%r15), %xmm8
+    mulsd   %xmm8, %xmm7
+    movapd  %xmm4, %xmm8
+    divsd   %xmm7, %xmm8              /* z */
+
+    movsd   .LC_085(%rip), %xmm9
+    subsd   %xmm6, %xmm9
+    mulsd   .LC_inv010(%rip), %xmm9
+    minsd   .LC_one(%rip), %xmm9
+    maxsd   .LC_zero(%rip), %xmm9     /* f */
+
+    movsd   56+8(%r15), %xmm10
+    movsd   -56+8(%r15), %xmm11
+    comisd  %xmm11, %xmm10
+    jae     .Lflat_else
+
+    movsd   .LC_075(%rip), %xmm12
+    subsd   %xmm8, %xmm12
+    mulsd   .LC_inv050(%rip), %xmm12
+    minsd   .LC_one(%rip), %xmm12
+    maxsd   .LC_zero(%rip), %xmm12    /* fz */
+    maxsd   %xmm12, %xmm9
+    jmp     .Lflat_after
+
+.Lflat_else:
+    movsd   .LC_one(%rip), %xmm9
+
+.Lflat_after:
+    minsd   %xmm9, %xmm15
+
+    incq    %r13
+    jmp     .Lflat_loop
+
+.Lflat_done:
+    movsd   %xmm15, FR_Ftmp(%rsp)
+
+    /* ===== reconstruct(q, c, f, smalldens, smallpres, qm, qp) ===== */
+    movq    FR_q(%rsp), %rbx
+    leaq    4(%r12), %rax
+    imulq   $56, %rax, %rax
+    addq    %rbx, %rax
+    movq    %rax, %r15           /* &Q(c,0) */
+
+    xor     %ecx, %ecx            /* v */
+.Lrecon_vloop:
+    cmpl    $7, %ecx
+    jge     .Lrecon_vdone
+
+    movslq  %ecx, %rax
+    leaq    (%r15,%rax,8), %rdx    /* &Q(c,v) */
+
+    movsd   -112(%rdx), %xmm0      /* s0 */
+    movsd   -56(%rdx), %xmm1       /* s1 */
+    movsd   0(%rdx), %xmm2         /* s2 */
+    movsd   56(%rdx), %xmm3        /* s3 */
+    movsd   112(%rdx), %xmm4       /* s4 */
+
+    movsd   %xmm0, FR_SCR+0(%rsp)
+    movsd   %xmm1, FR_SCR+8(%rsp)
+    movsd   %xmm2, FR_SCR+16(%rsp)
+    movsd   %xmm3, FR_SCR+24(%rsp)
+    movsd   %xmm4, FR_SCR+32(%rsp)
+
+    /* b1: t = s0 - 2*s1 + s2, u = s0 - 4*s1 + 3*s2 */
+    movapd  %xmm1, %xmm5
+    addsd   %xmm5, %xmm5
+    movapd  %xmm0, %xmm6
+    subsd   %xmm5, %xmm6
+    addsd   %xmm2, %xmm6           /* t */
+    movapd  %xmm1, %xmm7
+    mulsd   .LC_four(%rip), %xmm7
+    movapd  %xmm0, %xmm8
+    subsd   %xmm7, %xmm8
+    movapd  %xmm2, %xmm9
+    mulsd   .LC_three(%rip), %xmm9
+    addsd   %xmm9, %xmm8            /* u */
+    mulsd   %xmm6, %xmm6
+    mulsd   .LC_13_12(%rip), %xmm6
+    mulsd   %xmm8, %xmm8
+    mulsd   .LC_quarter(%rip), %xmm8
+    addsd   %xmm8, %xmm6            /* b1 */
+
+    /* b2: t = s1-2*s2+s3, u = s1-s3 */
+    movapd  %xmm2, %xmm9
+    addsd   %xmm9, %xmm9
+    movapd  %xmm1, %xmm10
+    subsd   %xmm9, %xmm10
+    addsd   %xmm3, %xmm10           /* t */
+    movapd  %xmm1, %xmm11
+    subsd   %xmm3, %xmm11           /* u */
+    mulsd   %xmm10, %xmm10
+    mulsd   .LC_13_12(%rip), %xmm10
+    mulsd   %xmm11, %xmm11
+    mulsd   .LC_quarter(%rip), %xmm11
+    addsd   %xmm11, %xmm10          /* b2 */
+
+    /* b3: t = s2-2*s3+s4, u = 3*s2-4*s3+s4 */
+    movapd  %xmm3, %xmm12
+    addsd   %xmm12, %xmm12
+    movapd  %xmm2, %xmm13
+    subsd   %xmm12, %xmm13
+    addsd   %xmm4, %xmm13           /* t */
+    movapd  %xmm2, %xmm14
+    mulsd   .LC_three(%rip), %xmm14
+    movapd  %xmm3, %xmm12
+    mulsd   .LC_four(%rip), %xmm12
+    subsd   %xmm12, %xmm14
+    addsd   %xmm4, %xmm14            /* u */
+    mulsd   %xmm13, %xmm13
+    mulsd   .LC_13_12(%rip), %xmm13
+    mulsd   %xmm14, %xmm14
+    mulsd   .LC_quarter(%rip), %xmm14
+    addsd   %xmm14, %xmm13           /* b3 */
+
+    /* tau = |b1-b3| */
+    movapd  %xmm6, %xmm14
+    subsd   %xmm13, %xmm14
+    andpd   .LC_absmask(%rip), %xmm14  /* tau */
+
+    movapd  %xmm6, %xmm9
+    addsd   .LC_eps36(%rip), %xmm9
+    movapd  %xmm14, %xmm11
+    divsd   %xmm9, %xmm11
+    addsd   .LC_one(%rip), %xmm11
+    movapd  %xmm11, %xmm6            /* b1 final */
+
+    movapd  %xmm10, %xmm9
+    addsd   .LC_eps36(%rip), %xmm9
+    movapd  %xmm14, %xmm11
+    divsd   %xmm9, %xmm11
+    addsd   .LC_one(%rip), %xmm11
+    movapd  %xmm11, %xmm10           /* b2 final */
+
+    movapd  %xmm13, %xmm9
+    addsd   .LC_eps36(%rip), %xmm9
+    movapd  %xmm14, %xmm11
+    divsd   %xmm9, %xmm11
+    addsd   .LC_one(%rip), %xmm11
+    movapd  %xmm11, %xmm13           /* b3 final */
+
+    movsd   %xmm6, FR_SCR+40(%rsp)   /* b1 */
+    movsd   %xmm10,FR_SCR+48(%rsp)   /* b2 */
+    movsd   %xmm13,FR_SCR+56(%rsp)   /* b3 */
+
+    /* ---- up ---- */
+    movsd   FR_SCR+40(%rsp), %xmm9
+    mulsd   .LC_0_1(%rip), %xmm9     /* a1 */
+    movsd   FR_SCR+48(%rsp), %xmm11
+    mulsd   .LC_0_6(%rip), %xmm11    /* a2 */
+    movsd   FR_SCR+56(%rsp), %xmm12
+    mulsd   .LC_0_3(%rip), %xmm12    /* a3 */
+
+    movapd  %xmm9, %xmm14
+    addsd   %xmm11, %xmm14
+    addsd   %xmm12, %xmm14
+    movsd   .LC_one(%rip), %xmm8
+    divsd   %xmm14, %xmm8            /* inv */
+
+    /* poly1 = 2/6*s0 -7/6*s1 +11/6*s2 */
+    movsd   FR_SCR+0(%rsp), %xmm14
+    mulsd   .LC_p1_0(%rip), %xmm14
+    movsd   FR_SCR+8(%rsp), %xmm5
+    mulsd   .LC_p1_1(%rip), %xmm5
+    addsd   %xmm5, %xmm14
+    movsd   FR_SCR+16(%rsp), %xmm5
+    mulsd   .LC_p1_2(%rip), %xmm5
+    addsd   %xmm5, %xmm14            /* poly1 */
+    mulsd   %xmm9, %xmm14
+    mulsd   %xmm8, %xmm14
+
+    /* poly2 = -1/6*s1 + 5/6*s2 + 2/6*s3 */
+    movsd   FR_SCR+8(%rsp), %xmm5
+    mulsd   .LC_p2_1(%rip), %xmm5
+    movsd   FR_SCR+16(%rsp), %xmm9b
+    mulsd   .LC_p2_2(%rip), %xmm9b
+    addsd   %xmm9b, %xmm5
+    movsd   FR_SCR+24(%rsp), %xmm9b
+    mulsd   .LC_p2_3(%rip), %xmm9b
+    addsd   %xmm9b, %xmm5
+    mulsd   %xmm11, %xmm5
+    mulsd   %xmm8, %xmm5
+    addsd   %xmm5, %xmm14
+
+    /* poly3 = 2/6*s2 + 5/6*s3 -1/6*s4 */
+    movsd   FR_SCR+16(%rsp), %xmm5
+    mulsd   .LC_p3_2(%rip), %xmm5
+    movsd   FR_SCR+24(%rsp), %xmm9b
+    mulsd   .LC_p3_3(%rip), %xmm9b
+    addsd   %xmm9b, %xmm5
+    movsd   FR_SCR+32(%rsp), %xmm9b
+    mulsd   .LC_p3_4(%rip), %xmm9b
+    addsd   %xmm9b, %xmm5
+    mulsd   %xmm12, %xmm5
+    mulsd   %xmm8, %xmm5
+    addsd   %xmm5, %xmm14             /* up raw */
+
+    /* up = f*up + (1-f)*s2 */
+    movsd   FR_Ftmp(%rsp), %xmm15
+    movapd  %xmm14, %xmm9b
+    mulsd   %xmm15, %xmm9b
+    movsd   .LC_one(%rip), %xmm5
+    subsd   %xmm15, %xmm5
+    movsd   FR_SCR+16(%rsp), %xmm11b
+    mulsd   %xmm5, %xmm11b
+    addsd   %xmm11b, %xmm9b
+    movapd  %xmm9b, %xmm14             /* up final */
+    movsd   %xmm14, FR_SCR+64-64+0(%rsp)   /* placeholder, fixed below */
+
+    /* store up in a safe temp: reuse FR_qp area temporarily via stack var below */
+    movsd   %xmm14, -8(%rsp)
+
+    /* ---- um ---- */
+    movsd   FR_SCR+40(%rsp), %xmm9
+    mulsd   .LC_0_3(%rip), %xmm9     /* a1 = 0.3*b1 */
+    movsd   FR_SCR+48(%rsp), %xmm11
+    mulsd   .LC_0_6(%rip), %xmm11    /* a2 = 0.6*b2 */
+    movsd   FR_SCR+56(%rsp), %xmm12
+    mulsd   .LC_0_1(%rip), %xmm12    /* a3 = 0.1*b3 */
+
+    movapd  %xmm9, %xmm5
+    addsd   %xmm11, %xmm5
+    addsd   %xmm12, %xmm5
+    movsd   .LC_one(%rip), %xmm8
+    divsd   %xmm5, %xmm8              /* inv */
+
+    /* poly1 = -1/6*s0 + 5/6*s1 + 2/6*s2 */
+    movsd   FR_SCR+0(%rsp), %xmm5
+    mulsd   .LC_m1_0(%rip), %xmm5
+    movsd   FR_SCR+8(%rsp), %xmm9b
+    mulsd   .LC_m1_1(%rip), %xmm9b
+    addsd   %xmm9b, %xmm5
+    movsd   FR_SCR+16(%rsp), %xmm9b
+    mulsd   .LC_m1_2(%rip), %xmm9b
+    addsd   %xmm9b, %xmm5
+    mulsd   %xmm9, %xmm5
+    mulsd   %xmm8, %xmm5
+
+    /* poly2 = 2/6*s1 + 5/6*s2 -1/6*s3 */
+    movsd   FR_SCR+8(%rsp), %xmm9b
+    mulsd   .LC_m2_1(%rip), %xmm9b
+    movsd   FR_SCR+16(%rsp), %xmm11b
+    mulsd   .LC_m2_2(%rip), %xmm11b
+    addsd   %xmm11b, %xmm9b
+    movsd   FR_SCR+24(%rsp), %xmm11b
+    mulsd   .LC_m2_3(%rip), %xmm11b
+    addsd   %xmm11b, %xmm9b
+    mulsd   %xmm11, %xmm9b
+    mulsd   %xmm8, %xmm9b
+    addsd   %xmm9b, %xmm5
+
+    /* poly3 = 11/6*s2 -7/6*s3 + 2/6*s4 */
+    movsd   FR_SCR+16(%rsp), %xmm9b
+    mulsd   .LC_m3_2(%rip), %xmm9b
+    movsd   FR_SCR+24(%rsp), %xmm11b
+    mulsd   .LC_m3_3(%rip), %xmm11b
+    addsd   %xmm11b, %xmm9b
+    movsd   FR_SCR+32(%rsp), %xmm11b
+    mulsd   .LC_m3_4(%rip), %xmm11b
+    addsd   %xmm11b, %xmm9b
+    mulsd   %xmm12, %xmm9b
+    mulsd   %xmm8, %xmm9b
+    addsd   %xmm9b, %xmm5                /* um raw */
+
+    /* um = f*um + (1-f)*s2 */
+    movsd   FR_Ftmp(%rsp), %xmm15
+    movapd  %xmm5, %xmm9b
+    mulsd   %xmm15, %xmm9b
+    movsd   .LC_one(%rip), %xmm11b
+    subsd   %xmm15, %xmm11b
+    movsd   FR_SCR+16(%rsp), %xmm12b
+    mulsd   %xmm11b, %xmm12b
+    addsd   %xmm12b, %xmm9b
+    movapd  %xmm9b, %xmm5                /* um final */
+
+    /* reload up, s2 */
+    movsd   -8(%rsp), %xmm14          /* up */
+    movsd   FR_SCR+16(%rsp), %xmm2    /* s2 */
+
+    /* if (up - s2)*(s2 - um) <= 0 -> up = s2, um = s2 */
+    movapd  %xmm14, %xmm9b
+    subsd   %xmm2, %xmm9b           /* up - s2 */
+    movapd  %xmm2, %xmm11b
+    subsd   %xmm5, %xmm11b          /* s2 - um */
+    mulsd   %xmm11b, %xmm9b
+    xorpd   %xmm12b, %xmm12b
+    comisd  %xmm9b, %xmm12b          /* compare 0 vs product */
+    jb      .Lrecon_nomono
+    movapd  %xmm2, %xmm14
+    movapd  %xmm2, %xmm5
+.Lrecon_nomono:
+
+    movslq  %ecx, %rax
+    leaq    FR_qp(%rsp), %r8
+    movsd   %xmm14, (%r8,%rax,8)
+    leaq    FR_qm(%rsp), %r8
+    movsd   %xmm5, (%r8,%rax,8)
+
+    incl    %ecx
+    jmp     .Lrecon_vloop
+
+.Lrecon_vdone:
+    movsd   FR_smalldens(%rsp), %xmm0
+    movsd   FR_qp+0(%rsp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, FR_qp+0(%rsp)
+    movsd   FR_qm+0(%rsp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, FR_qm+0(%rsp)
+
+    movsd   FR_smallpres(%rsp), %xmm0
+    movsd   FR_qp+32(%rsp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, FR_qp+32(%rsp)
+    movsd   FR_qm+32(%rsp), %xmm1
+    maxsd   %xmm0, %xmm1
+    movsd   %xmm1, FR_qm+32(%rsp)
+
+    /* ===== if c >= 0: riemann + viscosity ===== */
+    movq    %r12, %rax
+    testq   %rax, %rax
+    jl      .Lskip_face
+
+    movq    FR_q(%rsp), %rbx
+    leaq    3(%r12), %rax
+    imulq   $56, %rax, %rax
+    addq    %rbx, %rax
+    movq    %rax, FR_a(%rsp)
+
+    leaq    4(%r12), %rax
+    imulq   $56, %rax, %rax
+    addq    %rbx, %rax
+    movq    %rax, FR_b(%rsp)
+
+    movq    FR_flux(%rsp), %rax
+    movq    %r12, %rcx
+    imulq   $40, %rcx, %rcx
+    addq    %rcx, %rax
+    movq    %rax, FR_F(%rsp)
+
+    /* hll flag = hybrid && (shock[c] || shock[c+1]) */
+    xorl    %eax, %eax
+    movq    FR_hybrid(%rsp), %rbx
+    testq   %rbx, %rbx
+    jz      .Lhll_zero
+    movq    FR_shock(%rsp), %rbx
+    movq    %r12, %rcx
+    addq    $1, %rcx
+    movq    (%rbx,%rcx,8), %rdx
+    movq    %r12, %rcx
+    addq    $2, %rcx
+    movq    (%rbx,%rcx,8), %rsi
+    orq     %rsi, %rdx
+    testq   %rdx, %rdx
+    setnz   %al
+.Lhll_zero:
+    movl    %eax, FR_hll(%rsp)
+
+    /* ---- riemann(prevp, qm, hll, tiny, F) ---- */
+    leaq    FR_prevp(%rsp), %r9     /* L */
+    leaq    FR_qm(%rsp), %r10       /* R */
+
+    movsd   0(%r9), %xmm0           /* rL */
+    movsd   8(%r9), %xmm1           /* uL */
+    movsd   32(%r9), %xmm2          /* pL */
+    movsd   0(%r10), %xmm3          /* rR */
+    movsd   8(%r10), %xmm4          /* uR */
+    movsd   32(%r10), %xmm5         /* pR */
+
+    movsd   %xmm0, FR_rL(%rsp)
+    movsd   %xmm1, FR_uL(%rsp)
+    movsd   %xmm2, FR_pL(%rsp)
+    movsd   %xmm3, FR_rR(%rsp)
+    movsd   %xmm4, FR_uR(%rsp)
+    movsd   %xmm5, FR_pR(%rsp)
+
+    movsd   FR_tiny(%rsp), %xmm6
+    xorpd   %xmm7, %xmm7
+    xorl    %r8d, %r8d
+
+    comisd  %xmm6, %xmm0
+    jae     .Lchk2
+    comisd  %xmm7, %xmm0
+    jbe     .Lchk2
+    movl    $1, %r8d
+.Lchk2:
+    comisd  %xmm6, %xmm3
+    jae     .Lchk3
+    comisd  %xmm7, %xmm3
+    jbe     .Lchk3
+    movl    $1, %r8d
+.Lchk3:
+    comisd  %xmm6, %xmm2
+    jae     .Lchk4
+    comisd  %xmm7, %xmm2
+    jbe     .Lchk4
+    movl    $1, %r8d
+.Lchk4:
+    comisd  %xmm6, %xmm5
+    jae     .Lchk_done
+    comisd  %xmm7, %xmm5
+    jbe     .Lchk_done
+    movl    $1, %r8d
+.Lchk_done:
+    testl   %r8d, %r8d
+    jz      .Lriemann_normal
+
+    xorpd   %xmm0, %xmm0
+    movq    FR_F(%rsp), %r11
+    movsd   %xmm0, 0(%r11)
+    movsd   %xmm0, 8(%r11)
+    movsd   %xmm0, 16(%r11)
+    movsd   %xmm0, 24(%r11)
+    movsd   %xmm0, 32(%r11)
+    jmp     .Lriemann_done
+
+.Lriemann_normal:
+    movsd   FR_rL(%rsp), %xmm0
+    movsd   FR_uL(%rsp), %xmm1
+    movsd   FR_pL(%rsp), %xmm2
+    movsd   FR_rR(%rsp), %xmm3
+    movsd   FR_uR(%rsp), %xmm4
+    movsd   FR_pR(%rsp), %xmm5
+    movsd   FR_prevp+40(%rsp), %xmm8           /* gamcL */
+    movsd   FR_qm+40(%rsp), %xmm9          /* gamcR */
+
+    movapd  %xmm8, %xmm10
+    mulsd   %xmm2, %xmm10
+    divsd   %xmm0, %xmm10
+    sqrtsd  %xmm10, %xmm10           /* cL */
+    movapd  %xmm9, %xmm11
+    mulsd   %xmm5, %xmm11
+    divsd   %xmm3, %xmm11
+    sqrtsd  %xmm11, %xmm11           /* cR */
+
+    movapd  %xmm1, %xmm12
+    subsd   %xmm10, %xmm12          /* uL-cL */
+    movapd  %xmm4, %xmm13
+    subsd   %xmm11, %xmm13          /* uR-cR */
+    movapd  %xmm12, %xmm14
+    minsd   %xmm13, %xmm14          /* SL */
+
+    movapd  %xmm1, %xmm12
+    addsd   %xmm10, %xmm12          /* uL+cL */
+    movapd  %xmm4, %xmm13
+    addsd   %xmm11, %xmm13          /* uR+cR */
+    movapd  %xmm12, %xmm15
+    maxsd   %xmm13, %xmm15          /* SR */
+
+    movsd   %xmm14, FR_SL(%rsp)
+    movsd   %xmm15, FR_SR(%rsp)
+
+    movsd   FR_prevp+16(%rsp), %xmm6           /* vyL */
+    movsd   FR_prevp+24(%rsp), %xmm7           /* vzL */
+    movsd   FR_qm+16(%rsp), %xmm8          /* vyR */
+    movsd   FR_qm+24(%rsp), %xmm9          /* vzR */
+
+    movsd   %xmm6, FR_SCR+0(%rsp)    /* vyL */
+    movsd   %xmm7, FR_SCR+8(%rsp)    /* vzL */
+    movsd   %xmm8, FR_SCR+16(%rsp)   /* vyR */
+    movsd   %xmm9, FR_SCR+24(%rsp)   /* vzR */
+
+    movapd  %xmm1, %xmm10
+    mulsd   %xmm1, %xmm10
+    movapd  %xmm6, %xmm12
+    mulsd   %xmm6, %xmm12
+    addsd   %xmm12, %xmm10
+    movapd  %xmm7, %xmm12
+    mulsd   %xmm7, %xmm12
+    addsd   %xmm12, %xmm10          /* u2L */
+
+    movapd  %xmm4, %xmm11
+    mulsd   %xmm4, %xmm11
+    movapd  %xmm8, %xmm12
+    mulsd   %xmm8, %xmm12
+    addsd   %xmm12, %xmm11
+    movapd  %xmm9, %xmm12
+    mulsd   %xmm9, %xmm12
+    addsd   %xmm12, %xmm11          /* u2R */
+
+    movsd   FR_prevp+48(%rsp), %xmm13          /* rhoeL */
+
+    movsd   %xmm10, FR_SCR+32(%rsp)   /* u2L */
+    movsd   %xmm11, FR_SCR+40(%rsp)   /* u2R */
+    movsd   %xmm13, FR_SCR+48(%rsp)   /* rhoeL */
+    movsd   FR_qm+48(%rsp), %xmm13
+    movsd   %xmm13, FR_SCR+56(%rsp)   /* rhoeR */
+
+    /* UL[0]=rL,UL[1]=rL*uL,UL[2]=rL*vyL,UL[3]=rL*vzL,UL[4]=0.5*rL*u2L+rhoeL */
+    movsd   %xmm0, FR_UL+0(%rsp)
+    movapd  %xmm0, %xmm12
+    mulsd   %xmm1, %xmm12
+    movsd   %xmm12, FR_UL+8(%rsp)
+    movapd  %xmm0, %xmm12
+    mulsd   FR_SCR+0(%rsp), %xmm12
+    movsd   %xmm12, FR_UL+16(%rsp)
+    movapd  %xmm0, %xmm12
+    mulsd   FR_SCR+8(%rsp), %xmm12
+    movsd   %xmm12, FR_UL+24(%rsp)
+    movapd  %xmm0, %xmm12
+    mulsd   FR_SCR+32(%rsp), %xmm12
+    mulsd   .LC_half(%rip), %xmm12
+    addsd   FR_SCR+48(%rsp), %xmm12
+    movsd   %xmm12, FR_UL+32(%rsp)
+
+    movsd   %xmm3, FR_UR+0(%rsp)
+    movapd  %xmm3, %xmm12
+    mulsd   %xmm4, %xmm12
+    movsd   %xmm12, FR_UR+8(%rsp)
+    movapd  %xmm3, %xmm12
+    mulsd   FR_SCR+16(%rsp), %xmm12
+    movsd   %xmm12, FR_UR+16(%rsp)
+    movapd  %xmm3, %xmm12
+    mulsd   FR_SCR+24(%rsp), %xmm12
+    movsd   %xmm12, FR_UR+24(%rsp)
+    movapd  %xmm3, %xmm12
+    mulsd   FR_SCR+40(%rsp), %xmm12
+    mulsd   .LC_half(%rip), %xmm12
+    addsd   FR_SCR+56(%rsp), %xmm12
+    movsd   %xmm12, FR_UR+32(%rsp)
+
+    /* FL[0]=rL*uL; FL[1]=FL0*uL+pL; FL[2]=FL0*vyL; FL[3]=FL0*vzL; FL[4]=(UL4+pL)*uL */
+    movsd   FR_UL+8(%rsp), %xmm12
+    movsd   %xmm12, FR_FL+0(%rsp)
+    movapd  %xmm12, %xmm9b
+    mulsd   %xmm1, %xmm9b
+    addsd   %xmm2, %xmm9b
+    movsd   %xmm9b, FR_FL+8(%rsp)
+    movapd  %xmm12, %xmm9b
+    mulsd   FR_SCR+0(%rsp), %xmm9b
+    movsd   %xmm9b, FR_FL+16(%rsp)
+    movapd  %xmm12, %xmm9b
+    mulsd   FR_SCR+8(%rsp), %xmm9b
+    movsd   %xmm9b, FR_FL+24(%rsp)
+    movsd   FR_UL+32(%rsp), %xmm9b
+    addsd   %xmm2, %xmm9b
+    mulsd   %xmm1, %xmm9b
+    movsd   %xmm9b, FR_FL+32(%rsp)
+
+    movsd   FR_UR+8(%rsp), %xmm12
+    movsd   %xmm12, FR_FRv+0(%rsp)
+    movapd  %xmm12, %xmm9b
+    mulsd   %xmm4, %xmm9b
+    addsd   %xmm5, %xmm9b
+    movsd   %xmm9b, FR_FRv+8(%rsp)
+    movapd  %xmm12, %xmm9b
+    mulsd   FR_SCR+16(%rsp), %xmm9b
+    movsd   %xmm9b, FR_FRv+16(%rsp)
+    movapd  %xmm12, %xmm9b
+    mulsd   FR_SCR+24(%rsp), %xmm9b
+    movsd   %xmm9b, FR_FRv+24(%rsp)
+    movsd   FR_UR+32(%rsp), %xmm9b
+    addsd   %xmm5, %xmm9b
+    mulsd   %xmm4, %xmm9b
+    movsd   %xmm9b, FR_FRv+32(%rsp)
+
+    movsd   FR_SL(%rsp), %xmm14
+    movsd   FR_SR(%rsp), %xmm15
+
+    movl    FR_hll(%rsp), %eax
+    testl   %eax, %eax
+    jz      .Lriemann_exact
+
+    /* HLL branch */
+    xorpd   %xmm0, %xmm0
+    comisd  %xmm0, %xmm14
+    jbe     .Lhll_chk_SR
+    movq    FR_F(%rsp), %r11
+    movsd   FR_FL+0(%rsp), %xmm0
+    movsd   %xmm0, 0(%r11)
+    movsd   FR_FL+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r11)
+    movsd   FR_FL+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r11)
+    movsd   FR_FL+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r11)
+    movsd   FR_FL+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r11)
+    jmp     .Lriemann_done
+
+.Lhll_chk_SR:
+    xorpd   %xmm0, %xmm0
+    comisd  %xmm15, %xmm0
+    jbe     .Lhll_mid
+    movq    FR_F(%rsp), %r11
+    movsd   FR_FRv+0(%rsp), %xmm0
+    movsd   %xmm0, 0(%r11)
+    movsd   FR_FRv+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r11)
+    movsd   FR_FRv+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r11)
+    movsd   FR_FRv+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r11)
+    movsd   FR_FRv+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r11)
+    jmp     .Lriemann_done
+
+.Lhll_mid:
+    movapd  %xmm15, %xmm1b
+    subsd   %xmm14, %xmm1b           /* SR-SL */
+    movapd  %xmm15, %xmm2b
+    mulsd   %xmm14, %xmm2b           /* SR*SL */
+    movq    FR_F(%rsp), %r11
+    xorl    %ecx, %ecx
+.Lhll_vloop:
+    cmpl    $5, %ecx
+    jge     .Lriemann_done
+    movslq  %ecx, %rax
+    movsd   FR_FL(%rsp,%rax,8), %xmm3b
+    mulsd   %xmm15, %xmm3b
+    movsd   FR_FRv(%rsp,%rax,8), %xmm4b
+    mulsd   %xmm14, %xmm4b
+    subsd   %xmm4b, %xmm3b
+    movsd   FR_UR(%rsp,%rax,8), %xmm5b
+    movsd   FR_UL(%rsp,%rax,8), %xmm6b
+    subsd   %xmm6b, %xmm5b
+    mulsd   %xmm2b, %xmm5b
+    addsd   %xmm5b, %xmm3b
+    divsd   %xmm1b, %xmm3b
+    movsd   %xmm3b, (%r11,%rax,8)
+    incl    %ecx
+    jmp     .Lhll_vloop
+
+.Lriemann_exact:
+    xorpd   %xmm0, %xmm0
+    comisd  %xmm0, %xmm14
+    jb      .Lexact_cont
+    movq    FR_F(%rsp), %r11
+    movsd   FR_FL+0(%rsp), %xmm0
+    movsd   %xmm0, 0(%r11)
+    movsd   FR_FL+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r11)
+    movsd   FR_FL+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r11)
+    movsd   FR_FL+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r11)
+    movsd   FR_FL+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r11)
+    jmp     .Lriemann_done
+
+.Lexact_cont:
+    movsd   FR_rL(%rsp), %xmm0            /* rL */
+    movsd   FR_uL(%rsp), %xmm1            /* uL */
+    movsd   FR_pL(%rsp), %xmm2           /* pL */
+    movsd   FR_rR(%rsp), %xmm3           /* rR */
+    movsd   FR_uR(%rsp), %xmm4           /* uR */
+    movsd   FR_pR(%rsp), %xmm5          /* pR */
+    /* SL in xmm14, SR in xmm15 */
+
+    movapd  %xmm15, %xmm6
+    subsd   %xmm4, %xmm6             /* SR-uR = nR */
+    movapd  %xmm3, %xmm7
+    mulsd   %xmm4, %xmm7
+    mulsd   %xmm6, %xmm7              /* rR*uR*nR */
+
+    movapd  %xmm14, %xmm8
+    subsd   %xmm1, %xmm8              /* SL-uL = nL */
+    movapd  %xmm0, %xmm9
+    mulsd   %xmm1, %xmm9
+    mulsd   %xmm8, %xmm9               /* rL*uL*nL */
+
+    movapd  %xmm7, %xmm10
+    subsd   %xmm9, %xmm10
+    addsd   %xmm2, %xmm10
+    subsd   %xmm5, %xmm10              /* numerator */
+
+    movapd  %xmm3, %xmm11
+    mulsd   %xmm6, %xmm11               /* rR*nR */
+    movapd  %xmm0, %xmm12
+    mulsd   %xmm8, %xmm12               /* rL*nL */
+    movapd  %xmm11, %xmm13
+    subsd   %xmm12, %xmm13              /* denominator */
+
+    /* stash nL, nR before clobbering */
+    movsd   %xmm8, FR_nL(%rsp)
+    movsd   %xmm6, FR_nR(%rsp)
+
+    movapd  %xmm10, %xmm9
+    divsd   %xmm13, %xmm9               /* qs */
+    movsd   %xmm9, FR_qs(%rsp)
+
+    movapd  %xmm14, %xmm10
+    subsd   %xmm9, %xmm10               /* dL = SL-qs */
+    movsd   %xmm10, FR_dL(%rsp)
+    movapd  %xmm15, %xmm11
+    subsd   %xmm9, %xmm11               /* dR = SR-qs */
+    movsd   %xmm11, FR_dR(%rsp)
+
+    /* ps = rL*nL*(qs-uL) + pL */
+    movapd  %xmm9, %xmm12
+    subsd   %xmm1, %xmm12                /* qs-uL */
+    movsd   FR_nL(%rsp), %xmm13
+    movapd  %xmm0, %xmm10
+    mulsd   %xmm13, %xmm10                /* rL*nL */
+    mulsd   %xmm12, %xmm10                /* rL*nL*(qs-uL) */
+    addsd   %xmm2, %xmm10
+    movsd   %xmm10, FR_ps(%rsp)           /* ps */
+
+    xorpd   %xmm7, %xmm7
+    comisd  %xmm7, %xmm9
+    jb      .Lexact_qsneg
+
+    /* qs >= 0: S=SL, ratio = nL/dL */
+    movsd   FR_nL(%rsp), %xmm9
+    divsd   FR_dL(%rsp), %xmm9           /* nL/dL */
+
+    movsd   FR_UL+0(%rsp), %xmm10
+    mulsd   %xmm9, %xmm10               /* US0 */
+    movapd  %xmm10, %xmm11              /* US0 saved */
+    movapd  %xmm11, %xmm12
+    mulsd   FR_qs(%rsp), %xmm12           /* US1 = US0*qs */
+    movsd   FR_UL+16(%rsp), %xmm13
+    mulsd   %xmm9, %xmm13                /* US2 */
+    movsd   FR_UL+24(%rsp), %xmm14
+    mulsd   %xmm9, %xmm14                /* US3 */
+    movsd   FR_UL+32(%rsp), %xmm15
+    mulsd   %xmm9, %xmm15                /* UL4*nL/dL */
+    movsd   FR_ps(%rsp), %xmm0
+    mulsd   FR_qs(%rsp), %xmm0             /* ps*qs */
+    movsd   FR_pL(%rsp), %xmm1b
+    movsd   FR_uL(%rsp), %xmm2b
+    mulsd   %xmm2b, %xmm1b                  /* pL*uL */
+    subsd   %xmm1b, %xmm0                 /* ps*qs - pL*uL */
+    divsd   FR_dL(%rsp), %xmm0              /* / dL */
+    addsd   %xmm0, %xmm15                  /* US4 */
+
+    movsd   FR_SL(%rsp), %xmm3b              /* S */
+
+    movq    FR_F(%rsp), %r11
+
+    movsd   FR_FL+0(%rsp), %xmm4b
+    movsd   FR_UL+0(%rsp), %xmm5b
+    movapd  %xmm11, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 0(%r11)
+
+    movsd   FR_FL+8(%rsp), %xmm4b
+    movsd   FR_UL+8(%rsp), %xmm5b
+    movapd  %xmm12, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 8(%r11)
+
+    movsd   FR_FL+16(%rsp), %xmm4b
+    movsd   FR_UL+16(%rsp), %xmm5b
+    movapd  %xmm13, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 16(%r11)
+
+    movsd   FR_FL+24(%rsp), %xmm4b
+    movsd   FR_UL+24(%rsp), %xmm5b
+    movapd  %xmm14, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 24(%r11)
+
+    movsd   FR_FL+32(%rsp), %xmm4b
+    movsd   FR_UL+32(%rsp), %xmm5b
+    movapd  %xmm15, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 32(%r11)
+
+    jmp     .Lriemann_done
+
+.Lexact_qsneg:
+    xorpd   %xmm0, %xmm0
+    comisd  %xmm0, %xmm15
+    jb      .Lexact_FR_only
+
+    movsd   FR_nR(%rsp), %xmm9           /* nR */
+    divsd   FR_dR(%rsp), %xmm9           /* nR/dR */
+
+    movsd   FR_UR+0(%rsp), %xmm10
+    mulsd   %xmm9, %xmm10
+    movapd  %xmm10, %xmm11
+    movapd  %xmm11, %xmm12
+    mulsd   FR_qs(%rsp), %xmm12
+    movsd   FR_UR+16(%rsp), %xmm13
+    mulsd   %xmm9, %xmm13
+    movsd   FR_UR+24(%rsp), %xmm14
+    mulsd   %xmm9, %xmm14
+    movsd   FR_UR+32(%rsp), %xmm15
+    mulsd   %xmm9, %xmm15
+    movsd   FR_ps(%rsp), %xmm0
+    mulsd   FR_qs(%rsp), %xmm0
+    movsd   FR_pR(%rsp), %xmm1b
+    movsd   FR_uR(%rsp), %xmm2b
+    mulsd   %xmm2b, %xmm1b
+    subsd   %xmm1b, %xmm0
+    divsd   FR_dR(%rsp), %xmm0
+    addsd   %xmm0, %xmm15
+
+    movsd   FR_SR(%rsp), %xmm3b
+
+    movq    FR_F(%rsp), %r11
+
+    movsd   FR_FRv+0(%rsp), %xmm4b
+    movsd   FR_UR+0(%rsp), %xmm5b
+    movapd  %xmm11, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 0(%r11)
+
+    movsd   FR_FRv+8(%rsp), %xmm4b
+    movsd   FR_UR+8(%rsp), %xmm5b
+    movapd  %xmm12, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 8(%r11)
+
+    movsd   FR_FRv+16(%rsp), %xmm4b
+    movsd   FR_UR+16(%rsp), %xmm5b
+    movapd  %xmm13, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 16(%r11)
+
+    movsd   FR_FRv+24(%rsp), %xmm4b
+    movsd   FR_UR+24(%rsp), %xmm5b
+    movapd  %xmm14, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 24(%r11)
+
+    movsd   FR_FRv+32(%rsp), %xmm4b
+    movsd   FR_UR+32(%rsp), %xmm5b
+    movapd  %xmm15, %xmm6b
+    subsd   %xmm5b, %xmm6b
+    mulsd   %xmm3b, %xmm6b
+    addsd   %xmm6b, %xmm4b
+    movsd   %xmm4b, 32(%r11)
+
+    jmp     .Lriemann_done
+
+.Lexact_FR_only:
+    movq    FR_F(%rsp), %r11
+    movsd   FR_FRv+0(%rsp), %xmm0
+    movsd   %xmm0, 0(%r11)
+    movsd   FR_FRv+8(%rsp), %xmm0
+    movsd   %xmm0, 8(%r11)
+    movsd   FR_FRv+16(%rsp), %xmm0
+    movsd   %xmm0, 16(%r11)
+    movsd   FR_FRv+24(%rsp), %xmm0
+    movsd   %xmm0, 24(%r11)
+    movsd   FR_FRv+32(%rsp), %xmm0
+    movsd   %xmm0, 32(%r11)
+
+.Lriemann_done:
+
+    /* ---- viscosity correction ---- */
+    movq    FR_a(%rsp), %rax
+    movq    FR_b(%rsp), %rbx
+    movq    FR_F(%rsp), %r11
+
+    movsd   8(%rax), %xmm0         /* a.VELX */
+    movsd   8(%rbx), %xmm1         /* b.VELX */
+    movapd  %xmm1, %xmm2
+    subsd   %xmm0, %xmm2            /* b.VELX - a.VELX */
+    xorpd   %xmm3, %xmm3
+    subsd   %xmm2, %xmm3            /* d = -(b.VELX - a.VELX) */
+    maxsd   .LC_zero(%rip), %xmm3   /* max(d,0) */
+    movsd   FR_cvisc(%rsp), %xmm4
+    mulsd   %xmm4, %xmm3            /* avisc */
+
+    /* ea */
+    movsd   0(%rax), %xmm5          /* a.DENS */
+    movsd   8(%rax), %xmm6          /* a.VELX */
+    movsd   16(%rax), %xmm7         /* a.VELY */
+    movsd   24(%rax), %xmm8         /* a.VELZ */
+    movapd  %xmm6, %xmm9
+    mulsd   %xmm6, %xmm9
+    movapd  %xmm7, %xmm10
+    mulsd   %xmm7, %xmm10
+    addsd   %xmm10, %xmm9
+    movapd  %xmm8, %xmm10
+    mulsd   %xmm8, %xmm10
+    addsd   %xmm10, %xmm9
+    mulsd   %xmm5, %xmm9
+    mulsd   .LC_half(%rip), %xmm9
+    movsd   48(%rax), %xmm10
+    addsd   %xmm10, %xmm9             /* ea */
+    movsd   %xmm9, FR_ea(%rsp)        /* stash ea */
+
+    /* eb */
+    movsd   0(%rbx), %xmm5
+    movsd   8(%rbx), %xmm6
+    movsd   16(%rbx), %xmm7
+    movsd   24(%rbx), %xmm8
+    movapd  %xmm6, %xmm9
+    mulsd   %xmm6, %xmm9
+    movapd  %xmm7, %xmm10
+    mulsd   %xmm7, %xmm10
+    addsd   %xmm10, %xmm9
+    movapd  %xmm8, %xmm10
+    mulsd   %xmm8, %xmm10
+    addsd   %xmm10, %xmm9
+    mulsd   %xmm5, %xmm9
+    mulsd   .LC_half(%rip), %xmm9
+    movsd   48(%rbx), %xmm10
+    addsd   %xmm10, %xmm9             /* eb */
+    movsd   %xmm9, FR_eb(%rsp)        /* stash eb */
+
+    /* F[0] += avisc*(a.DENS - b.DENS) */
+    movsd   0(%rax), %xmm5
+    movsd   0(%rbx), %xmm6
+    subsd   %xmm6, %xmm5
+    mulsd   %xmm3, %xmm5
+    movsd   0(%r11), %xmm7
+    addsd   %xmm5, %xmm7
+    movsd   %xmm7, 0(%r11)
+
+    /* F[1] += avisc*(a.DENS*a.VELX - b.DENS*b.VELX) */
+    movsd   0(%rax), %xmm5
+    movsd   8(%rax), %xmm6
+    mulsd   %xmm6, %xmm5
+    movsd   0(%rbx), %xmm8
+    movsd   8(%rbx), %xmm9
+    mulsd   %xmm9, %xmm8
+    subsd   %xmm8, %xmm5
+    mulsd   %xmm3, %xmm5
+    movsd   8(%r11), %xmm7
+    addsd   %xmm5, %xmm7
+    movsd   %xmm7, 8(%r11)
+
+    /* F[2] += avisc*(a.DENS*a.VELY - b.DENS*b.VELY) */
+    movsd   0(%rax), %xmm5
+    movsd   16(%rax), %xmm6
+    mulsd   %xmm6, %xmm5
+    movsd   0(%rbx), %xmm8
+    movsd   16(%rbx), %xmm9
+    mulsd   %xmm9, %xmm8
+    subsd   %xmm8, %xmm5
+    mulsd   %xmm3, %xmm5
+    movsd   16(%r11), %xmm7
+    addsd   %xmm5, %xmm7
+    movsd   %xmm7, 16(%r11)
+
+    /* F[3] += avisc*(a.DENS*a.VELZ - b.DENS*b.VELZ) */
+    movsd   0(%rax), %xmm5
+    movsd   24(%rax), %xmm6
+    mulsd   %xmm6, %xmm5
+    movsd   0(%rbx), %xmm8
+    movsd   24(%rbx), %xmm9
+    mulsd   %xmm9, %xmm8
+    subsd   %xmm8, %xmm5
+    mulsd   %xmm3, %xmm5
+    movsd   24(%r11), %xmm7
+    addsd   %xmm5, %xmm7
+    movsd   %xmm7, 24(%r11)
+
+    /* F[4] += avisc*(ea - eb) */
+    movsd   FR_ea(%rsp), %xmm5
+    subsd   FR_eb(%rsp), %xmm5
+    mulsd   %xmm3, %xmm5
+    movsd   32(%r11), %xmm7
+    addsd   %xmm5, %xmm7
+    movsd   %xmm7, 32(%r11)
+
+.Lskip_face:
+    leaq    FR_qp(%rsp), %rax
+    leaq    FR_prevp(%rsp), %rbx
+    movupd  0(%rax), %xmm0
+    movupd  %xmm0, 0(%rbx)
+    movupd  16(%rax), %xmm0
+    movupd  %xmm0, 16(%rbx)
+    movupd  32(%rax), %xmm0
+    movupd  %xmm0, 32(%rbx)
+    movsd   48(%rax), %xmm0
+    movsd   %xmm0, 48(%rbx)
+
+    movq    FR_c(%rsp), %rax
+    incq    %rax
+    movq    %rax, FR_c(%rsp)
+    jmp     .Lloop_c
+
+.Lloop_c_end:
+    add     $FR_SIZE, %rsp
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbx
+    pop     %rbp
+    ret
+
+    .size spark_faceflux, .-spark_faceflux
+
+    .section .rodata
+    .align 16
+.LC_absmask:
+    .quad 0x7fffffffffffffff
+    .quad 0x7fffffffffffffff
+.LC_one:
+    .double 1.0
+.LC_zero:
+    .double 0.0
+.LC_half:
+    .double 0.5
+.LC_four:
+    .double 4.0
+.LC_three:
+    .double 3.0
+.LC_13_12:
+    .double 1.0833333333333333
+.LC_quarter:
+    .double 0.25
+.LC_eps36:
+    .double 1e-36
+.LC_0_1:
+    .double 0.1
+.LC_0_6:
+    .double 0.6
+.LC_0_3:
+    .double 0.3
+.LC_tinybeta:
+    .double 1e-99
+.LC_085:
+    .double 0.85
+.LC_075:
+    .double 0.75
+.LC_inv010:
+    .double 10.0
+.LC_inv050:
+    .double 2.0
+.LC_p1_0:
+    .double 0.3333333333333333
+.LC_p1_1:
+    .double -1.1666666666666667
+.LC_p1_2:
+    .double 1.8333333333333333
+.LC_p2_1:
+    .double -0.16666666666666666
+.LC_p2_2:
+    .double 0.8333333333333334
+.LC_p2_3:
+    .double 0.3333333333333333
+.LC_p3_2:
+    .double 0.3333333333333333
+.LC_p3_3:
+    .double 0.8333333333333334
+.LC_p3_4:
+    .double -0.16666666666666666
+.LC_m1_0:
+    .double -0.16666666666666666
+.LC_m1_1:
+    .double 0.8333333333333334
+.LC_m1_2:
+    .double 0.3333333333333333
+.LC_m2_1:
+    .double 0.3333333333333333
+.LC_m2_2:
+    .double 0.8333333333333334
+.LC_m2_3:
+    .double -0.16666666666666666
+.LC_m3_2:
+    .double 1.8333333333333333
+.LC_m3_3:
+    .double -1.1666666666666667
+.LC_m3_4:
+    .double 0.3333333333333333

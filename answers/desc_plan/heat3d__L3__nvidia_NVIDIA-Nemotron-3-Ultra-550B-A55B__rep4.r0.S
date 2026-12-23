@@ -1,0 +1,267 @@
+.file "heat3d.S"
+.text
+.globl heat3d
+.type heat3d, @function
+
+heat3d:
+    /* ==================== Prologue ==================== */
+    push    %rbx                    /* callee-saved: stride_j */
+    push    %rbp                    /* callee-saved: stride_i */
+    push    %r12                    /* callee-saved: num_vec */
+    push    %r13                    /* callee-saved: rem */
+    push    %r14                    /* callee-saved: src base */
+    push    %r15                    /* callee-saved: dst base */
+    sub     $24, %rsp               /* stack slots: tsteps, max_i, max_j (8 bytes each) */
+
+    /* ==================== Save arguments & compute invariants ==================== */
+    mov     %rdi, (%rsp)            /* save tsteps */
+    mov     %rsi, %r10              /* n */
+    sub     $2, %r10                /* max_i = n-2 */
+    mov     %r10, %r11              /* max_j = n-2 */
+    mov     %r10, 8(%rsp)           /* save max_i */
+    mov     %r11, 16(%rsp)          /* save max_j */
+
+    /* strides in bytes */
+    mov     %rsi, %rbx
+    shl     $3, %rbx                /* stride_j = 8 * n */
+    mov     %rsi, %rbp
+    imul    %rsi, %rbp              /* n * n */
+    shl     $3, %rbp                /* stride_i = 8 * n * n */
+
+    /* num_vec = (n-2)/4, rem = (n-2)%4 */
+    mov     %r10, %r12
+    shr     $2, %r12                /* num_vec */
+    mov     %r10, %r13
+    and     $3, %r13                /* rem */
+
+    /* broadcast constants: 0.25 -> ymm14, 0.125 -> ymm15 */
+    movabs  $0x3fd0000000000000, %rax   /* 0.25 */
+    movq    %rax, %xmm14
+    vbroadcastsd  %xmm14, %ymm14
+    movabs  $0x3fc0000000000000, %rax   /* 0.125 */
+    movq    %rax, %xmm15
+    vbroadcastsd  %xmm15, %ymm15
+
+    /* src/dst pointers */
+    mov     %rdx, %r14              /* A */
+    mov     %rcx, %r15              /* B */
+
+    /* ==================== Outer tsteps loop ==================== */
+    cmpq    $0, (%rsp)
+    je      .Lend
+.Ltstep:
+    /* ---------- Kernel 1: src=%r14 (A) -> dst=%r15 (B) ---------- */
+    mov     8(%rsp), %r10           /* max_i */
+    mov     16(%rsp), %r11          /* max_j */
+
+    /* initial plane pointers for i=1, j=1, k=1 */
+    lea     (%r14,%rbp,1), %r8      /* src + stride_i */
+    add     %rbx, %r8               /* + stride_j */
+    add     $8, %r8                 /* + 8 (k=1) */
+
+    lea     (%r15,%rbp,1), %r9      /* dst + stride_i */
+    add     %rbx, %r9
+    add     $8, %r9
+
+.Li_loop1:
+    mov     %r8, %rax               /* row_src */
+    mov     %r9, %rcx               /* row_dst */
+    mov     16(%rsp), %r11          /* reload max_j */
+
+.Lj_loop1:
+    /* ---- vectorized k-loop (4 doubles per iteration) ---- */
+    mov     %r12, %rsi              /* num_vec */
+    test    %rsi, %rsi
+    jz      .Lscalar1
+
+.Lvec_loop1:
+    vmovupd (%rax), %ymm0           /* center */
+    vmovupd -8(%rax), %ymm1         /* left (k-1) */
+    vmovupd 8(%rax), %ymm2          /* right (k+1) */
+
+    lea     (%rax,%rbx), %rdx
+    vmovupd (%rdx), %ymm4           /* down (j+1) */
+    lea     (-%rbx,%rax), %rdx
+    vmovupd (%rdx), %ymm3           /* up (j-1) */
+
+    lea     (%rax,%rbp), %rdx
+    vmovupd (%rdx), %ymm6           /* back (i+1) */
+    lea     (-%rbp,%rax), %rdx
+    vmovupd (%rdx), %ymm5           /* front (i-1) */
+
+    /* sum neighbors: left+right + up+down + front+back */
+    vaddpd  %ymm2, %ymm1, %ymm1
+    vaddpd  %ymm4, %ymm3, %ymm3
+    vaddpd  %ymm6, %ymm5, %ymm5
+    vaddpd  %ymm3, %ymm1, %ymm1
+    vaddpd  %ymm5, %ymm1, %ymm1
+
+    /* result = 0.25*center + 0.125*sum_neighbors */
+    vmulpd  %ymm14, %ymm0, %ymm0
+    vmulpd  %ymm15, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vmovupd %ymm0, (%rcx)
+
+    add     $32, %rax
+    add     $32, %rcx
+    dec     %rsi
+    jnz     .Lvec_loop1
+
+.Lscalar1:
+    /* ---- scalar remainder k-loop (1..3 elements) ---- */
+    mov     %r13, %rdi              /* rem */
+    test    %rdi, %rdi
+    jz      .Lj_next1
+
+.Lscalar_loop1:
+    movsd   (%rax), %xmm0           /* center */
+    movsd   -8(%rax), %xmm1         /* left */
+    addsd   8(%rax), %xmm1          /* + right */
+
+    lea     -%rbx(%rax), %rdx
+    addsd   (%rdx), %xmm1           /* + up */
+    lea     %rbx(%rax), %rdx
+    addsd   (%rdx), %xmm1           /* + down */
+
+    lea     -%rbp(%rax), %rdx
+    addsd   (%rdx), %xmm1           /* + front */
+    lea     %rbp(%rax), %rdx
+    addsd   (%rdx), %xmm1           /* + back */
+
+    mulsd   %xmm14, %xmm0           /* 0.25 * center */
+    mulsd   %xmm15, %xmm1           /* 0.125 * sum */
+    addsd   %xmm1, %xmm0
+    movsd   %xmm0, (%rcx)
+
+    add     $8, %rax
+    add     $8, %rcx
+    dec     %rdi
+    jnz     .Lscalar_loop1
+
+.Lj_next1:
+    add     %rbx, %r8               /* next j: plane_src += stride_j */
+    add     %rbx, %r9               /* plane_dst += stride_j */
+    dec     %r11
+    jnz     .Lj_loop1
+
+    add     %rbp, %r8               /* next i: plane_src += stride_i */
+    add     %rbp, %r9               /* plane_dst += stride_i */
+    dec     %r10
+    jnz     .Li_loop1
+
+    /* swap src/dst for second kernel */
+    xchg    %r14, %r15
+
+    /* ---------- Kernel 2: src=%r14 (B) -> dst=%r15 (A) ---------- */
+    mov     8(%rsp), %r10           /* max_i */
+    mov     16(%rsp), %r11          /* max_j */
+
+    lea     (%r14,%rbp,1), %r8
+    add     %rbx, %r8
+    add     $8, %r8
+
+    lea     (%r15,%rbp,1), %r9
+    add     %rbx, %r9
+    add     $8, %r9
+
+.Li_loop2:
+    mov     %r8, %rax
+    mov     %r9, %rcx
+    mov     16(%rsp), %r11
+
+.Lj_loop2:
+    mov     %r12, %rsi
+    test    %rsi, %rsi
+    jz      .Lscalar2
+
+.Lvec_loop2:
+    vmovupd (%rax), %ymm0
+    vmovupd -8(%rax), %ymm1
+    vmovupd 8(%rax), %ymm2
+
+    lea     (%rax,%rbx), %rdx
+    vmovupd (%rdx), %ymm4
+    lea     (-%rbx,%rax), %rdx
+    vmovupd (%rdx), %ymm3
+
+    lea     (%rax,%rbp), %rdx
+    vmovupd (%rdx), %ymm6
+    lea     (-%rbp,%rax), %rdx
+    vmovupd (%rdx), %ymm5
+
+    vaddpd  %ymm2, %ymm1, %ymm1
+    vaddpd  %ymm4, %ymm3, %ymm3
+    vaddpd  %ymm6, %ymm5, %ymm5
+    vaddpd  %ymm3, %ymm1, %ymm1
+    vaddpd  %ymm5, %ymm1, %ymm1
+
+    vmulpd  %ymm14, %ymm0, %ymm0
+    vmulpd  %ymm15, %ymm1, %ymm1
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vmovupd %ymm0, (%rcx)
+
+    add     $32, %rax
+    add     $32, %rcx
+    dec     %rsi
+    jnz     .Lvec_loop2
+
+.Lscalar2:
+    mov     %r13, %rdi
+    test    %rdi, %rdi
+    jz      .Lj_next2
+
+.Lscalar_loop2:
+    movsd   (%rax), %xmm0
+    movsd   -8(%rax), %xmm1
+    addsd   8(%rax), %xmm1
+
+    lea     -%rbx(%rax), %rdx
+    addsd   (%rdx), %xmm1
+    lea     %rbx(%rax), %rdx
+    addsd   (%rdx), %xmm1
+
+    lea     -%rbp(%rax), %rdx
+    addsd   (%rdx), %xmm1
+    lea     %rbp(%rax), %rdx
+    addsd   (%rdx), %xmm1
+
+    mulsd   %xmm14, %xmm0
+    mulsd   %xmm15, %xmm1
+    addsd   %xmm1, %xmm0
+    movsd   %xmm0, (%rcx)
+
+    add     $8, %rax
+    add     $8, %rcx
+    dec     %rdi
+    jnz     .Lscalar_loop2
+
+.Lj_next2:
+    add     %rbx, %r8
+    add     %rbx, %r9
+    dec     %r11
+    jnz     .Lj_loop2
+
+    add     %rbp, %r8
+    add     %rbp, %r9
+    dec     %r10
+    jnz     .Li_loop2
+
+    /* swap back for next tstep */
+    xchg    %r14, %r15
+
+    /* decrement tsteps and loop */
+    decq    (%rsp)
+    jnz     .Ltstep
+
+.Lend:
+    /* ==================== Epilogue ==================== */
+    add     $24, %rsp
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbp
+    pop     %rbx
+    ret
+
+.size heat3d, .-heat3d

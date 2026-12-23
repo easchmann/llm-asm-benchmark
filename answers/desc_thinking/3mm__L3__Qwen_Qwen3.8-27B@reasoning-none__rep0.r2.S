@@ -1,0 +1,189 @@
+	.text
+	.globl mm3
+	.type mm3, @function
+
+# void mm3(long ni, long nj, long nk, long nl, long nm,
+#           double *E, const double *A, const double *B,
+#           double *F, const double *C, const double *D,
+#           double *G)
+#
+# Entry (System V x86-64):
+#   rdi=ni, rsi=nj, rdx=nk, rcx=nl, r8=nm, r9=E
+#   [rsp+8]=A, [rsp+16]=B, [rsp+24]=F, [rsp+32]=C, [rsp+40]=D, [rsp+48]=G
+
+mm3:
+	push rbp
+	mov rbp, rsp
+	push rbx
+	push r12
+	push r13
+	push r14
+	push r15
+	push r10
+	push r11
+	sub rsp, 8
+
+	# Save sizes and pointers:
+	# [rbp-8]  = G
+	# [rbp-16] = ni
+	# [rbp-24] = nj
+	# [rbp-32] = nk
+	# [rbp-40] = nl
+	# [rbp-48] = nm
+	# rbx = A, r12 = B, r13 = F, r14 = C, r15 = D, r9 = E
+
+	mov [rbp-8],  [rbp+48]   # G
+	mov [rbp-16], rdi         # ni
+	mov [rbp-24], rsi         # nj
+	mov [rbp-32], rdx         # nk
+	mov [rbp-40], rcx         # nl
+	mov [rbp-48], r8          # nm
+	mov rbx,  [rbp+8]         # A
+	mov r12,  [rbp+16]        # B
+	mov r13,  [rbp+24]        # F
+	mov r14,  [rbp+32]        # C
+	mov r15,  [rbp+40]        # D
+	# E is in r9
+
+	# ============ STEP 1: E = A * B ============
+	# E(i,j) = sum_k A(i,k) * B(k,j)
+	mov r10, 0        # i = 0
+.step1_i_test:
+	cmp r10, [rbp-16]   # compare with ni
+	je .step1_done
+	mov r11, 0        # j = 0
+.step1_j_test:
+	cmp r11, [rbp-24]   # compare with nj
+	je .step1_i_next
+	vxorpd xmm0, xmm0   # acc = 0
+	mov rax, 0        # k = 0
+.step1_k_test:
+	cmp rax, [rbp-32]   # compare with nk
+	je .step1_store
+	# Compute A(i,k) address: i*nk + k
+	mov rdx, r10
+	imul rdx, [rbp-32]  # rdx = i * nk
+	add rdx, rax        # rdx = i*nk + k
+	vmovsd xmm1, [rbx + rdx*8]
+
+	# B(k,j) index = k * nj + j
+	mov rdx, rax        # rdx = k
+	imul rdx, [rbp-24]  # rdx = k * nj
+	add rdx, r11        # rdx = k*nj + j
+	vmulsd xmm1, [r12 + rdx*8]
+	vaddsd xmm0, xmm0, xmm1
+
+	inc rax
+	jmp .step1_k_test
+.step1_store:
+	# E(i,j) index = i * nj + j
+	mov rdx, r10
+	imul rdx, [rbp-24]  # rdx = i * nj
+	add rdx, r11        # rdx = i*nj + j
+	vmovsd [r9 + rdx*8], xmm0
+	inc r11
+	jmp .step1_j_test
+.step1_i_next:
+	inc r10
+	jmp .step1_i_test
+.step1_done:
+
+	# ============ STEP 2: F = C * D ============
+	# F(i,j) = sum_k C(i,k) * D(k,j)
+	mov r10, 0        # i = 0
+.step2_i_test:
+	cmp r10, [rbp-24]   # compare with nj
+	je .step2_done
+	mov r11, 0        # j = 0
+.step2_j_test:
+	cmp r11, [rbp-40]   # compare with nl
+	je .step2_i_next
+	vxorpd xmm0, xmm0
+	mov rax, 0        # k = 0
+.step2_k_test:
+	cmp rax, [rbp-48]   # compare with nm
+	je .step2_store
+	# C(i,k) index = i * nm + k
+	mov rdx, r10
+	imul rdx, [rbp-48]  # rdx = i * nm
+	add rdx, rax        # rdx = i*nm + k
+	vmovsd xmm1, [r14 + rdx*8]
+
+	# D(k,j) index = k * nl + j
+	mov rdx, rax
+	imul rdx, [rbp-40]  # rdx = k * nl
+	add rdx, r11        # rdx = k*nl + j
+	vmulsd xmm1, [r15 + rdx*8]
+	vaddsd xmm0, xmm0, xmm1
+
+	inc rax
+	jmp .step2_k_test
+.step2_store:
+	# F(i,j) index = i * nl + j
+	mov rdx, r10
+	imul rdx, [rbp-40]  # rdx = i * nl
+	add rdx, r11        # rdx = i*nl + j
+	vmovsd [r13 + rdx*8], xmm0
+	inc r11
+	jmp .step2_j_test
+.step2_i_next:
+	inc r10
+	jmp .step2_i_test
+.step2_done:
+
+	# ============ STEP 3: G = E * F ============
+	# G(i,j) = sum_k E(i,k) * F(k,j)
+	mov r10, 0        # i = 0
+.step3_i_test:
+	cmp r10, [rbp-16]   # compare with ni
+	je .step3_done
+	mov r11, 0        # j = 0
+.step3_j_test:
+	cmp r11, [rbp-40]   # compare with nl
+	je .step3_i_next
+	vxorpd xmm0, xmm0
+	mov rax, 0        # k = 0
+.step3_k_test:
+	cmp rax, [rbp-24]   # compare with nj
+	je .step3_store
+	# E(i,k) index = i * nj + k
+	mov rdx, r10
+	imul rdx, [rbp-24]  # rdx = i * nj
+	add rdx, rax        # rdx = i*nj + k
+	vmovsd xmm1, [r9 + rdx*8]
+
+	# F(k,j) index = k * nl + j
+	mov rdx, rax
+	imul rdx, [rbp-40]  # rdx = k * nl
+	add rdx, r11        # rdx = k*nl + j
+	vmulsd xmm1, [r13 + rdx*8]
+	vaddsd xmm0, xmm0, xmm1
+
+	inc rax
+	jmp .step3_k_test
+.step3_store:
+	# G(i,j) index = i * nl + j
+	mov rdx, r10
+	imul rdx, [rbp-40]  # rdx = i * nl
+	add rdx, r11        # rdx = i*nl + j
+	vmovsd [rbp-8 + rdx*8], xmm0
+	inc r11
+	jmp .step3_j_test
+.step3_i_next:
+	inc r10
+	jmp .step3_i_test
+.step3_done:
+
+	# Epilogue
+	add rsp, 8
+	pop r11
+	pop r10
+	pop r15
+	pop r14
+	pop r13
+	pop r12
+	pop rbx
+	pop rbp
+	ret
+
+	.size mm3, .-mm3

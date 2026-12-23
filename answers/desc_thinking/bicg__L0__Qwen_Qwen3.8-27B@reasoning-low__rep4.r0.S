@@ -1,0 +1,149 @@
+    .text
+    .globl bicg
+    .type bicg, @function
+
+bicg:
+    # System V AMD64 ABI arguments:
+    # rdi = m, rsi = n, rdx = A, rcx = s, r8 = q, r9 = p, [rsp+8] = r
+    #
+    # Computes:
+    #   s = r^T * A   (outer product: column vector r transposed times matrix A)
+    #   q = A * p     (matrix-vector product)
+
+    mov     r12, rdi            # m
+    mov     r13, rsi            # n
+    mov     r14, rdx            # A
+    mov     r15, rcx            # s
+    mov     rbx, r8             # q
+    mov     r11, r9             # p
+    mov     r10, [rsp+8]       # r
+
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    # ─── Zero s[0..m-1] ───────────────────────────────────────────
+    xorps   ymm0, ymm0
+    mov     rax, r12
+    shr     rax, 2              # m / 4
+    mov     rcx, r15            # rcx → s
+.Lzero_vec:
+    test    rax, rax
+    jz      .Lzero_scalar
+    vmovupd ymm0, (rcx)
+    add     rcx, 32
+    dec     rax
+    jmp     .Lzero_vec
+.Lzero_scalar:
+    mov     rax, r12
+    and     rax, 3
+.Lzero_rem:
+    test    rax, rax
+    jz      .Lzero_done
+    movsd   qword ptr (rcx), xmm0
+    add     rcx, 8
+    dec     rax
+    jmp     .Lzero_rem
+.Lzero_done:
+
+    # ─── Main loop: for i = 0 to n-1 ──────────────────────────────
+    xor     rax, rax            # i = 0
+.Louter:
+    cmp     rax, r13
+    jge     .Louter_end
+
+    # Broadcast r[i] into all lanes
+    movsd   xmm0, [r10 + rax*8]
+    movddup ymm0, xmm0         # ymm0 = [r_i, r_i, r_i, r_i]
+
+    # Dot-product accumulators
+    xorps   ymm1, ymm1         # SIMD accumulator (4 lanes)
+    xorps   xmm6, xmm6         # Scalar accumulator (remainder)
+
+    # Compute row pointer: &A[i * m]
+    mov     rcx, rax
+    imul    rcx, r12           # rcx = i * m
+    lea     rsi, [r14 + rcx*8] # rsi = &A[i*m]
+
+    # Inner loop pointers
+    lea     r8, [r15]          # → s
+    lea     r9, [r11]          # → p
+
+    # ─── Vector inner loop: 4 doubles per iteration ───────────────
+    mov     rdx, r12
+    shr     rdx, 2             # m / 4 iterations
+
+.Linner_vec:
+    test    rdx, rdx
+    jz      .Linner_scalar
+
+    vmovupd ymm2, (rsi)        # A[i*m+j .. j+3]
+
+    # s[j..j+3] += r_i * A[j..j+3]
+    vmulpd  ymm3, ymm2, ymm0
+    vaddpd  ymm3, (r8), ymm3
+    vmovupd (r8), ymm3
+
+    # dot += A[j..j+3] * p[j..j+3]
+    vmulpd  ymm4, ymm2, (r9)
+    vaddpd  ymm1, ymm1, ymm4
+
+    add     rsi, 32
+    add     r8, 32
+    add     r9, 32
+    dec     rdx
+    jmp     .Linner_vec
+
+    # ─── Scalar remainder: m % 4 elements ─────────────────────────
+.Linner_scalar:
+    mov     rdx, r12
+    and     rdx, 3
+
+.Linner_rem:
+    test    rdx, rdx
+    jz      .Linner_done
+
+    movsd   xmm2, (rsi)        # a = A[i*m + j]
+
+    # s[j] += r_i * a
+    mulsd   xmm3, xmm0         # xmm3 = r_i
+    mulsd   xmm3, xmm2         # xmm3 = r_i * a
+    addsd   xmm3, (r8)         # xmm3 += s[j]
+    movsd   (r8), xmm3
+
+    # dot += a * p[j]
+    mulsd   xmm2, (r9)
+    addsd   xmm6, xmm2
+
+    add     rsi, 8
+    add     r8, 8
+    add     r9, 8
+    dec     rdx
+    jmp     .Linner_rem
+
+    # ─── Reduce and store q[i] ────────────────────────────────────
+.Linner_done:
+    # Reduce ymm1 = [d0, d1, d2, d3] to a single scalar
+    vextractf128 xmm2, ymm1, 1    # xmm2 = [d2, d3]
+    vaddpd     xmm2, xmm2, xmm1   # xmm2 = [d0+d2, d1+d3]
+    vshufpd    xmm2, xmm2, xmm2, 1  # xmm2 = [d1+d3, d0+d2]
+    vaddsd     xmm2, xmm2, xmm2     # xmm2 = d0+d1+d2+d3
+
+    addsd      xmm2, xmm6         # add scalar remainder
+
+    movsd      [rbx + rax*8], xmm2  # q[i] = dot product
+
+    inc     rax
+    jmp     .Louter
+.Louter_end:
+
+    # ─── Epilogue ─────────────────────────────────────────────────
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+    .size bicg, .-bicg

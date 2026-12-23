@@ -1,0 +1,173 @@
+/*
+ * void jacobi2d(long tsteps, long n, double *A, double *B)
+ *
+ * repeat tsteps times:
+ *   for interior (i,j): B[i][j] = 0.2*(A[i][j]+A[i][j-1]+A[i][j+1]+A[i+1][j]+A[i-1][j])
+ *   for interior (i,j): A[i][j] = 0.2*(B[i][j]+B[i][j-1]+B[i][j+1]+B[i+1][j]+B[i-1][j])
+ *
+ * SysV AMD64: rdi=tsteps, rsi=n, rdx=A, rcx=B
+ */
+    .text
+    .globl jacobi2d
+    .type jacobi2d,@function
+
+jacobi2d:
+    push    %rbx
+    push    %rbp
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+
+    /* Need n >= 3 for any interior work */
+    cmp     $3, %rsi
+    jl      .Ldone
+
+    mov     %rdi, %r15          /* r15 = tsteps */
+    mov     %rsi, %r14          /* r14 = n */
+    mov     %rdx, %r12          /* r12 = A */
+    mov     %rcx, %r13          /* r13 = B */
+
+    test    %r15, %r15
+    jle     .Ldone
+
+    vbroadcastsd .Lc02(%rip), %ymm15   /* ymm15 = 0.2 broadcast */
+
+    xor     %rbx, %rbx           /* rbx = step counter */
+
+.Lstep_loop:
+    cmp     %r15, %rbx
+    jge     .Ldone
+
+    /* Pass 1: B from A */
+    mov     %r12, %rdi           /* src = A */
+    mov     %r13, %rsi           /* dst = B */
+    call    .Lsweep
+
+    /* Pass 2: A from B */
+    mov     %r13, %rdi           /* src = B */
+    mov     %r12, %rsi           /* dst = A */
+    call    .Lsweep
+
+    inc     %rbx
+    jmp     .Lstep_loop
+
+.Ldone:
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbp
+    pop     %rbx
+    ret
+
+/*
+ * .Lsweep: dst[i][j] = 0.2*(src[i][j]+src[i][j-1]+src[i][j+1]+src[i+1][j]+src[i-1][j])
+ * for interior i in [1, n-2], j in [1, n-2]
+ * rdi = src, rsi = dst, r14 = n
+ * Caller-saved regs used as scratch: rax, rcx, rdx, r8, r9, r10, r11.
+ * r12,r13,r14,r15,rbx,rbp are preserved (not touched).
+ */
+.Lsweep:
+    push    %rbp                 /* rbp used as outer i counter */
+
+    mov     $1, %rbp              /* rbp = i */
+    mov     %r14, %r9
+    sub     $2, %r9               /* r9 = n-2 (last valid i, inclusive) */
+    cmp     %r9, %rbp
+    jg      .Lsweep_ret
+
+.Lsweep_i_loop:
+    /* compute row base pointers:
+       row i:   rdi + i*n*8
+       row i-1: row_i - n*8
+       row i+1: row_i + n*8
+    */
+    mov     %rbp, %rax
+    imul    %r14, %rax
+    lea     (%rdi,%rax,8), %r10   /* r10 = &src[i][0] */
+    mov     %r14, %rcx
+    shl     $3, %rcx              /* rcx = n*8 */
+    lea     (%r10,%rcx), %r11     /* r11 = &src[i+1][0] */
+    mov     %r10, %rdx
+    sub     %rcx, %rdx            /* rdx = &src[i-1][0] */
+
+    /* dst row pointer: rsi + i*n*8 */
+    lea     (%rsi,%rax,8), %rax   /* rax = &dst[i][0] */
+
+    /* Now:
+       r10 = &src[i][0]
+       r11 = &src[i+1][0]
+       rdx = &src[i-1][0]
+       rax = &dst[i][0]
+    */
+
+    /* j loop from 1 to n-2 inclusive, vectorized by 4 doubles where possible */
+    mov     $1, %r9               /* r9 = j */
+    mov     %r14, %rcx
+    sub     $2, %rcx              /* rcx = n-2 (last valid j) */
+    cmp     %rcx, %r9
+    jg      .Lsweep_i_next
+
+.Lsweep_j_vec_loop:
+    /* remaining = rcx - r9 + 1 */
+    mov     %rcx, %r8
+    sub     %r9, %r8
+    add     $1, %r8
+    cmp     $4, %r8
+    jl      .Lsweep_j_scalar
+
+    vmovupd (%r10,%r9,8), %ymm0        /* center: src[i][j..j+3] */
+    vmovupd -8(%r10,%r9,8), %ymm1      /* left: src[i][j-1..j+2] */
+    vmovupd 8(%r10,%r9,8), %ymm2       /* right: src[i][j+1..j+4] */
+    vmovupd (%rdx,%r9,8), %ymm3        /* up: src[i-1][j..j+3] */
+    vmovupd (%r11,%r9,8), %ymm4        /* down: src[i+1][j..j+3] */
+
+    vaddpd  %ymm1, %ymm0, %ymm0
+    vaddpd  %ymm2, %ymm0, %ymm0
+    vaddpd  %ymm3, %ymm0, %ymm0
+    vaddpd  %ymm4, %ymm0, %ymm0
+    vmulpd  %ymm15, %ymm0, %ymm0
+
+    vmovupd %ymm0, (%rax,%r9,8)
+
+    add     $4, %r9
+    cmp     %rcx, %r9
+    jg      .Lsweep_i_next
+    jmp     .Lsweep_j_vec_loop
+
+.Lsweep_j_scalar:
+    cmp     %rcx, %r9
+    jg      .Lsweep_i_next
+.Lsweep_j_scalar_loop:
+    vmovsd  (%r10,%r9,8), %xmm0
+    vmovsd  -8(%r10,%r9,8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovsd  8(%r10,%r9,8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovsd  (%rdx,%r9,8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovsd  (%r11,%r9,8), %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmulsd  %xmm15, %xmm0, %xmm0
+    vmovsd  %xmm0, (%rax,%r9,8)
+
+    inc     %r9
+    cmp     %rcx, %r9
+    jle     .Lsweep_j_scalar_loop
+
+.Lsweep_i_next:
+    inc     %rbp
+    mov     %r14, %r9
+    sub     $2, %r9
+    cmp     %r9, %rbp
+    jle     .Lsweep_i_loop
+
+.Lsweep_ret:
+    pop     %rbp
+    ret
+
+    .section .rodata
+    .align 8
+.Lc02:
+    .double 0.2

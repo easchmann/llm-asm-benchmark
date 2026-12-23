@@ -1,0 +1,255 @@
+#include <x86intrin.h>
+
+/*  void gemver(long n, double alpha, double beta,
+ *              double *A, const double *u1, const double *v1,
+ *              const double *u2, const double *v2,
+ *              double *w, double *x, const double *y, const double *z)
+ *
+ *  System V AMD64 ABI register mapping on entry:
+ *    RDI = n,           XMM0 = alpha
+ *    RSI = A,           XMM1 = beta
+ *    RDX = u1
+ *    RCX = v1
+ *    R8  = u2
+ *    R9  = v2
+ *    [RSP+8]  = w
+ *    [RSP+16] = x
+ *    [RSP+24] = y
+ *    [RSP+32] = z
+ */
+
+.section .text
+.align 16
+.globl gemver
+.type gemver, @function
+
+gemver:
+    /* ------------------------------------------------------------
+     * Prologue: save callee-saved registers, load stack arguments
+     * ------------------------------------------------------------ */
+    mov     %rdi, %rbx                # RBX = n (callee-saved)
+
+    /* Load stack arguments into caller-saved registers BEFORE pushes */
+    mov     8(%rsp),  %r10            # w
+    mov     16(%rsp), %r11            # x
+    mov     24(%rsp), %rax            # y (temporary)
+    mov     32(%rsp), %rdi            # z (temporary)
+
+    push    %rbx                      # save n
+    push    %rbp
+    push    %r12
+    push    %r13
+    push    %r14
+    push    %r15
+
+    mov     %rax, %r12                # R12 = y
+    mov     %rdi, %r13                # R13 = z
+
+    /* Compute stride = n * 8 (bytes per row) */
+    mov     %rbx, %rbp
+    shl     $3, %rbp                  # RBP = stride
+
+    /* Broadcast alpha and beta to full YMM registers */
+    vbroadcastsd  %xmm0, %ymm0        # YMM0 = alpha (4 lanes)
+    vbroadcastsd  %xmm1, %ymm1        # YMM1 = beta  (4 lanes)
+
+    /* Compute vector loop limit = stride - (n%4)*8 */
+    mov     %rbx, %rax
+    and     $3, %rax                  # RAX = n % 4
+    shl     $3, %rax                  # RAX = (n%4)*8
+    mov     %rbp, %rdi
+    sub     %rax, %rdi                # RDI = limit (byte offset of last full vector)
+
+    /* ------------------------------------------------------------
+     * Kernel 1: A += u1*v1^T + u2*v2^T
+     *   for i in 0..n-1:
+     *       for j in 0..n-1 step 4: vector
+     *       remainder j: scalar
+     * ------------------------------------------------------------ */
+    mov     %rsi, %r15                # R15 = current row pointer (starts at A)
+    xor     %r14, %r14                # R14 = i = 0
+
+.L_k1_outer:
+    /* Broadcast u1[i] and u2[i] */
+    vmovsd  (%rdx, %r14, 8), %xmm2    # load u1[i]
+    vbroadcastsd %xmm2, %ymm2         # YMM2 = u1[i]
+    vmovsd  (%r8,  %r14, 8), %xmm3    # load u2[i]
+    vbroadcastsd %xmm3, %ymm3         # YMM3 = u2[i]
+
+    xor     %rax, %rax                # byte offset j*8
+
+.L_k1_vec:
+    vmovupd (%rcx, %rax), %ymm4       # load v1[j..j+3]
+    vmovupd (%r9,  %rax), %ymm5       # load v2[j..j+3]
+    vmulpd  %ymm2, %ymm4, %ymm4       # u1[i] * v1
+    vmulpd  %ymm3, %ymm5, %ymm5       # u2[i] * v2
+    vaddpd  %ymm4, %ymm5, %ymm4       # combined rank-2 update
+    vmovupd (%r15, %rax), %ymm5       # load A[i*n + j..j+3]
+    vaddpd  %ymm4, %ymm5, %ymm5       # A += update
+    vmovupd %ymm5, (%r15, %rax)       # store
+    add     $32, %rax                 # next 4 doubles (32 bytes)
+    cmp     %rdi, %rax
+    jl      .L_k1_vec
+
+    /* Remainder loop (scalar) */
+    mov     %rdi, %rax                # start at limit
+.L_k1_rem:
+    cmp     %rbp, %rax
+    jge     .L_k1_rem_done
+    vmovsd  (%rcx, %rax), %xmm4       # v1[j]
+    vmovsd  (%r9,  %rax), %xmm5       # v2[j]
+    vmulsd  %xmm2, %xmm4, %xmm4       # u1[i]*v1[j]
+    vmulsd  %xmm3, %xmm5, %xmm5       # u2[i]*v2[j]
+    vaddsd  %xmm4, %xmm5, %xmm4
+    vmovsd  (%r15, %rax), %xmm5       # A[i*n+j]
+    vaddsd  %xmm4, %xmm5, %xmm5
+    vmovsd  %xmm5, (%r15, %rax)       # store
+    add     $8, %rax
+    jmp     .L_k1_rem
+.L_k1_rem_done:
+
+    /* Next row */
+    add     %rbp, %r15                # R15 += stride
+    inc     %r14
+    cmp     %rbx, %r14
+    jl      .L_k1_outer
+
+    /* ------------------------------------------------------------
+     * Kernel 2: x += beta * A^T * y
+     *   for j in 0..n-1:
+     *       for i in 0..n-1 step 4: vector
+     *       remainder i: scalar
+     * ------------------------------------------------------------ */
+    mov     %rsi, %r15                # R15 = current row pointer (A + j*stride)
+    xor     %r14, %r14                # R14 = j = 0
+
+.L_k2_outer:
+    /* Load y[j], compute beta*y[j], broadcast */
+    vmovsd  (%r12, %r14, 8), %xmm0    # y[j]
+    vmulsd  %xmm1, %xmm0, %xmm0       # beta * y[j]  (XMM1 = beta)
+    vbroadcastsd %xmm0, %ymm2         # YMM2 = beta*y[j]
+
+    xor     %rax, %rax                # byte offset i*8
+
+.L_k2_vec:
+    vmovupd (%r15, %rax), %ymm3       # load A[j*n + i..i+3]
+    vmulpd  %ymm2, %ymm3, %ymm3       # scale by beta*y[j]
+    vmovupd (%r11, %rax), %ymm4       # load x[i..i+3]
+    vaddpd  %ymm3, %ymm4, %ymm4       # x += scaled A
+    vmovupd %ymm4, (%r11, %rax)       # store
+    add     $32, %rax
+    cmp     %rdi, %rax
+    jl      .L_k2_vec
+
+    /* Remainder loop */
+    mov     %rdi, %rax
+.L_k2_rem:
+    cmp     %rbp, %rax
+    jge     .L_k2_rem_done
+    vmovsd  (%r15, %rax), %xmm3       # A[j*n+i]
+    vmulsd  %xmm0, %xmm3, %xmm3       # * beta*y[j]
+    vmovsd  (%r11, %rax), %xmm4       # x[i]
+    vaddsd  %xmm3, %xmm4, %xmm4
+    vmovsd  %xmm4, (%r11, %rax)       # store
+    add     $8, %rax
+    jmp     .L_k2_rem
+.L_k2_rem_done:
+
+    add     %rbp, %r15                # next row
+    inc     %r14
+    cmp     %rbx, %r14
+    jl      .L_k2_outer
+
+    /* ------------------------------------------------------------
+     * Kernel 3: x += z
+     *   Single vectorized loop over i = 0..n-1
+     * ------------------------------------------------------------ */
+    xor     %rax, %rax
+.L_k3_vec:
+    vmovupd (%r13, %rax), %ymm2       # load z[i..i+3]
+    vmovupd (%r11, %rax), %ymm3       # load x[i..i+3]
+    vaddpd  %ymm2, %ymm3, %ymm3
+    vmovupd %ymm3, (%r11, %rax)       # store x
+    add     $32, %rax
+    cmp     %rdi, %rax
+    jl      .L_k3_vec
+
+    /* Remainder */
+    mov     %rdi, %rax
+.L_k3_rem:
+    cmp     %rbp, %rax
+    jge     .L_k3_rem_done
+    vmovsd  (%r13, %rax), %xmm2
+    vmovsd  (%r11, %rax), %xmm3
+    vaddsd  %xmm2, %xmm3, %xmm3
+    vmovsd  %xmm3, (%r11, %rax)
+    add     $8, %rax
+    jmp     .L_k3_rem
+.L_k3_rem_done:
+
+    /* ------------------------------------------------------------
+     * Kernel 4: w += alpha * A * x
+     *   for i in 0..n-1:
+     *       dot = sum_j A[i*n+j] * x[j]  (vector + remainder)
+     *       w[i] += alpha * dot
+     * ------------------------------------------------------------ */
+    mov     %rsi, %r15                # R15 = current row pointer (A + i*stride)
+    xor     %r14, %r14                # R14 = i = 0
+
+.L_k4_outer:
+    vxorpd  %ymm2, %ymm2, %ymm2       # YMM2 = vector accumulator (4 partial sums)
+    xor     %rax, %rax                # byte offset j*8
+
+.L_k4_vec:
+    vmovupd (%r15, %rax), %ymm3       # A[i*n + j..j+3]
+    vmovupd (%r11, %rax), %ymm4       # x[j..j+3]
+    vmulpd  %ymm3, %ymm4, %ymm3
+    vaddpd  %ymm3, %ymm2, %ymm2
+    add     $32, %rax
+    cmp     %rdi, %rax
+    jl      .L_k4_vec
+
+    /* Remainder (scalar accumulation in XMM5) */
+    vxorpd  %xmm5, %xmm5, %xmm5
+    mov     %rdi, %rax
+.L_k4_rem:
+    cmp     %rbp, %rax
+    jge     .L_k4_rem_done
+    vmovsd  (%r15, %rax), %xmm3
+    vmovsd  (%r11, %rax), %xmm4
+    vmulsd  %xmm3, %xmm4, %xmm3
+    vaddsd  %xmm3, %xmm5, %xmm5
+    add     $8, %rax
+    jmp     .L_k4_rem
+.L_k4_rem_done:
+
+    /* Horizontal reduction of YMM2 -> XMM3 (low 64 bits = sum) */
+    vextractf128 $1, %ymm2, %xmm3     # high 128 bits
+    vaddpd       %xmm2, %xmm3, %xmm3  # low + high
+    vhaddpd      %xmm3, %xmm3, %xmm3  # hadd -> sum in low 64 bits
+
+    /* Add remainder, scale by alpha, update w[i] */
+    vaddsd  %xmm5, %xmm3, %xmm3       # total dot product
+    vmulsd  %xmm0, %xmm3, %xmm3       # * alpha (XMM0 = alpha)
+    vmovsd  (%r10, %r14, 8), %xmm4    # load w[i]
+    vaddsd  %xmm3, %xmm4, %xmm4
+    vmovsd  %xmm4, (%r10, %r14, 8)    # store w[i]
+
+    /* Next row */
+    add     %rbp, %r15
+    inc     %r14
+    cmp     %rbx, %r14
+    jl      .L_k4_outer
+
+    /* ------------------------------------------------------------
+     * Epilogue
+     * ------------------------------------------------------------ */
+    pop     %r15
+    pop     %r14
+    pop     %r13
+    pop     %r12
+    pop     %rbp
+    pop     %rbx
+    ret
+
+.size gemver, .-gemver

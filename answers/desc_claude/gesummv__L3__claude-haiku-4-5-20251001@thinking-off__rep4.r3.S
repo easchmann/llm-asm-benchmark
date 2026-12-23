@@ -1,0 +1,101 @@
+.globl gesummv
+
+gesummv:
+    # rdi = n
+    # xmm0 = alpha
+    # xmm1 = beta
+    # rsi = A
+    # rdx = B
+    # rcx = tmp
+    # r8 = x
+    # r9 = y
+    
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    
+    # Store parameters for later use
+    movq rdi, r12          # r12 = n
+    movq rsi, r13          # r13 = A
+    movq rdx, r14          # r14 = B
+    movq rcx, r15          # r15 = tmp
+    # r8 = x (already there)
+    # r9 = y (already there)
+    # xmm0 = alpha, xmm1 = beta (already in place)
+    
+    xorq rbx, rbx          # rbx = i (row counter)
+    
+.loop_i:
+    cmpq rbx, r12
+    jge .done
+    
+    # Compute tmp[i] = alpha * (A * x)[i]
+    # and y[i] = beta * (B * x)[i] + tmp[i]
+    
+    pxorpd xmm2, xmm2      # accumulator for A*x
+    pxorpd xmm3, xmm3      # accumulator for B*x
+    
+    xorq rcx, rcx          # rcx = j (column counter)
+    
+.loop_j:
+    cmpq rcx, r12
+    jge .end_loop_j
+    
+    # Calculate offset: i*n + j
+    movq rbx, rax
+    imulq r12, rax
+    addq rcx, rax
+    
+    # Load A[i*n + j]
+    movsd (%r13,%rax,8), xmm4
+    
+    # Load B[i*n + j]
+    movsd (%r14,%rax,8), xmm5
+    
+    # Load x[j]
+    movsd (%r8,%rcx,8), xmm6
+    
+    # Multiply and accumulate for A*x
+    movsd xmm4, xmm7
+    mulsd xmm6, xmm7
+    addsd xmm7, xmm2
+    
+    # Multiply and accumulate for B*x
+    movsd xmm5, xmm7
+    mulsd xmm6, xmm7
+    addsd xmm7, xmm3
+    
+    incq rcx
+    jmp .loop_j
+    
+.end_loop_j:
+    # Calculate offset for tmp and y: i
+    movq rbx, rax
+    
+    # Scale accumulator for A*x by alpha and store in tmp[i]
+    movsd xmm2, xmm4
+    mulsd xmm0, xmm4
+    movsd xmm4, (%r15,%rax,8)
+    
+    # Scale accumulator for B*x by beta
+    mulsd xmm1, xmm3
+    
+    # Add tmp[i] to get final result and store in y[i]
+    addsd xmm4, xmm3
+    movsd xmm3, (%r9,%rax,8)
+    
+    incq rbx
+    jmp .loop_i
+    
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret

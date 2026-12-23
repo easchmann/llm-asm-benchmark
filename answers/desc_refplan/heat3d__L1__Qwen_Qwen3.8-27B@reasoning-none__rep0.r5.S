@@ -1,0 +1,239 @@
+	.file	"heat3d.S"
+	.text
+	.globl	heat3d
+	.type	heat3d, @function
+	.p2align	4
+
+heat3d:
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+
+	# Arguments: rdi=tsteps, rsi=n, rdx=A, rcx=B
+	movq	%rdi, %r15		# r15 = tsteps
+	shlq	$1, %r15		# r15 = 2 * tsteps (half-steps)
+	movq	%rsi, %r14		# r14 = n
+
+	# Compute stride_i = n*n*8 bytes
+	movq	%r14, %rax
+	imulq	%r14, %rax		# rax = n*n
+	shlq	$3, %rax		# rax = n*n*8
+	movq	%rax, %rbx		# rbx = stride_i
+
+	# Compute stride_j = n*8 bytes
+	movq	%r14, %rax
+	shlq	$3, %rax		# rax = n*8
+	movq	%rax, %r12		# r12 = stride_j
+
+	# Broadcast 0.125
+	vmovsd	.LC0(%rip), %xmm0
+	vbroadcastss	%xmm0, %ymm15	# ymm15 = 0.125
+
+	movq	%rdx, %r13		# r13 = source base (initially A)
+	movq	%rcx, %r11		# r11 = dest base (initially B)
+
+.Lhalfstep:
+	cmpq	$0, %r15
+	je	.Ldone
+
+	decq	%r15
+
+	# Loop i from 1 to n-2
+	movq	$1, %r8
+	movq	%r14, %rax
+	decq	%rax
+	decq	%rax			# rax = n-2
+
+.Liloop:
+	cmpq	%r8, %rax
+	jg	.Lilend
+	addq	$1, %r8
+
+	# Loop j from 1 to n-2
+	movq	$1, %r9
+	movq	%r14, %rax
+	decq	%rax
+	decq	%rax			# rax = n-2
+
+.Ljloop:
+	cmpq	%r9, %rax
+	jg	.Ljend
+	addq	$1, %r9
+
+	# Compute byte offset for (i, j, 0)
+	movq	%r8, %rax
+	imulq	%r14, %rax		# rax = i*n
+	addq	%r9, %rax		# rax = i*n + j
+	imulq	%r14, %rax		# rax = (i*n+j)*n
+	shlq	$3, %rax		# rax = byte offset
+
+	# Source center line: r13 + offset
+	movq	%r13, %r10
+	addq	%rax, %r10		# r10 = &src[i][j][0]
+
+	# Dest center line: r11 + offset
+	movq	%r11, %rbp
+	addq	%rax, %rbp		# rbp = &dst[i][j][0]
+
+	# Vector part: k from 1 to min(n-2, 1+((n-2)&-4)-1) in steps of 4
+	# Vector end: k_vec_end = 1 + ((n-2) & -4)
+	movq	%r14, %rax
+	decq	%rax
+	decq	%rax			# rax = n-2
+	andq	$-4, %rax		# rax = (n-2) & -4
+	addq	$1, %rax		# rax = vector end (exclusive upper bound for k)
+
+	movq	$1, %rcx		# rcx = k
+	movq	%r14, %rdx
+	decq	%rdx			# rdx = n-1 (scalar end, exclusive)
+
+.Lvecloop:
+	cmpq	%rax, %rcx
+	jge	.Lscalarmode
+
+	# c = &src[i][j][k] = r10 + 8*k
+	leaq	(%r10, %rcx, 8), %rax	# rax = &src[i][j][k]
+
+	# Load center values
+	vmovupd	(%rax), %ymm2		# ymm2 = c = A[i][j][k..k+3]
+	vaddpd	%ymm2, %ymm2, %ymm0	# ymm0 = 2*c
+
+	# d_i = src[i+1][j][k] - 2*c + src[i-1][j][k]
+	# src[i+1][j][k] = rax + stride_i
+	# src[i-1][j][k] = rax - stride_i
+	leaq	(%rax, %rbx), %rdx	# rdx = &A[i+1][j][k]
+	vmovupd	(%rdx), %ymm3		# ymm3 = A[i+1][j][k..k+3]
+	subq	%rbx, %rdx		# rdx = &A[i-1][j][k]
+	vmovupd	(%rdx), %ymm4		# ymm4 = A[i-1][j][k..k+3]
+
+	# d_i = ymm3 - 2*ymm2 + ymm4
+	vaddpd	%ymm3, %ymm4, %ymm1		# ymm1 = A[i+1]+A[i-1]
+	vsubpd	%ymm0, %ymm1, %ymm1		# ymm1 = d_i
+	vaddpd	%ymm1, %ymm5, %ymm5		# ymm5 += d_i (ymm5 starts as 0)
+
+	# d_j = src[i][j+1][k] - 2*c + src[i][j-1][k]
+	# src[i][j+1][k] = rax + stride_j
+	# src[i][j-1][k] = rax - stride_j
+	leaq	(%rax, %r12), %rdx	# rdx = &A[i][j+1][k]
+	vmovupd	(%rdx), %ymm3		# ymm3 = A[i][j+1][k..k+3]
+	subq	%r12, %rdx		# rdx = &A[i][j-1][k]
+	vmovupd	(%rdx), %ymm4		# ymm4 = A[i][j-1][k..k+3]
+
+	# d_j = ymm3 - 2*ymm2 + ymm4
+	vaddpd	%ymm3, %ymm4, %ymm1		# ymm1 = A[j+1]+A[j-1]
+	vsubpd	%ymm0, %ymm1, %ymm1		# ymm1 = d_j
+	vaddpd	%ymm1, %ymm5, %ymm5		# ymm5 += d_j
+
+	# d_k = src[i][j][k+1] - 2*c + src[i][j][k-1]
+	# src[i][j][k+1] = rax + 8
+	# src[i][j][k-1] = rax - 8
+	leaq	(%rax, 8), %rdx		# rdx = &A[i][j][k+1]
+	vmovupd	(%rdx), %ymm3		# ymm3 = A[i][j][k+1..k+4]
+	subq	$16, %rdx		# rdx = &A[i][j][k-1]
+	vmovupd	(%rdx), %ymm4		# ymm4 = A[i][j][k-1..k+2]
+
+	# d_k = ymm3 - 2*ymm2 + ymm4
+	vaddpd	%ymm3, %ymm4, %ymm1		# ymm1 = A[k+1]+A[k-1]
+	vsubpd	%ymm0, %ymm1, %ymm1		# ymm1 = d_k
+	vaddpd	%ymm1, %ymm5, %ymm5		# ymm5 += d_k
+
+	# result = c + 0.125 * ymm5
+	vmulpd	%ymm15, %ymm5, %ymm5		# ymm5 = 0.125 * sum
+	vaddpd	%ymm2, %ymm5, %ymm5		# ymm5 = c + 0.125*sum
+
+	# Store to dst[i][j][k..k+3]
+	leaq	(%rbp, %rcx, 8), %rdx	# rdx = &dst[i][j][k]
+	vmovupd	%ymm5, (%rdx)
+
+	addq	$4, %rcx
+	jmp	.Lvecloop
+
+.Lscalarmode:
+	cmpq	%rdx, %rcx
+	jge	.Ljend
+
+	# Scalar part: k from rcx to n-2
+	# c = &src[i][j][k] = r10 + 8*rcx
+	leaq	(%r10, %rcx, 8), %rax	# rax = &src[i][j][k]
+
+	# c
+	movsd	(%rax), %xmm2
+	movsd	(%rax), %xmm0
+	addsd	%xmm2, %xmm0		# xmm0 = 2*c
+	movsd	%xmm2, %xmm5		# xmm5 = c (save for later)
+	movsd	(%rax), %xmm1		# xmm1 = sum accumulator (initialize to 0? No, we need 0)
+	# Actually, let's initialize sum to 0 properly
+	# We need sum = d_i + d_j + d_k
+	# Let's use a separate register for sum
+	# I'll re-do this more carefully:
+	# sum = 0
+	# I'll use xmm1 as sum, but first clear it
+	vxorps	%xmm1, %xmm1, %xmm1	# xmm1 = 0
+
+	# d_i
+	leaq	(%rax, %rbx), %rdx	# &A[i+1][j][k]
+	movsd	(%rdx), %xmm3
+	subq	%rbx, %rdx		# &A[i-1][j][k]
+	movsd	(%rdx), %xmm4
+	addsd	%xmm3, %xmm4		# xmm4 = A[i+1]+A[i-1]
+	subsd	%xmm0, %xmm4		# xmm4 = d_i
+	addsd	%xmm4, %xmm1		# xmm1 += d_i
+
+	# d_j
+	leaq	(%rax, %r12), %rdx	# &A[i][j+1][k]
+	movsd	(%rdx), %xmm3
+	subq	%r12, %rdx		# &A[i][j-1][k]
+	movsd	(%rdx), %xmm4
+	addsd	%xmm3, %xmm4		# xmm4 = A[j+1]+A[j-1]
+	subsd	%xmm0, %xmm4		# xmm4 = d_j
+	addsd	%xmm4, %xmm1		# xmm1 += d_j
+
+	# d_k
+	leaq	(%rax, 8), %rdx		# &A[i][j][k+1]
+	movsd	(%rdx), %xmm3
+	subq	$16, %rdx		# &A[i][j][k-1]
+	movsd	(%rdx), %xmm4
+	addsd	%xmm3, %xmm4		# xmm4 = A[k+1]+A[k-1]
+	subsd	%xmm0, %xmm4		# xmm4 = d_k
+	addsd	%xmm4, %xmm1		# xmm1 += d_k
+
+	# result = c + 0.125 * xmm1
+	mulsd	.LC0(%rip), %xmm1		# xmm1 = 0.125 * sum
+	addsd	%xmm5, %xmm1		# xmm1 = c + 0.125*sum
+
+	# Store to dst[i][j][k]
+	leaq	(%rbp, %rcx, 8), %rdx
+	movsd	%xmm1, (%rdx)
+
+	addq	$1, %rcx
+	jmp	.Lscalarmode
+
+.Ljend:
+	jmp	.Liloop
+
+.Lilend:
+	# Swap source and dest
+	movq	%r13, %rax
+	movq	%r11, %r13
+	movq	%rax, %r11
+	jmp	.Lhalfstep
+
+.Ldone:
+	vzeroupper
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+
+.size heat3d, .-heat3d
+
+	.section .rodata
+.LC0:
+	.long	1065353216
+	.section .text

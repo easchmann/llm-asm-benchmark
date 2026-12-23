@@ -1,0 +1,22 @@
+.text
+.globl popcount
+.type popcount, @function
+
+popcount:
+    # rdi = n, rsi = a, rdx = counts
+    testq   %rdi, %rdi
+    jle     .Ldone
+
+    xorq    %rcx, %rcx          # i = 0
+.Lloop:
+    movq    (%rsi,%rcx,8), %rax
+    popcnt  %rax, %rax
+    movq    %rax, (%rdx,%rcx,8)
+    incq    %rcx
+    cmpq    %rdi, %rcx
+    jl      .Lloop
+
+.Ldone:
+    ret
+
+.size popcount, .-popcount

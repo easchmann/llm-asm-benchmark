@@ -1,0 +1,116 @@
+/*
+ * double dot(long n, const double *x, const double *y)
+ * x86-64, System V ABI, AVX
+ */
+
+    .text
+    .globl dot
+    .type dot, @function
+
+dot:
+    /*
+     * Arguments (System V ABI):
+     *   %rdi = n
+     *   %rsi = x
+     *   %rdx = y
+     *
+     * Save callee-saved registers we will use: %r12, %r13, %r14
+     */
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+
+    /* Save pointers and n in callee-saved registers */
+    movq    %rdi, %r14      /* r14 = n (remaining count) */
+    movq    %rsi, %r12      /* r12 = x pointer (will advance) */
+    movq    %rdx, %r13      /* r13 = y pointer (will advance) */
+
+    /* Initialize accumulators to zero */
+    vxorpd  %ymm0, %ymm0, %ymm0
+
+    /*
+     * Main vector loop: process 4 doubles at a time.
+     * We accumulate into ymm0.
+     */
+
+.Lvec_loop:
+    cmpq    $4, %r14
+    jl      .Lvec_done
+
+    /* Load 4 doubles from x and y into separate temporaries */
+    vmovupd (%r12), %ymm4
+    vmovupd (%r13), %ymm5
+
+    /* Multiply: ymm4 = x[i..i+3] * y[i..i+3] */
+    vmulpd  %ymm4, %ymm5, %ymm4
+
+    /* Accumulate into ymm0 */
+    vaddpd  %ymm4, %ymm0, %ymm0
+
+    /* Advance pointers and decrement counter */
+    addq    $32, %r12
+    addq    $32, %r13
+    subq    $4, %r14
+
+    jmp     .Lvec_loop
+
+.Lvec_done:
+    /*
+     * Reduce ymm0 to a scalar in xmm0.
+     * ymm0 contains [a, b, c, d] (4 doubles).
+     * We want a + b + c + d.
+     *
+     * Step 1: Extract low 128 bits (xmm0) and high 128 bits (xmm1)
+     * Step 2: Add them element-wise: xmm0 = [a+c, b+d]
+     * Step 3: Horizontal add within xmm0: xmm0 = [(a+c)+(b+d)]
+     */
+    /* Get low 128 bits of ymm0 into xmm0 */
+    vextractf128 $0, %ymm0, %xmm0      /* xmm0 = [a, b] */
+    /* Get high 128 bits of ymm0 into xmm1 */
+    vextractf128 $1, %ymm0, %xmm1      /* xmm1 = [c, d] */
+    /* Add: xmm0 = [a+c, b+d] */
+    vaddpd     %xmm0, %xmm1, %xmm0
+
+    /*
+     * Now xmm0 = [a+c, b+d]. We need (a+c) + (b+d).
+     * Use vmovhlps to get the high double of xmm0 into xmm1[0].
+     */
+    vmovhlps   %xmm0, %xmm0, %xmm1   /* xmm1[0] = xmm0[1] = b+d */
+    /* Add scalar: xmm0 = (a+c) + (b+d) */
+    vaddsd     %xmm0, %xmm1, %xmm0   /* xmm0 = a+b+c+d */
+
+    /*
+     * Now %xmm0 contains the sum of the vector-processed elements.
+     * Process scalar remainder: %r14 elements (0 to 3).
+     * %r12 and %r13 point to the first unprocessed elements.
+     */
+.Lscalar_loop:
+    testq   %r14, %r14
+    jz      .Ldone
+
+    /* Load one double from x and y */
+    vmovsd  (%r12), %xmm2
+    vmovsd  (%r13), %xmm3
+
+    /* Multiply */
+    vmulsd  %xmm2, %xmm3, %xmm2
+
+    /* Add to accumulator */
+    vaddsd  %xmm0, %xmm2, %xmm0
+
+    /* Advance pointers and decrement */
+    addq    $8, %r12
+    addq    $8, %r13
+    subq    $1, %r14
+
+    jmp     .Lscalar_loop
+
+.Ldone:
+    /* Result is in %xmm0 */
+    popq    %r14
+    popq    %r13
+    popq    %r12
+
+    ret
+
+    .size dot, .-dot

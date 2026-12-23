@@ -1,0 +1,379 @@
+# mm2: D = alpha * A * B * C + beta * D
+# A: ni x nk, B: nk x nj, C: nj x nl, D: ni x nl, tmp: ni x nj (scratch)
+# All row-major.
+#
+# System V ABI:
+# rdi=ni, rsi=nj, rdx=nk, rcx=nl
+# r8=alpha (double), r9=beta (double)
+# [rsp+8]=tmp, [rsp+16]=A, [rsp+24]=B, [rsp+32]=C, [rsp+40]=D
+
+    .text
+    .globl mm2
+    .type mm2, @function
+
+mm2:
+    pushq   %rbp
+    movq    %rsp, %rbp
+    pushq   %r15
+    pushq   %r14
+    pushq   %r13
+    pushq   %r12
+    pushq   %rbx
+    subq    $32, %rsp
+
+    # Save alpha and beta to stack (as 64-bit values)
+    movq    %r8, 0(%rsp)
+    movq    %r9, 8(%rsp)
+
+    # Load pointers from stack args
+    # Original stack args: [rbp]=tmp, [rbp+8]=A, [rbp+16]=B, [rbp+24]=C, [rbp+32]=D
+    movq    0(%rbp), %rbx     # tmp
+    movq    8(%rbp), %r12     # A
+    movq    16(%rbp), %r13    # B
+    movq    24(%rbp), %r14    # C
+    movq    32(%rbp), %r15    # D
+
+    # Sizes
+    movq    %rdi, %r8         # ni
+    movq    %rsi, %r9         # nj
+    movq    %rdx, %r10        # nk
+    movq    %rcx, %r11        # nl
+
+    # ============================================================
+    # Phase 1: Compute tmp = A * B * alpha
+    # tmp[i][j] = alpha * sum_k A[i][k] * B[k][j]
+    # ============================================================
+
+    # i loop: i = 0 .. ni-1
+    xorq    %rax, %rax         # i = 0
+.L1_i_start:
+    cmpq    %r8, %rax
+    jge     .L1_done
+
+    # Compute base pointer for tmp row i
+    movq    %rax, %rdx
+    imulq   %r9, %rdx
+    leaq    (%rbx,%rdx,8), %rdx  # rdx = &tmp[i][0]
+
+    # Zero out tmp row i (nj doubles)
+    xorq    %rcx, %rcx         # j counter for zeroing
+.L1_zero_j:
+    cmpq    %r9, %rcx
+    jge     .L1_zero_done
+    # Store 4 zeros if possible
+    movq    %r9, %r11
+    subq    %rcx, %r11
+    cmpq    $4, %r11
+    jl      .L1_zero_scalar
+    # Store 4 zeros
+    vmovupd $0, %ymm0
+    vmovupd %ymm0, (%rdx,%rcx,8)
+    addq    $4, %rcx
+    jmp     .L1_zero_j
+.L1_zero_scalar:
+    # Handle remaining 1-3 elements one by one
+    testq   $1, %r11
+    jz      .L1_zero_done
+    vmovupd $0, %ymm0
+    movsd   %xmm0, (%rdx,%rcx,8)
+    addq    $1, %rcx
+    cmpq    %r9, %rcx
+    jge     .L1_zero_done
+    testq   $1, %r11
+    jz      .L1_zero_done
+    movsd   %xmm0, (%rdx,%rcx,8)
+    addq    $1, %rcx
+.L1_zero_done:
+
+    # k loop: k = 0 .. nk-1
+    xorq    %rcx, %rcx         # k = 0
+.L1_k_start:
+    cmpq    %r10, %rcx
+    jge     .L1_k_done
+
+    # a = A[i][k]
+    # A[i][k] is at A + i*nk + k
+    movq    %rax, %r11
+    imulq   %r10, %r11
+    leaq    (%r12,%r11,8), %r11
+    movsd   (%r11,%rcx,8), %xmm0   # a = A[i][k]
+    vbroadcastsd %xmm0, %ymm0      # broadcast a
+
+    # j vector loop: j = 0, 4, 8, ... < nj
+    xorq    %rdx, %rdx         # j = 0
+.L1_j_vec:
+    movq    %r9, %r11
+    subq    %rdx, %r11
+    cmpq    $4, %r11
+    jl      .L1_j_tail
+
+    # Load B[k][j..j+3]: B + k*nj*8 + j*8
+    movq    %rcx, %r11
+    imulq   %r9, %r11
+    leaq    (%r13,%r11,8), %r11
+    vmovupd (%r11,%rdx,8), %ymm1
+
+    vmulpd  %ymm0, %ymm1, %ymm1
+    vaddpd  (%rbx,%rdx,8), %ymm1, %ymm1
+    vmovupd %ymm1, (%rbx,%rdx,8)
+
+    addq    $4, %rdx
+    jmp     .L1_j_vec
+
+.L1_j_tail:
+    # Handle remaining elements (1, 2, or 3)
+    cmpq    %rdx, %r9
+    jge     .L1_k_next
+    # One element
+    movq    %rcx, %r11
+    imulq   %r9, %r11
+    leaq    (%r13,%r11,8), %r11
+    movsd   (%r11,%rdx,8), %xmm1
+    vmulsd  %xmm0, %xmm1, %xmm1
+    vaddsd  (%rbx,%rdx,8), %xmm1, %xmm1
+    movsd   %xmm1, (%rbx,%rdx,8)
+    addq    $1, %rdx
+    cmpq    %rdx, %r9
+    jge     .L1_k_next
+    # Second element
+    movq    %rcx, %r11
+    imulq   %r9, %r11
+    leaq    (%r13,%r11,8), %r11
+    movsd   (%r11,%rdx,8), %xmm1
+    vmulsd  %xmm0, %xmm1, %xmm1
+    vaddsd  (%rbx,%rdx,8), %xmm1, %xmm1
+    movsd   %xmm1, (%rbx,%rdx,8)
+    addq    $1, %rdx
+    cmpq    %rdx, %r9
+    jge     .L1_k_next
+    # Third element
+    movq    %rcx, %r11
+    imulq   %r9, %r11
+    leaq    (%r13,%r11,8), %r11
+    movsd   (%r11,%rdx,8), %xmm1
+    vmulsd  %xmm0, %xmm1, %xmm1
+    vaddsd  (%rbx,%rdx,8), %xmm1, %xmm1
+    movsd   %xmm1, (%rbx,%rdx,8)
+.L1_k_next:
+    addq    $1, %rcx
+    jmp     .L1_k_start
+.L1_k_done:
+
+    # Apply alpha to this row of tmp
+    # Load alpha from stack
+    movq    0(%rsp), %rax
+    movq    %rax, %xmm0
+    vbroadcastsd %xmm0, %ymm0
+
+    xorq    %rdx, %rdx         # j = 0
+.L1_alpha_vec:
+    movq    %r9, %r11
+    subq    %rdx, %r11
+    cmpq    $4, %r11
+    jl      .L1_alpha_tail
+
+    vmovupd (%rbx,%rdx,8), %ymm1
+    vmulpd  %ymm0, %ymm1, %ymm1
+    vmovupd %ymm1, (%rbx,%rdx,8)
+    addq    $4, %rdx
+    jmp     .L1_alpha_vec
+.L1_alpha_tail:
+    cmpq    %rdx, %r9
+    jge     .L1_i_next
+    # One element
+    vmulsd  %xmm0, (%rbx,%rdx,8), %xmm1
+    movsd   %xmm1, (%rbx,%rdx,8)
+    addq    $1, %rdx
+    cmpq    %rdx, %r9
+    jge     .L1_i_next
+    # Second element
+    vmulsd  %xmm0, (%rbx,%rdx,8), %xmm1
+    movsd   %xmm1, (%rbx,%rdx,8)
+    addq    $1, %rdx
+    cmpq    %rdx, %r9
+    jge     .L1_i_next
+    # Third element
+    vmulsd  %xmm0, (%rbx,%rdx,8), %xmm1
+    movsd   %xmm1, (%rbx,%rdx,8)
+.L1_i_next:
+    addq    $1, %rax
+    jmp     .L1_i_start
+.L1_done:
+
+    # ============================================================
+    # Phase 2: D = tmp * C + beta * D
+    # D[i][l] = sum_j tmp[i][j] * C[j][l] + beta * D[i][l]
+    # ============================================================
+
+    # i loop: i = 0 .. ni-1
+    xorq    %rax, %rax         # i = 0
+.L2_i_start:
+    cmpq    %r8, %rax
+    jge     .L2_done
+
+    # Load beta
+    movq    8(%rsp), %rax
+    movq    %rax, %xmm0
+    vbroadcastsd %xmm0, %ymm0
+
+    # l_block loop: l = 0, 4, 8, ... < nl
+    xorq    %rdx, %rdx         # l_block_start = 0
+.L2_lblock_start:
+    movq    %r11, %r10
+    subq    %rdx, %r10
+    cmpq    $4, %r10
+    jl      .L2_lblock_tail
+
+    # acc = beta * D[i][l..l+3]
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10  # r10 = &D[i][0]
+    vmovupd (%r10,%rdx,8), %ymm1
+    vmulpd  %ymm0, %ymm1, %ymm1  # acc = beta * D[i][l..l+3]
+
+    # j loop: j = 0 .. nj-1
+    xorq    %rcx, %rcx         # j = 0
+.L2_j_start:
+    cmpq    %r9, %rcx
+    jge     .L2_j_done
+
+    # t = tmp[i][j]
+    movq    %rax, %r10
+    imulq   %r9, %r10
+    leaq    (%rbx,%r10,8), %r10
+    movsd   (%r10,%rcx,8), %xmm1
+    vbroadcastsd %xmm1, %ymm2
+
+    # Load C[j][l..l+3]: C + j*nl*8 + l*8
+    movq    %rcx, %r10
+    imulq   %r11, %r10
+    leaq    (%r14,%r10,8), %r10
+    vmovupd (%r10,%rdx,8), %ymm3
+
+    vmulpd  %ymm2, %ymm3, %ymm3
+    vaddpd  %ymm3, %ymm1, %ymm1
+
+    addq    $1, %rcx
+    jmp     .L2_j_start
+.L2_j_done:
+
+    # Store acc back to D[i][l..l+3]
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    vmovupd %ymm1, (%r10,%rdx,8)
+
+    addq    $4, %rdx
+    jmp     .L2_lblock_start
+.L2_lblock_tail:
+    # Handle remaining l elements (1, 2, or 3)
+    cmpq    %rdx, %r11
+    jge     .L2_i_next
+    # One element
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    movsd   (%r10,%rdx,8), %xmm1
+    vmulsd  %xmm0, %xmm1, %xmm1  # acc = beta * D[i][l]
+
+    xorq    %rcx, %rcx
+.L2_tail_j1:
+    cmpq    %r9, %rcx
+    jge     .L2_tail_j1_done
+    movq    %rax, %r10
+    imulq   %r9, %r10
+    leaq    (%rbx,%r10,8), %r10
+    movsd   (%r10,%rcx,8), %xmm2
+    movq    %rcx, %r10
+    imulq   %r11, %r10
+    leaq    (%r14,%r10,8), %r10
+    movsd   (%r10,%rdx,8), %xmm3
+    vmulsd  %xmm2, %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm1, %xmm1
+    addq    $1, %rcx
+    jmp     .L2_tail_j1
+.L2_tail_j1_done:
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    movsd   %xmm1, (%r10,%rdx,8)
+    addq    $1, %rdx
+
+    cmpq    %rdx, %r11
+    jge     .L2_i_next
+    # Second element
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    movsd   (%r10,%rdx,8), %xmm1
+    vmulsd  %xmm0, %xmm1, %xmm1
+
+    xorq    %rcx, %rcx
+.L2_tail_j2:
+    cmpq    %r9, %rcx
+    jge     .L2_tail_j2_done
+    movq    %rax, %r10
+    imulq   %r9, %r10
+    leaq    (%rbx,%r10,8), %r10
+    movsd   (%r10,%rcx,8), %xmm2
+    movq    %rcx, %r10
+    imulq   %r11, %r10
+    leaq    (%r14,%r10,8), %r10
+    movsd   (%r10,%rdx,8), %xmm3
+    vmulsd  %xmm2, %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm1, %xmm1
+    addq    $1, %rcx
+    jmp     .L2_tail_j2
+.L2_tail_j2_done:
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    movsd   %xmm1, (%r10,%rdx,8)
+    addq    $1, %rdx
+
+    cmpq    %rdx, %r11
+    jge     .L2_i_next
+    # Third element
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    movsd   (%r10,%rdx,8), %xmm1
+    vmulsd  %xmm0, %xmm1, %xmm1
+
+    xorq    %rcx, %rcx
+.L2_tail_j3:
+    cmpq    %r9, %rcx
+    jge     .L2_tail_j3_done
+    movq    %rax, %r10
+    imulq   %r9, %r10
+    leaq    (%rbx,%r10,8), %r10
+    movsd   (%r10,%rcx,8), %xmm2
+    movq    %rcx, %r10
+    imulq   %r11, %r10
+    leaq    (%r14,%r10,8), %r10
+    movsd   (%r10,%rdx,8), %xmm3
+    vmulsd  %xmm2, %xmm3, %xmm3
+    vaddsd  %xmm3, %xmm1, %xmm1
+    addq    $1, %rcx
+    jmp     .L2_tail_j3
+.L2_tail_j3_done:
+    movq    %rax, %r10
+    imulq   %r11, %r10
+    leaq    (%r15,%r10,8), %r10
+    movsd   %xmm1, (%r10,%rdx,8)
+.L2_i_next:
+    addq    $1, %rax
+    jmp     .L2_i_start
+.L2_done:
+
+    # Epilogue
+    addq    $32, %rsp
+    popq    %rbx
+    popq    %r12
+    popq    %r13
+    popq    %r14
+    popq    %r15
+    popq    %rbp
+    ret
+
+    .size mm2, .-mm2

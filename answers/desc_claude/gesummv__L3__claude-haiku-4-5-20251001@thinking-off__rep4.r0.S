@@ -1,0 +1,99 @@
+.globl gesummv
+
+gesummv:
+    # rdi = n
+    # xmm0 = alpha
+    # xmm1 = beta
+    # rsi = A
+    # rdx = B
+    # rcx = tmp
+    # r8 = x
+    # r9 = y
+    
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    
+    # Store parameters for later use
+    mov r12, rdi        # r12 = n
+    mov r13, rsi        # r13 = A
+    mov r14, rdx        # r14 = B
+    mov r15, rcx        # r15 = tmp
+    # r8 = x (already there)
+    # r9 = y (already there)
+    # xmm14 = alpha, xmm15 = beta
+    movsd xmm14, xmm0
+    movsd xmm15, xmm1
+    
+    xor rbx, rbx        # rbx = i (row counter)
+    
+.loop_i:
+    cmp rbx, r12
+    jge .done
+    
+    # Compute tmp[i] = alpha * (A * x)[i]
+    # and y[i] = beta * (B * x)[i] + tmp[i]
+    
+    pxor xmm2, xmm2     # accumulator for A*x
+    pxor xmm3, xmm3     # accumulator for B*x
+    
+    xor rcx, rcx        # rcx = j (column counter)
+    
+.loop_j:
+    cmp rcx, r12
+    jge .end_loop_j
+    
+    # Load A[i*n + j]
+    mov rax, rbx
+    imul rax, r12
+    add rax, rcx
+    movsd xmm4, [r13 + rax*8]
+    
+    # Load B[i*n + j]
+    movsd xmm5, [r14 + rax*8]
+    
+    # Load x[j]
+    movsd xmm6, [r8 + rcx*8]
+    
+    # Multiply and accumulate for A*x
+    movsd xmm7, xmm4
+    mulsd xmm7, xmm6
+    addsd xmm2, xmm7
+    
+    # Multiply and accumulate for B*x
+    movsd xmm7, xmm5
+    mulsd xmm7, xmm6
+    addsd xmm3, xmm7
+    
+    inc rcx
+    jmp .loop_j
+    
+.end_loop_j:
+    # Scale accumulator for A*x by alpha and store in tmp[i]
+    movsd xmm2, xmm2
+    mulsd xmm2, xmm14
+    mov rax, rbx
+    movsd [r15 + rax*8], xmm2
+    
+    # Scale accumulator for B*x by beta
+    mulsd xmm3, xmm15
+    
+    # Add tmp[i] to get final result and store in y[i]
+    addsd xmm3, xmm2
+    movsd [r9 + rax*8], xmm3
+    
+    inc rbx
+    jmp .loop_i
+    
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret

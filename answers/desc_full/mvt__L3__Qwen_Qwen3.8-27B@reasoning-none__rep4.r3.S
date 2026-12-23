@@ -1,0 +1,127 @@
+    .text
+    .globl mvt
+    .type mvt, @function
+
+mvt:
+    # void mvt(long n, double *x1, double *x2, const double *y_1, const double *y_2, const double *A)
+    # System V x86-64 calling convention:
+    #   %rdi = n
+    #   %rsi = x1
+    #   %rdx = x2
+    #   %rcx = y_1
+    #   %r8  = y_2
+    #   %r9  = A
+    
+    # Save callee-saved registers
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    
+    # Save arguments to callee-saved registers
+    movq    %rdi, %r12      # r12 = n
+    movq    %rsi, %r13      # r13 = x1
+    movq    %rdx, %r14      # r14 = x2
+    movq    %rcx, %r15      # r15 = y_1
+    movq    %r8, %rbx       # rbx = y_2
+    movq    %r9, -8(%rbp)   # A saved on stack
+    
+    # Check if n >= 1
+    cmpq    $0, %r12
+    jle     .Ldone
+    
+    # We need to compute:
+    # x1[i] += sum_j A[i][j] * y1[j]   for i = 0..n-1
+    # x2[j] += sum_i A[i][j] * y2[i]   for j = 0..n-1
+    
+    # Loop over rows i from 0 to n-1
+    xorq    %rax, %rax      # i = 0
+    
+.Louter:
+    cmpq    %r12, %rax
+    jge     .Ldone_outer
+    
+    # Compute A_row = A + i*n
+    movq    %rax, %rcx
+    imulq   %r12, %rcx      # rcx = i * n
+    movq    -8(%rbp), %rdx  # rdx = A
+    leaq    (%rdx, %rcx, 8), %r11   # r11 = &A[i][0]
+    
+    # Compute dot product: sum_j A[i][j] * y1[j]
+    xorq    %r10, %r10      # j = 0
+    xorpd   %xmm5, %xmm5    # accumulator for dot product = 0.0
+
+.Linner_x1:
+    cmpq    %r12, %r10
+    jge     .Linner_x1_done
+    
+    # Load A[i][j]
+    leaq    (%r11, %r10, 8), %r8   # r8 = &A[i][j]
+    movsd   (%r8), %xmm6
+    
+    # Load y1[j]
+    leaq    (%r15, %r10, 8), %r9   # r9 = &y1[j]
+    movsd   (%r9), %xmm7
+    
+    # Multiply and add
+    mulsd   %xmm7, %xmm6
+    addsd   %xmm6, %xmm5
+    
+    incq    %r10
+    jmp     .Linner_x1
+
+.Linner_x1_done:
+    # Add dot product to x1[i]
+    leaq    (%r13, %rax, 8), %r8  # r8 = &x1[i]
+    movsd   (%r8), %xmm6
+    addsd   %xmm5, %xmm6
+    movsd   %xmm6, (%r8)
+    
+    # For x2: x2[j] += A[i][j] * y2[i] for all j
+    # y2[i] is a constant for this row
+    leaq    (%rbx, %rax, 8), %r8  # r8 = &y2[i]
+    movsd   (%r8), %xmm4          # xmm4 = y2[i]
+    
+    # j loop for x2
+    xorq    %r10, %r10      # j = 0
+    
+.Linner_x2:
+    cmpq    %r12, %r10
+    jge     .Linner_x2_done
+    
+    # A[i][j] * y2[i]
+    leaq    (%r11, %r10, 8), %r9   # r9 = &A[i][j]
+    movsd   (%r9), %xmm6
+    
+    mulsd   %xmm4, %xmm6          # xmm6 = A[i][j] * y2[i]
+    
+    # x2[j] += xmm6
+    leaq    (%r14, %r10, 8), %r8  # r8 = &x2[j]
+    movsd   (%r8), %xmm7
+    addsd   %xmm6, %xmm7
+    movsd   %xmm7, (%r8)
+    
+    incq    %r10
+    jmp     .Linner_x2
+
+.Linner_x2_done:
+    # Next row
+    incq    %rax
+    jmp     .Louter
+
+.Ldone_outer:
+    jmp     .Ldone
+
+.Ldone:
+    # Restore registers
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size mvt, .-mvt

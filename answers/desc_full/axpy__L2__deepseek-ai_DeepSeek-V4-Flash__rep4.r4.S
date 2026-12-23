@@ -1,0 +1,83 @@
+/* axpy: y = a*x + y */
+.globl axpy
+.type axpy, @function
+
+axpy:
+    # System V: rdi = n, xmm0 = a, rsi = x, rdx = y
+    # Save callee-saved registers
+    push   %rbp
+    push   %rbx
+    push   %r12
+    push   %r13
+    
+    # Move arguments to callee-saved regs
+    movq   %rdi, %rbp        # n
+    movq   %rsi, %rbx        # x
+    movq   %rdx, %r12        # y
+    
+    # Broadcast a into xmm6 (2 doubles for SSE)
+    movddup %xmm0, %xmm6     # xmm6 = a,a
+    
+    # Process 4-element chunks using SSE2
+    xorl   %r13d, %r13d      # index = 0
+    movq   %rbp, %rax        # copy n
+    
+    # Process 4 at a time
+    shrq   $2, %rax          # rax = n/4
+    testq  %rax, %rax
+    jz     .Ltail
+    
+.Lloop4:
+    # Process 4 elements: x[i..i+3], y[i..i+3]
+    movupd (%rbx,%r13,8), %xmm1   # x[i..i+1]
+    movupd 8(%rbx,%r13,8), %xmm2  # x[i+2..i+3]
+    movupd (%r12,%r13,8), %xmm3   # y[i..i+1]
+    movupd 8(%r12,%r13,8), %xmm4  # y[i+2..i+3]
+    
+    # a*x
+    mulpd  %xmm6, %xmm1
+    mulpd  %xmm6, %xmm2
+    # + y
+    addpd  %xmm3, %xmm1
+    addpd  %xmm4, %xmm2
+    
+    # Store back
+    movupd %xmm1, (%r12,%r13,8)
+    movupd %xmm2, 8(%r12,%r13,8)
+    
+    addq   $4, %r13
+    decq   %rax
+    jnz    .Lloop4
+    
+.Ltail:
+    # Process remaining elements (n % 4)
+    movq   %rbp, %rax
+    andq   $3, %rax          # rax = n % 4
+    
+    testq  %rax, %rax
+    jz     .Ldone
+    
+    # Broadcast a for scalar tail processing
+    movddup %xmm0, %xmm7     # xmm7 = a,a for scalar use
+    
+.Ltail_loop:
+    # Process one element using scalar ops
+    movsd  (%rbx,%r13,8), %xmm1   # load x[i]
+    mulsd  %xmm7, %xmm1           # a*x[i]
+    movsd  (%r12,%r13,8), %xmm2   # load y[i]
+    addsd  %xmm2, %xmm1           # a*x[i] + y[i]
+    movsd  %xmm1, (%r12,%r13,8)   # store result
+    
+    incq   %r13
+    decq   %rax
+    jnz    .Ltail_loop
+    
+.Ldone:
+    # Restore registers
+    pop    %r13
+    pop    %r12
+    pop    %rbx
+    pop    %rbp
+    ret
+
+.size axpy, .-axpy

@@ -1,0 +1,106 @@
+	.text
+	.globl	gesummv
+	.type	gesummv, @function
+# void gesummv(long n, double alpha, double beta,
+#              const double *A, const double *B,
+#              double *tmp, const double *x, double *y)
+#
+#   rdi = n,      xmm0 = alpha, xmm1 = beta
+#   rsi = A,      rdx = B,      rcx = tmp
+#   r8  = x,      r9  = y
+gesummv:
+	pushq	%r12
+	pushq	%r13
+
+	xorl	%r10d, %r10d		# i = 0
+.Lrow:
+	cmpq	%rdi, %r10
+	jge	.Ldone
+
+	movq	%r10, %rax
+	imulq	%rdi, %rax		# rax = i * n
+	leaq	(%rsi,%rax,8), %r12	# r12 = &A[i][0]
+	leaq	(%rdx,%rax,8), %r13	# r13 = &B[i][0]
+
+	vxorpd	%ymm2, %ymm2, %ymm2	# A[i][.] * x accumulators
+	vxorpd	%ymm3, %ymm3, %ymm3
+	vxorpd	%ymm4, %ymm4, %ymm4	# B[i][.] * x accumulators
+	vxorpd	%ymm5, %ymm5, %ymm5
+	xorl	%r11d, %r11d		# j = 0
+
+.Lvec8:					# 8 doubles per iteration
+	leaq	8(%r11), %rax
+	cmpq	%rdi, %rax
+	ja	.Lvec4
+	vmovupd	(%r8,%r11,8), %ymm8	# x[j+0..j+3]
+	vmovupd	32(%r8,%r11,8), %ymm9	# x[j+4..j+7]
+	vmovupd	(%r12,%r11,8), %ymm6
+	vmulpd	%ymm8, %ymm6, %ymm6
+	vaddpd	%ymm6, %ymm2, %ymm2
+	vmovupd	32(%r12,%r11,8), %ymm7
+	vmulpd	%ymm9, %ymm7, %ymm7
+	vaddpd	%ymm7, %ymm3, %ymm3
+	vmovupd	(%r13,%r11,8), %ymm6
+	vmulpd	%ymm8, %ymm6, %ymm6
+	vaddpd	%ymm6, %ymm4, %ymm4
+	vmovupd	32(%r13,%r11,8), %ymm7
+	vmulpd	%ymm9, %ymm7, %ymm7
+	vaddpd	%ymm7, %ymm5, %ymm5
+	addq	$8, %r11
+	jmp	.Lvec8
+
+.Lvec4:					# one optional 4-double block
+	leaq	4(%r11), %rax
+	cmpq	%rdi, %rax
+	ja	.Lscalar
+	vmovupd	(%r8,%r11,8), %ymm8
+	vmovupd	(%r12,%r11,8), %ymm6
+	vmulpd	%ymm8, %ymm6, %ymm6
+	vaddpd	%ymm6, %ymm2, %ymm2
+	vmovupd	(%r13,%r11,8), %ymm7
+	vmulpd	%ymm8, %ymm7, %ymm7
+	vaddpd	%ymm7, %ymm4, %ymm4
+	addq	$4, %r11
+
+.Lscalar:				# remaining 0..3 doubles
+	cmpq	%rdi, %r11
+	jge	.Lhsum
+	vmovsd	(%r12,%r11,8), %xmm6
+	vmulsd	(%r8,%r11,8), %xmm6, %xmm6
+	vaddsd	%xmm6, %xmm2, %xmm2
+	vmovsd	(%r13,%r11,8), %xmm7
+	vmulsd	(%r8,%r11,8), %xmm7, %xmm7
+	vaddsd	%xmm7, %xmm4, %xmm4
+	addq	$1, %r11
+	jmp	.Lscalar
+
+.Lhsum:
+	vaddpd	%ymm3, %ymm2, %ymm2	# combine A partial sums
+	vaddpd	%ymm5, %ymm4, %ymm4	# combine B partial sums
+
+	# horizontal sum of ymm2, scale by alpha -> tmp[i]
+	vextractf128	$1, %ymm2, %xmm6
+	vaddpd	%xmm6, %xmm2, %xmm2
+	vunpckhpd	%xmm2, %xmm2, %xmm6
+	vaddsd	%xmm6, %xmm2, %xmm2
+	vmulsd	%xmm0, %xmm2, %xmm2
+	vmovsd	%xmm2, (%rcx,%r10,8)
+
+	# horizontal sum of ymm4, scale by beta -> y[i]
+	vextractf128	$1, %ymm4, %xmm7
+	vaddpd	%xmm7, %xmm4, %xmm4
+	vunpckhpd	%xmm4, %xmm4, %xmm7
+	vaddsd	%xmm7, %xmm4, %xmm4
+	vmulsd	%xmm1, %xmm4, %xmm4
+	vmovsd	%xmm4, (%r9,%r10,8)
+
+	addq	$1, %r10
+	jmp	.Lrow
+
+.Ldone:
+	vzeroupper
+	popq	%r13
+	popq	%r12
+	ret
+	.size	gesummv, .-gesummv
+	.section	.note.GNU-stack,"",@progbits

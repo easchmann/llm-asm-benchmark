@@ -1,0 +1,14 @@
+void syrk(long n, long m, double alpha, double beta, double *C, const double *A)
+{
+    for (long i = 0; i < n; ++i) {
+        const double *Ai = A + (long)(i * m);
+        double       *Ci = C + (long)(i * n);
+        for (long j = 0; j <= i; ++j) {
+            const double *Aj = A + (long)(j * m);
+            double sum = 0.0;
+            for (long k = 0; k < m; ++k)
+                sum += Ai[k] * Aj[k];
+            Ci[j] = alpha * sum + beta * Ci[j];
+        }
+    }
+}

@@ -1,0 +1,165 @@
+# AT&T syntax, x86-64 Linux, System V calling convention
+# void atax(long m, long n, const double *A, const double *x, double *y, double *tmp)
+#
+# %rdi = m, %rsi = n, %rdx = A, %rcx = x, %r8 = y, %r9 = tmp
+#
+# We assume AVX is available. The SIGILL crash in the previous version
+# was likely due to AVX instructions being used without proper alignment
+# or because the environment didn't have AVX enabled. However, the prompt
+# says we may use AVX. A more subtle issue: vbroadcastsd with YMM
+# requires AVX. If the runtime doesn't have AVX, it crashes.
+#
+# But wait: the prompt says "You may use SSE2, AVX and AVX2 instructions."
+# This implies the target supports at least SSE2, and we *may* use AVX/AVX2.
+# If the test environment doesn't have AVX, using AVX will crash.
+# To be safe, we should use SSE2 only, OR we must ensure AVX is available.
+# Given the crash, let's rewrite using SSE2 (XMM, 2 doubles per op) to be safe.
+
+    .text
+    .globl atax
+    .p2align 4
+
+atax:
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    movq    %rdi,   %rbx      # rbx = m
+    movq    %rsi,   %r12      # r12 = n
+    movq    %rdx,   %r13      # r13 = A
+    movq    %rcx,   %r14      # r14 = x
+    movq    %r8,    %r15      # r15 = y
+    movq    %r9,    %r10      # r10 = tmp
+
+    testq   %rbx, %rbx
+    jz      .Latax_done
+    testq   %r12, %r12
+    jz      .Latax_done
+
+    # ===== Zero out y (n elements) =====
+    xorps   %xmm0, %xmm0      # xmm0 = 0.0
+    movq    %r12, %r11        # r11 = n
+    movq    %r15, %rax        # rax = y
+    shrq    $1, %r11
+.Lzero_vec:
+    testq   %r11, %r11
+    jle     .Lzero_tail
+    movupd  %xmm0, (%rax)
+    addq    $16, %rax
+    decq    %r11
+    jmp     .Lzero_vec
+.Lzero_tail:
+    movq    %r12, %r11
+    andq    $1, %r11
+    testq   %r11, %r11
+    jz      .Lstep1_outer
+.Lzero_tail_loop:
+    movsd   %xmm0, (%rax)
+    addq    $8, %rax
+    decq    %r11
+    jnz     .Lzero_tail_loop
+
+    # ===== Step 1: u = A*x, stored in tmp (size m) =====
+    xorq    %r11, %r11        # r11 = i
+.Lstep1_outer:
+    cmpq    %rbx, %r11
+    jge     .Lstep2_outer
+    # i = r11, compute A row start
+    imulq   %r12, %r11, %rax  # rax = i * n
+    leaq    (%r13, %rax, 8), %rax  # rax = &A[i*n]
+    # Dot product of A row i with x
+    pushq   %r11              # save i
+    xorps   %xmm0, %xmm0      # acc = 0
+    movq    %r12, %r11        # r11 = n
+    movq    %r11, %rcx        # rcx = n for tail calc
+    shrq    $1, %r11          # r11 = n/2
+.Ls1_vec:
+    testq   %r11, %r11
+    jle     .Ls1_tail
+    movupd  (%rax), %xmm1
+    addq    $16, %rax
+    movupd  (%r14), %xmm2
+    addq    $16, %r14
+    mulpd   %xmm2, %xmm1
+    addpd   %xmm1, %xmm0
+    decq    %r11
+    jmp     .Ls1_vec
+.Ls1_tail:
+    movq    %rcx, %r11
+    andq    $1, %r11
+    testq   %r11, %r11
+    jz      .Ls1_store
+.Ls1_tail_loop:
+    movsd   (%rax), %xmm1
+    addq    $8, %rax
+    movsd   (%r14), %xmm2
+    addq    $8, %r14
+    mulsd   %xmm2, %xmm1
+    addsd   %xmm1, %xmm0
+    decq    %r11
+    jnz     .Ls1_tail_loop
+.Ls1_store:
+    popq    %r11              # recover i
+    movsd   %xmm0, (%r10, %r11, 8)
+    incq    %r11
+    jmp     .Lstep1_outer
+
+    # ===== Step 2: y = A^T * u =====
+    # y initialized to 0 already
+.Lstep2_outer:
+    cmpq    %rbx, %r11
+    jge     .Latax_done
+    # i = r11
+    movsd   (%r10, %r11, 8), %xmm1
+    # broadcast scalar to xmm1 (both lanes)
+    movlpd  %xmm1, %xmm2
+    shufpd  $5, %xmm2, %xmm2  # shuffle to broadcast: [0] to both
+    # Actually, simpler: use shufpd or just compute with two scalar adds
+    # Let's use: load scalar, then for each element in row, multiply and add to y
+    imulq   %r12, %r11, %rax
+    leaq    (%r13, %rax, 8), %rax
+    pushq   %r11              # save i
+    movq    %r12, %r11        # r11 = n
+    movq    %r11, %rcx
+    shrq    $1, %r11
+.Ls2_vec:
+    testq   %r11, %r11
+    jle     .Ls2_tail
+    movupd  (%rax), %xmm2
+    addq    $16, %rax
+    mulpd   %xmm2, %xmm1      # xmm2 = A_row[0..1] * u[i]
+    movupd  (%r15), %xmm3
+    addpd   %xmm3, %xmm2
+    movupd  %xmm2, (%r15)
+    addq    $16, %r15
+    decq    %r11
+    jmp     .Ls2_vec
+.Ls2_tail:
+    movq    %rcx, %r11
+    andq    $1, %r11
+    testq   %r11, %r11
+    jz      .Ls2_next
+.Ls2_tail_loop:
+    movsd   (%rax), %xmm2
+    addq    $8, %rax
+    mulsd   %xmm1, %xmm2
+    movsd   (%r15), %xmm3
+    addsd   %xmm2, %xmm3
+    movsd   %xmm3, (%r15)
+    addq    $8, %r15
+    decq    %r11
+    jnz     .Ls2_tail_loop
+.Ls2_next:
+    popq    %r11
+    incq    %r11
+    jmp     .Lstep2_outer
+
+.Latax_done:
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    ret

@@ -1,0 +1,103 @@
+    .text
+    .globl bicg
+    .type bicg, @function
+
+bicg:
+    # rdi=m, rsi=n, rdx=A, rcx=s, r8=q, r9=p, r=8(%rsp)
+    movq    8(%rsp), %r10    # r10 = r
+    movq    %rcx, %r13       # r13 = s base
+    movq    %rdi, %r12       # r12 = m
+    
+    # r11 = m & -4
+    movq    %r12, %r11
+    andq    $-4, %r11
+    
+    # Clear s to zeros
+    movq    %r13, %rax
+    movq    %r11, %rcx
+    cmpq    $0, %rcx
+    je      .Lclear_s_done
+.Lclear_s_loop:
+    vpxor   %ymm0, %ymm0
+    vmovups %ymm0, (%rax)
+    addq    $32, %rax
+    subq    $4, %rcx
+    cmpq    $0, %rcx
+    jne     .Lclear_s_loop
+.Lclear_s_done:
+    movq    %r12, %rcx
+    subq    %r11, %rcx
+    jz      .Lclear_s_all
+.Lclear_s_scalar:
+    movq    $0, (%rax)
+    addq    $8, %rax
+    decq    %rcx
+    jnz     .Lclear_s_scalar
+.Lclear_s_all:
+    
+.Lrow_loop:
+    movsd   (%r10), %xmm0
+    vbroadcastsd %xmm0, %ymm3
+    vpxor   %ymm2, %ymm2
+    
+    movq    %r11, %rcx
+    shrq    $2, %rcx
+    movq    %rdx, %rax
+    movq    %r9, %rdi
+    movq    %r13, %rbx
+    
+    testq   %rcx, %rcx
+    je      .Lrow_scalar
+    
+.Lrow_vec_loop:
+    vmovups (%rax), %ymm4
+    vmovups (%rdi), %ymm5
+    vfmulpd %ymm5, %ymm4, %ymm2
+    vfmulpd %ymm3, %ymm4, %ymm4
+    vmovups (%rbx), %ymm5
+    vaddpd  %ymm4, %ymm5, %ymm5
+    vmovups %ymm5, (%rbx)
+    addq    $32, %rax
+    addq    $32, %rdi
+    addq    $32, %rbx
+    decq    %rcx
+    jnz     .Lrow_vec_loop
+    
+.Lrow_scalar:
+    movq    %r12, %rcx
+    subq    %r11, %rcx
+    jz      .Lrow_scalar_done
+    
+.Lrow_scalar_loop:
+    movsd   (%rax), %xmm4
+    movsd   (%rdi), %xmm5
+    vmulsd  %xmm5, %xmm4, %xmm4
+    vaddsd  %xmm4, %xmm2, %xmm2
+    movsd   (%rax), %xmm4
+    vmulsd  %xmm3, %xmm4, %xmm4
+    movsd   (%rbx), %xmm5
+    vaddsd  %xmm4, %xmm5, %xmm5
+    movsd   %xmm5, (%rbx)
+    addq    $8, %rax
+    addq    $8, %rdi
+    addq    $8, %rbx
+    decq    %rcx
+    jnz     .Lrow_scalar_loop
+    
+.Lrow_scalar_done:
+    vmovhps %ymm2, %xmm4
+    vaddpd  %xmm4, %xmm2, %xmm2
+    vmovshd %xmm2, %xmm4
+    vaddsd  %xmm4, %xmm2, %xmm2
+    movsd   %xmm2, (%r8)
+    
+    movq    %r12, %rcx
+    imulq   $8, %rcx
+    addq    %rcx, %rdx
+    addq    $8, %r10
+    addq    $8, %r8
+    decq    %rsi
+    jnz     .Lrow_loop
+    
+    vzeroupper
+    ret

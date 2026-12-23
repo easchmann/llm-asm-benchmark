@@ -1,0 +1,88 @@
+    .text
+    .globl bicg
+    .type bicg, @function
+
+bicg:
+    # System V: rdi=m, rsi=n, rdx=A, rcx=s, r8=q, r9=p
+    # seventh arg r is at 8(%rsp)
+    movq 8(%rsp), %r10          # r10 = r pointer
+
+    # --- Clear s[0..m-1] ---
+    xorl %eax, %eax             # j = 0
+    movq %rdi, %r11
+    andq $-4, %r11              # r11 = m & ~3
+    testq %r11, %r11
+    jz .clear_scalar_s
+    vxorps %ymm0, %ymm0, %ymm0
+.clear_vec_loop:
+    vmovups %ymm0, (%rcx,%rax,8)
+    addq $4, %rax
+    cmpq %r11, %rax
+    jl .clear_vec_loop
+.clear_scalar_s:
+    cmpq %rdi, %rax
+    jge .s_clear_done
+.clear_scalar_loop:
+    vmovsd %xmm0, (%rcx,%rax,8)  # store 0.0 (xmm0 is zero)
+    incq %rax
+    cmpq %rdi, %rax
+    jl .clear_scalar_loop
+.s_clear_done:
+
+    # --- Main loop over rows ---
+    movq %rsi, %rsi             # keep n in rsi (row count)
+    movq %rdi, %r11
+    andq $-4, %r11              # r11 = vector count (m & ~3)
+
+.row_loop:
+    # rsi = remaining rows, rdx = current row pointer
+    vxorps %ymm2, %ymm2, %ymm2  # clear accumulator
+    vmovsd (%r10), %xmm3
+    vbroadcastsd %xmm3, %ymm3   # broadcast r[i]
+
+    xorl %eax, %eax             # j = 0
+    testq %r11, %r11
+    jz .row_scalar_tail
+.row_vector_loop:
+    vmovupd (%rdx,%rax,8), %ymm4   # A[i][j..j+3]
+    vmulpd (%r9,%rax,8), %ymm4, %ymm5
+    vaddpd %ymm5, %ymm2, %ymm2
+    vmulpd %ymm3, %ymm4, %ymm5
+    vmovupd (%rcx,%rax,8), %ymm6
+    vaddpd %ymm6, %ymm5, %ymm5
+    vmovupd %ymm5, (%rcx,%rax,8)
+    addq $4, %rax
+    cmpq %r11, %rax
+    jl .row_vector_loop
+.row_scalar_tail:
+    cmpq %rdi, %rax
+    jge .row_reduce
+.row_scalar_loop:
+    vmovsd (%rdx,%rax,8), %xmm4   # A[i][j]
+    vmovsd (%r9,%rax,8), %xmm5    # p[j]
+    vmulsd %xmm4, %xmm5, %xmm5    # A*p
+    vaddsd %xmm5, %xmm2, %xmm2    # add to accumulator
+    vmovsd (%rcx,%rax,8), %xmm6   # s[j]
+    vmulsd %xmm4, %xmm3, %xmm7    # A * r[i]
+    vaddsd %xmm6, %xmm7, %xmm7
+    vmovsd %xmm7, (%rcx,%rax,8)
+    incq %rax
+    cmpq %rdi, %rax
+    jl .row_scalar_loop
+.row_reduce:
+    # horizontal sum of ymm2 into xmm2
+    vhaddpd %ymm2, %ymm2, %ymm2
+    vhaddpd %ymm2, %ymm2, %ymm2
+    vmovsd %xmm2, (%r8)         # store q[i]
+
+    # advance pointers
+    leaq (%rdx,%rdi,8), %rdx    # row += m*8
+    addq $8, %r10               # r++
+    addq $8, %r8                # q++
+    decq %rsi
+    jnz .row_loop
+
+.done:
+    vzeroupper
+    ret
+.size bicg, .-bicg

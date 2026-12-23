@@ -1,0 +1,316 @@
+/* cg.s — Conjugate Gradient iteration kernel for 3D grid */
+    .text
+    .globl  cg
+    .type   cg, @function
+
+/* Register usage:
+   rdi = nx, rsi = ny, rdx = nz, rcx = iters,
+   r8  = b, r9  = x, stack: work (at rbp+16)
+   r10 = n = nx*ny*nz
+   r11 = ny*nz (stride between i layers)
+   r12 = nz     (stride between j layers)
+   r13 = p, r14 = r, r15 = q
+   rbx = loop counter for flat loops
+*/
+
+cg:
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 32              /* for local variables */
+
+    /* compute n = nx*ny*nz and stride ny*nz */
+    mov     rax, rsi             /* ny */
+    imul    rax, rdx             /* ny*nz */
+    mov     r11, rax             /* r11 = ny*nz */
+    mov     rax, rdi             /* nx */
+    imul    rax, r11             /* nx*ny*nz */
+    mov     r10, rax             /* r10 = n */
+
+    /* work pointer */
+    mov     rax, 16(%rbp)        /* work */
+    mov     r13, rax             /* p = work */
+    lea     r14, [rax + r10*8]   /* r = work + n */
+    lea     r15, [rax + r10*16]  /* q = work + 2*n */
+
+    /* q = apply(x) */
+    mov     rdi, rdi             /* nx */
+    mov     rsi, rsi             /* ny */
+    mov     rdx, rdx             /* nz */
+    mov     rcx, r9              /* u = x */
+    mov     r8, r15              /* v = q */
+    call    apply_internal
+
+    /* r[i] = b[i] - q[i]; p[i] = r[i] */
+    xor     rax, rax
+.Linit_loop:
+    cmp     rax, r10
+    jge     .Linit_done
+    movsd   (%r8,%rax,8), %xmm0  /* b[i] */
+    movsd   (%r15,%rax,8), %xmm1 /* q[i] */
+    subsd   %xmm1, %xmm0
+    movsd   %xmm0, (%r14,%rax,8) /* r[i] */
+    movsd   %xmm0, (%r13,%rax,8) /* p[i] */
+    inc     rax
+    jmp     .Linit_loop
+.Linit_done:
+
+    /* rr = dot(n, r, r) */
+    mov     rdi, r10
+    mov     rsi, r14
+    mov     rdx, r14
+    call    dot_internal
+    movsd   %xmm0, -8(%rbp)      /* store rr */
+
+    /* main iteration loop */
+    test    rcx, rcx
+    jle     .Ldone
+
+    /* save original iters count */
+    mov     rax, rcx
+    mov     -24(%rbp), rax
+
+.Liter_loop:
+    /* apply(nx, ny, nz, p, q) */
+    mov     rdi, rdi             /* nx */
+    mov     rsi, rsi             /* ny */
+    mov     rdx, rdx             /* nz */
+    mov     rcx, r13             /* u = p */
+    mov     r8, r15              /* v = q */
+    call    apply_internal
+
+    /* alpha = rr / dot(n, p, q) */
+    mov     rdi, r10
+    mov     rsi, r13
+    mov     rdx, r15
+    call    dot_internal
+    movsd   -8(%rbp), %xmm1      /* rr */
+    divsd   %xmm0, %xmm1         /* alpha = rr / dot */
+    movsd   %xmm1, -16(%rbp)     /* store alpha */
+
+    /* x[i] += alpha*p[i]; r[i] -= alpha*q[i] */
+    movsd   -16(%rbp), %xmm3     /* alpha */
+    xor     rax, rax
+.Lcg_update:
+    cmp     rax, r10
+    jge     .Lupdate_done
+    movsd   (%r9,%rax,8), %xmm0  /* x[i] */
+    movsd   (%r13,%rax,8), %xmm2 /* p[i] */
+    mulsd   %xmm3, %xmm2         /* alpha*p[i] */
+    addsd   %xmm2, %xmm0
+    movsd   %xmm0, (%r9,%rax,8)  /* x[i] update */
+
+    movsd   (%r14,%rax,8), %xmm0 /* r[i] */
+    movsd   (%r15,%rax,8), %xmm2 /* q[i] */
+    mulsd   %xmm3, %xmm2         /* alpha*q[i] */
+    subsd   %xmm2, %xmm0
+    movsd   %xmm0, (%r14,%rax,8) /* r[i] update */
+    inc     rax
+    jmp     .Lcg_update
+.Lupdate_done:
+
+    /* rr_new = dot(n, r, r); beta = rr_new / rr; rr = rr_new */
+    mov     rdi, r10
+    mov     rsi, r14
+    mov     rdx, r14
+    call    dot_internal
+    movsd   %xmm0, -8(%rbp)      /* rr = rr_new */
+    movsd   -8(%rbp), %xmm1      /* rr_new */
+    divsd   -32(%rbp), %xmm1     /* old rr */
+    movsd   %xmm1, -16(%rbp)     /* store beta */
+
+    /* p[i] = r[i] + beta*p[i] */
+    movsd   -16(%rbp), %xmm3     /* beta */
+    xor     rax, rax
+.Lp_update:
+    cmp     rax, r10
+    jge     .Lp_done
+    movsd   (%r14,%rax,8), %xmm0 /* r[i] */
+    movsd   (%r13,%rax,8), %xmm1 /* p[i] */
+    mulsd   %xmm3, %xmm1         /* beta*p[i] */
+    addsd   %xmm1, %xmm0
+    movsd   %xmm0, (%r13,%rax,8) /* p[i] = r[i] + beta*p[i] */
+    inc     rax
+    jmp     .Lp_update
+.Lp_done:
+
+    /* decrement iteration counter */
+    mov     rax, -24(%rbp)
+    dec     rax
+    mov     -24(%rbp), rax
+    test    rax, rax
+    jnz     .Liter_loop
+
+.Ldone:
+    /* return rr */
+    movsd   -8(%rbp), %xmm0
+    add     $32, %rsp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+
+.size   cg, .-cg
+
+/* ------------------------------------------------------------
+   apply_internal:
+   rdi = nx, rsi = ny, rdx = nz, rcx = u, r8 = v
+------------------------------------------------------------ */
+apply_internal:
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     $8, rsp
+
+    /* save parameters */
+    mov     rdi, %r9             /* nx */
+    mov     rsi, %r10            /* ny */
+    mov     rdx, %r11            /* nz */
+    mov     rcx, %r12            /* u */
+    mov     r8, %r13             /* v */
+
+    /* strides */
+    mov     r10, rax             /* ny */
+    imul    r11, rax             /* ny*nz */
+    mov     r14, rax             /* stride_i = ny*nz */
+    mov     r11, r15             /* stride_j = nz */
+
+    xor     r8, r8               /* i = 0 */
+.Li_loop:
+    cmp     r8, r9
+    jge     .Li_end
+    xor     rbx, rbx             /* j = 0 */
+.Lj_loop:
+    cmp     rbx, r10
+    jge     .Lj_end
+    xor     rcx, rcx             /* k = 0 */
+.Lk_loop:
+    cmp     rcx, r11
+    jge     .Lk_end
+
+    /* index c = (i*ny + j)*nz + k */
+    mov     rax, r8
+    imul    r10, rax
+    add     rbx, rax
+    imul    r11, rax
+    add     rcx, rax
+    mov     rdx, rax             /* rdx = c */
+
+    /* s = 6.0 * u[c] */
+    movsd   (%r12,%rdx,8), %xmm0
+    mulsd   .Lsix(%rip), %xmm0
+
+    /* subtract neighbors */
+    /* i > 0: u[c - ny*nz] */
+    test    r8, r8
+    jle     .Lskip_i_minus
+    mov     rax, rdx
+    sub     r14, rax             /* c - ny*nz */
+    movsd   (%r12,%rax,8), %xmm1
+    subsd   %xmm1, %xmm0
+.Lskip_i_minus:
+
+    /* i < nx-1: u[c + ny*nz] */
+    mov     rax, r9
+    dec     rax                   /* nx-1 */
+    cmp     r8, rax
+    jge     .Lskip_i_plus
+    mov     rax, rdx
+    add     r14, rax             /* c + ny*nz */
+    movsd   (%r12,%rax,8), %xmm1
+    subsd   %xmm1, %xmm0
+.Lskip_i_plus:
+
+    /* j > 0: u[c - nz] */
+    test    rbx, rbx
+    jle     .Lskip_j_minus
+    mov     rax, rdx
+    sub     r15, rax             /* c - nz */
+    movsd   (%r12,%rax,8), %xmm1
+    subsd   %xmm1, %xmm0
+.Lskip_j_minus:
+
+    /* j < ny-1: u[c + nz] */
+    mov     rax, r10
+    dec     rax                   /* ny-1 */
+    cmp     rbx, rax
+    jge     .Lskip_j_plus
+    mov     rax, rdx
+    add     r15, rax             /* c + nz */
+    movsd   (%r12,%rax,8), %xmm1
+    subsd   %xmm1, %xmm0
+.Lskip_j_plus:
+
+    /* k > 0: u[c - 1] */
+    test    rcx, rcx
+    jle     .Lskip_k_minus
+    mov     rax, rdx
+    dec     rax
+    movsd   (%r12,%rax,8), %xmm1
+    subsd   %xmm1, %xmm0
+.Lskip_k_minus:
+
+    /* k < nz-1: u[c + 1] */
+    mov     rax, r11
+    dec     rax                   /* nz-1 */
+    cmp     rcx, rax
+    jge     .Lskip_k_plus
+    mov     rax, rdx
+    inc     rax
+    movsd   (%r12,%rax,8), %xmm1
+    subsd   %xmm1, %xmm0
+.Lskip_k_plus:
+
+    /* v[c] = s */
+    movsd   %xmm0, (%r13,%rdx,8)
+
+    inc     rcx
+    jmp     .Lk_loop
+.Lk_end:
+    inc     rbx
+    jmp     .Lj_loop
+.Lj_end:
+    inc     r8
+    jmp     .Li_loop
+.Li_end:
+
+    add     $8, %rsp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+
+/* ------------------------------------------------------------
+   dot_internal:
+   rdi = n, rsi = a, rdx = b  → returns xmm0 = sum
+------------------------------------------------------------ */
+dot_internal:
+    xorpd   %xmm0, %xmm0
+    xor     rax, rax
+.Ldot_loop:
+    cmp     rax, rdi
+    jge     .Ldot_done
+    movsd   (%rsi,%rax,8), %xmm1
+    mulsd   (%rdx,%rax,8), %xmm1
+    addsd   %xmm1, %xmm0
+    inc     rax
+    jmp     .Ldot_loop
+.Ldot_done:
+    ret
+
+    .section .rodata
+.Lsix:  .double 6.0

@@ -1,0 +1,231 @@
+	.text
+	.globl gemver
+	.type gemver, @function
+
+gemver:
+	pushq   %rbx
+	pushq   %r12
+	pushq   %r13
+	pushq   %r14
+	pushq   %r15
+	pushq   %r10
+	pushq   %r11
+
+	movq    56(%rsp), %r10      # w
+	movq    64(%rsp), %r11      # x
+	movq    72(%rsp), %rbx      # y
+	movq    80(%rsp), %r12      # z
+	movsd   %xmm0, 88(%rsp)     # alpha
+	movsd   %xmm1, 96(%rsp)     # beta
+
+	movq    %rdi, %r13          # r13 = n
+	movq    %rcx, %r14          # r14 = v1 base
+	movq    %r9,  %r15          # r15 = v2 base
+
+	# ========================================
+	# Step 1: A += u1 v1^T + u2 v2^T
+	# ========================================
+	movq    $0, %rax
+
+.Ls1_row:
+	cmpq    %r13, %rax
+	jge     .Ls2_start
+
+	movsd   (%rdx, %rax, 8), %xmm2
+	movsd   (%r8,  %rax, 8), %xmm3
+	vbroadcastsd %xmm2, %ymm2
+	vbroadcastsd %xmm3, %ymm3
+
+	movq    %rax, %r12
+	imulq   %r13, %r12
+	shlq    $3, %r12
+	addq    %rsi, %r12
+
+	movq    %r13, %rcx
+	andq    $-4, %rcx
+	movq    $0, %rdi
+
+.Ls1_vec:
+	cmpq    %rcx, %rdi
+	jge     .Ls1_tail
+	vmovupd (%r14, %rdi, 8), %ymm4
+	vmovupd (%r15, %rdi, 8), %ymm5
+	vmulpd  %ymm2, %ymm4, %ymm4
+	vmulpd  %ymm3, %ymm5, %ymm5
+	vaddpd  %ymm5, %ymm4, %ymm4
+	vaddpd  (%r12, %rdi, 8), %ymm4, %ymm4
+	vmovupd %ymm4, (%r12, %rdi, 8)
+	addq    $4, %rdi
+	jmp     .Ls1_vec
+
+.Ls1_tail:
+	cmpq    %r13, %rcx
+	je      .Ls1_next_row
+	movq    %rcx, %rdi
+
+.Ls1_tail_loop:
+	cmpq    %r13, %rdi
+	jge     .Ls1_next_row
+	movsd   (%r14, %rdi, 8), %xmm4
+	movsd   (%r15, %rdi, 8), %xmm5
+	movsd   (%r12, %rdi, 8), %xmm6
+	mulsd   %xmm2, %xmm4
+	mulsd   %xmm3, %xmm5
+	addsd   %xmm5, %xmm4
+	addsd   %xmm4, %xmm6
+	movsd   %xmm6, (%r12, %rdi, 8)
+	addq    $1, %rdi
+	jmp     .Ls1_tail_loop
+
+.Ls1_next_row:
+	addq    $1, %rax
+	jmp     .Ls1_row
+
+	# ========================================
+	# Step 2: x += beta * A^T * y
+	# ========================================
+.Ls2_start:
+	movsd   96(%rsp), %xmm1
+	movq    $0, %rax
+
+.Ls2_row:
+	cmpq    %r13, %rax
+	jge     .Ls3_start
+
+	movsd   (%rbx, %rax, 8), %xmm2
+	mulsd   %xmm1, %xmm2
+	vbroadcastsd %xmm2, %ymm2
+
+	movq    %rax, %r12
+	imulq   %r13, %r12
+	shlq    $3, %r12
+	addq    %rsi, %r12
+
+	movq    %r13, %rcx
+	andq    $-4, %rcx
+	movq    $0, %rdi
+
+.Ls2_vec:
+	cmpq    %rcx, %rdi
+	jge     .Ls2_tail
+	vmulpd  %ymm2, (%r12, %rdi, 8), %ymm4
+	vaddpd  %ymm4, (%r11, %rdi, 8), %ymm4
+	vmovupd %ymm4, (%r11, %rdi, 8)
+	addq    $4, %rdi
+	jmp     .Ls2_vec
+
+.Ls2_tail:
+	cmpq    %r13, %rcx
+	je      .Ls2_next_row
+	movq    %rcx, %rdi
+
+.Ls2_tail_loop:
+	cmpq    %r13, %rdi
+	jge     .Ls2_next_row
+	movsd   (%r12, %rdi, 8), %xmm4
+	mulsd   %xmm2, %xmm4
+	addsd   %xmm4, (%r11, %rdi, 8)
+	addq    $1, %rdi
+	jmp     .Ls2_tail_loop
+
+.Ls2_next_row:
+	addq    $1, %rax
+	jmp     .Ls2_row
+
+	# ========================================
+	# Step 3: x += z
+	# ========================================
+.Ls3_start:
+	movq    %r13, %rcx
+	andq    $-4, %rcx
+	movq    $0, %rdi
+
+.Ls3_vec:
+	cmpq    %rcx, %rdi
+	jge     .Ls3_tail
+	vaddpd  (%r12, %rdi, 8), (%r11, %rdi, 8), %ymm4
+	vmovupd %ymm4, (%r11, %rdi, 8)
+	addq    $4, %rdi
+	jmp     .Ls3_vec
+
+.Ls3_tail:
+	cmpq    %r13, %rcx
+	je      .Ls4_start
+	movq    %rcx, %rdi
+
+.Ls3_tail_loop:
+	cmpq    %r13, %rdi
+	jge     .Ls4_start
+	addsd   (%r12, %rdi, 8), (%r11, %rdi, 8)
+	addq    $1, %rdi
+	jmp     .Ls3_tail_loop
+
+	# ========================================
+	# Step 4: w += alpha * A * x
+	# ========================================
+.Ls4_start:
+	movsd   88(%rsp), %xmm1
+	movq    $0, %rax
+
+.Ls4_row:
+	cmpq    %r13, %rax
+	jge     .Lepilogue
+
+	movq    %rax, %r12
+	imulq   %r13, %r12
+	shlq    $3, %r12
+	addq    %rsi, %r12
+
+	movq    %r13, %rcx
+	andq    $-4, %rcx
+	vxorpd  %ymm4, %ymm4
+	movq    $0, %rdi
+
+.Ls4_dot_vec:
+	cmpq    %rcx, %rdi
+	jge     .Ls4_dot_tail
+	vmulpd  (%r12, %rdi, 8), (%r11, %rdi, 8), %ymm5
+	vaddpd  %ymm5, %ymm4, %ymm4
+	addq    $4, %rdi
+	jmp     .Ls4_dot_vec
+
+.Ls4_dot_tail:
+	vextractf128 $1, %ymm4, %xmm5
+	vaddpd  %xmm5, %xmm4, %xmm4
+	vextractf128 $1, %xmm4, %xmm5
+	vaddsd  %xmm5, %xmm4, %xmm4
+	vextractf128 $1, %xmm4, %xmm5
+	vaddsd  %xmm5, %xmm4, %xmm4
+
+	cmpq    %r13, %rcx
+	je      .Ls4_wupdate
+	movq    %rcx, %rdi
+
+.Ls4_dot_tail_loop:
+	cmpq    %r13, %rdi
+	jge     .Ls4_wupdate
+	movsd   (%r12, %rdi, 8), %xmm5
+	mulsd   (%r11, %rdi, 8), %xmm5
+	addsd   %xmm5, %xmm4
+	addq    $1, %rdi
+	jmp     .Ls4_dot_tail_loop
+
+.Ls4_wupdate:
+	mulsd   %xmm1, %xmm4
+	addsd   %xmm4, (%r10, %rax, 8)
+
+	addq    $1, %rax
+	jmp     .Ls4_row
+
+.Lepilogue:
+	vzeroupper
+	popq    %r11
+	popq    %r10
+	popq    %r15
+	popq    %r14
+	popq    %r13
+	popq    %r12
+	popq    %rbx
+	ret
+
+	.size gemver, .-gemver

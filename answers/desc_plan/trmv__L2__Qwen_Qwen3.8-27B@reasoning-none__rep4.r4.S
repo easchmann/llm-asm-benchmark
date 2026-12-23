@@ -1,0 +1,129 @@
+    .text
+    .globl trmv
+    .type trmv, @function
+
+trmv:
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    movq    %rdi, %r14        /* r14 = n */
+    movq    %rsi, %rbp        /* rbp = L base */
+    movq    %rdx, %r12        /* r12 = x base */
+    movq    %rcx, %rbx        /* rbx = y base */
+
+    xorl    %r13d, %r13d      /* r13 = i (outer loop index), start at 0 */
+
+.L_outer_loop:
+    cmpq    %r14, %r13
+    jge     .L_done
+
+    /* Compute L_row = L + i * n */
+    movq    %r13, %rax
+    imulq   %r14, %rax        /* rax = i * n */
+    leaq    (%rbp, %rax, 8), %r15  /* r15 = pointer to L[i][0] */
+
+    /* Initialize vector accumulator to zero */
+    vpxor   %ymm4, %ymm4, %ymm4
+
+    /* Initialize scalar tail accumulator to zero */
+    vpxor   %xmm5, %xmm5, %xmm5
+
+    /* k = i + 1: number of elements in the dot product */
+    movq    %r13, %r11
+    incq    %r11              /* r11 = k = i + 1 */
+
+    /* x pointer reset to base for this row's dot product */
+    movq    %r12, %r12        /* r12 is x base */
+
+    /* Vector loop: process chunks of 4 doubles */
+.L_vec_loop:
+    cmpq    $4, %r11
+    jl      .L_scalar_loop
+
+    /* Load 4 doubles from L_row into ymm0 */
+    vmovupd (%r15), %ymm0
+
+    /* Load 4 doubles from x_ptr into ymm1 */
+    vmovupd (%r12), %ymm1
+
+    /* Multiply */
+    vmulpd  %ymm1, %ymm0, %ymm0
+
+    /* Accumulate into ymm4 */
+    vaddpd  %ymm0, %ymm4, %ymm4
+
+    /* Advance pointers */
+    addq    $32, %r15         /* L_row += 4 doubles */
+    addq    $32, %r12         /* x_ptr += 4 doubles */
+    subq    $4, %r11          /* k -= 4 */
+
+    jmp     .L_vec_loop
+
+.L_scalar_loop:
+    testq   %r11, %r11
+    je      .L_sum
+
+    /* Load 1 double from L_row */
+    movsd   (%r15), %xmm0
+
+    /* Load 1 double from x_ptr */
+    movsd   (%r12), %xmm1
+
+    /* Multiply */
+    mulsd   %xmm1, %xmm0      /* xmm0 = xmm0 * xmm1 */
+
+    /* Add to scalar accumulator */
+    addsd   %xmm0, %xmm5      /* xmm5 = xmm5 + xmm0 */
+
+    /* Advance pointers */
+    addq    $8, %r15
+    addq    $8, %r12
+    decq    %r11
+
+    jmp     .L_scalar_loop
+
+.L_sum:
+    /* Horizontal sum of ymm4 */
+    /* ymm4 = [a, b, c, d] where a = sum of products[0], etc.
+       We need a + b + c + d. */
+    /* Extract high 128 bits */
+    vextractf128 $1, %ymm4, %xmm6
+    /* Add low 128 bits to high: xmm4 = [a+c, b+d, a+c, b+d] */
+    vaddpd  %xmm6, %xmm4, %xmm4
+
+    /* Now xmm4 = [a+c, b+d, a+c, b+d] */
+    /* Shuffle: swap the two 64-bit halves in the low 128 bits */
+    vshufpd $1, %xmm4, %xmm6
+
+    /* Add the two 64-bit lanes: xmm4[0] = (a+c) + (b+d) = a+b+c+d */
+    vaddsd  %xmm6, %xmm4
+
+    /* Add scalar tail accumulator */
+    addsd   %xmm5, %xmm4
+
+    /* Store result to y[i] */
+    movq    %r13, %rax
+    shlq    $3, %rax
+    movsd   %xmm4, (%rbx, %rax)
+
+    /* Clean up upper halves of ymm registers to avoid AVX->SSE penalty */
+    vzeroupper
+
+    /* Next iteration */
+    incq    %r13
+    jmp     .L_outer_loop
+
+.L_done:
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    ret
+
+    .size trmv, .-trmv

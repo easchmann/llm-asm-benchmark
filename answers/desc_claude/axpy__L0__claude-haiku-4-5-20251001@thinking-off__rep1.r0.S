@@ -1,0 +1,73 @@
+.globl axpy
+
+.section .text
+axpy:
+	# rdi = n (number of elements)
+	# xmm0 = a (scalar multiplier, already in xmm0 per System V ABI)
+	# rsi = x (pointer to x array)
+	# rdx = y (pointer to y array)
+	
+	# Handle edge case where n <= 0
+	cmp $0, %rdi
+	jle .L_done
+	
+	# Check if we can use AVX2 (process 4 doubles at a time)
+	cmp $4, %rdi
+	jl .L_scalar_loop
+	
+	# Broadcast scalar a into ymm0
+	vbroadcastsd %xmm0, %ymm0
+	
+	# Calculate number of 4-element chunks
+	mov %rdi, %rax
+	shr $2, %rax          # rax = n / 4
+	
+	xor %rcx, %rcx        # rcx = loop counter
+	
+.L_avx2_loop:
+	cmp %rcx, %rax
+	jle .L_scalar_remainder
+	
+	# Load 4 elements from x (4 * 8 = 32 bytes)
+	vmovupd (%rsi, %rcx, 32), %ymm1
+	
+	# Load 4 elements from y
+	vmovupd (%rdx, %rcx, 32), %ymm2
+	
+	# Compute: ymm2 = a * ymm1 + ymm2
+	vfmadd231pd %ymm1, %ymm0, %ymm2
+	
+	# Store result back to y
+	vmovupd %ymm2, (%rdx, %rcx, 32)
+	
+	inc %rcx
+	jmp .L_avx2_loop
+	
+.L_scalar_remainder:
+	# Handle remaining elements (less than 4)
+	mov %rax, %rcx
+	shl $2, %rcx          # rcx = (n/4) * 4
+	
+.L_scalar_loop:
+	cmp %rcx, %rdi
+	jle .L_done
+	
+	# Load one double from x
+	movsd (%rsi, %rcx, 8), %xmm1
+	
+	# Load one double from y
+	movsd (%rdx, %rcx, 8), %xmm2
+	
+	# Compute: xmm2 = a * xmm1 + xmm2
+	mulsd %xmm0, %xmm1
+	addsd %xmm2, %xmm1
+	
+	# Store result back to y
+	movsd %xmm1, (%rdx, %rcx, 8)
+	
+	inc %rcx
+	jmp .L_scalar_loop
+	
+.L_done:
+	vzeroupper
+	ret
