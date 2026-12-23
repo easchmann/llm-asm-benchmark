@@ -84,33 +84,31 @@ Rates are over all requested cells (unanswered cells count as failures). first =
 | desc_viac | nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B | textbook | open-weight-7 | 480 | 480 | 99.0 | 100.0 | 99.0 | 100.0 | 0 |
 | desc_viac | zai-org/GLM-5.3-Flash | textbook | open-weight-7 | 480 | 480 | 89.0 | 99.6 | 88.8 | 99.4 | 0 |
 
-## Comparison with the paper's figure of strict pass rates (21 textbook variants)
+## Strict pass rates of the 21 textbook variants (cohort textbook-21)
 
-| variant | first (rebuilt) | first (paper) | diff | after repair (rebuilt) | after repair (paper) | diff |
-|---|---|---|---|---|---|---|
-| Claude Haiku 4.5 (no thinking) | 24.1667 | 24.1667 | -0.0000 | 63.1250 | 63.125 | +0.0000 |
-| Claude Haiku 4.5 | 53.3333 | 53.3333 | +0.0000 | 90.4167 | 90.4167 | -0.0000 |
-| Claude Haiku 5.5 | 96.2500 | 96.25 | +0.0000 | 99.7917 | 99.7917 | -0.0000 |
-| Claude Opus 5.5 | 98.3333 | 98.3333 | +0.0000 | 100.0000 | 100.0 | +0.0000 |
-| Claude Opus 5 (no thinking) | 83.1250 | 83.125 | +0.0000 | 99.3750 | 99.375 | +0.0000 |
-| Claude Opus 5 | 98.5417 | 98.5417 | -0.0000 | 100.0000 | 100.0 | +0.0000 |
-| Claude Sonnet 5.5 | 96.6667 | 96.6667 | -0.0000 | 99.1667 | 99.1667 | -0.0000 |
-| Claude Sonnet 5 (no thinking) | 61.8750 | 61.875 | +0.0000 | 96.6667 | 96.6667 | -0.0000 |
-| Claude Sonnet 5 | 90.6250 | 90.625 | +0.0000 | 100.0000 | 100.0 | +0.0000 |
-| Qwen3.8-27B | 8.5417 | 8.54167 | -0.0000 | 32.2917 | 32.2917 | -0.0000 |
-| MiMo-V2.6-Pro-RL | 65.4167 | 65.4167 | -0.0000 | 97.5000 | 97.5 | +0.0000 |
-| DeepSeek-V4-Flash | 19.5833 | 19.5833 | +0.0000 | 51.0417 | 51.0417 | -0.0000 |
-| Kimi-K3 | 87.0833 | 87.0833 | +0.0000 | 99.7917 | 99.7917 | -0.0000 |
-| Kimi-K3.1-Pro | 98.3333 | 98.3333 | +0.0000 | 100.0000 | 100.0 | +0.0000 |
-| Nemotron-3-Ultra | 20.2083 | 20.2083 | +0.0000 | 62.9167 | 62.9167 | -0.0000 |
-| GLM-5.3-Flash | 31.2500 | 31.25 | +0.0000 | 82.2917 | 82.2917 | -0.0000 |
-| Qwen3.8-27B (reasoning) | 8.3333 | 8.33333 | +0.0000 | 48.9583 | 48.9583 | +0.0000 |
-| MiMo-V2.6-Pro-RL (no reasoning) | 10.8333 | 10.8333 | +0.0000 | 65.6250 | 65.625 | +0.0000 |
-| DeepSeek-V4-Flash (reasoning) | 56.4583 | 56.4583 | +0.0000 | 95.8333 | 95.8333 | +0.0000 |
-| Nemotron-3-Ultra (no reasoning) | 3.1250 | 3.125 | +0.0000 | 12.2917 | 12.2917 | -0.0000 |
-| GLM-5.3-Flash ("no reasoning") | 63.5417 | 63.5417 | -0.0000 | 94.7917 | 94.7917 | -0.0000 |
-
-Paper variants without a match in the rebuilt data: []
+| variant | strict first % | strict after repair % |
+|---|---|---|
+| Claude Haiku 4.5 (no thinking) | 24.1667 | 63.1250 |
+| Claude Haiku 4.5 | 53.3333 | 90.4167 |
+| Claude Haiku 5.5 | 96.2500 | 99.7917 |
+| Claude Opus 5.5 | 98.3333 | 100.0000 |
+| Claude Opus 5 (no thinking) | 83.1250 | 99.3750 |
+| Claude Opus 5 | 98.5417 | 100.0000 |
+| Claude Sonnet 5.5 | 96.6667 | 99.1667 |
+| Claude Sonnet 5 (no thinking) | 61.8750 | 96.6667 |
+| Claude Sonnet 5 | 90.6250 | 100.0000 |
+| Qwen3.8-27B | 8.5417 | 32.2917 |
+| MiMo-V2.6-Pro-RL | 65.4167 | 97.5000 |
+| DeepSeek-V4-Flash | 19.5833 | 51.0417 |
+| Kimi-K3 | 87.0833 | 99.7917 |
+| Kimi-K3.1-Pro | 98.3333 | 100.0000 |
+| Nemotron-3-Ultra | 20.2083 | 62.9167 |
+| GLM-5.3-Flash | 31.2500 | 82.2917 |
+| Qwen3.8-27B (reasoning) | 8.3333 | 48.9583 |
+| MiMo-V2.6-Pro-RL (no reasoning) | 10.8333 | 65.6250 |
+| DeepSeek-V4-Flash (reasoning) | 56.4583 | 95.8333 |
+| Nemotron-3-Ultra (no reasoning) | 3.1250 | 12.2917 |
+| GLM-5.3-Flash (no reasoning) | 63.5417 | 94.7917 |
 
 ## Missing checks (final passing answers without a row in the check; counted as not ok)
 

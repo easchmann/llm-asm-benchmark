@@ -16,7 +16,7 @@ Rules
   attempt of each id; judge.jsonl the verdict). Only ids whose label source is "judge" are used, as in agreement.md.
   Raw agreement, Cohen's kappa; hand labels with no category are left out; the second figure leaves out unsure labels.
 
-usage: python3 scripts/failure_counts.py --freeze DIR --errors results/error_analysis --out DIR
+usage: python3 scripts/failure_counts.py --errors results/error_analysis --out DIR
 """
 
 import argparse

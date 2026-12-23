@@ -3,8 +3,8 @@
 # kernels and vs the Spark kernels (original Flash-X port vs the reimplementation), per model and level, for pass
 # rates and for speed; and how often the models name PolyBench / Flash-X in their reasoning or answers, and whether
 # the cells that do pass more often.
-# usage: python3 scripts/contamination.py --runs results/desc_full results/desc_claude --spark results/desc_spark
-#        [--perf results/perf] [--spark-perf results/desc_spark/perf] [--raw DIR ...] [--renamed results/desc_renamed]
+# usage: python3 scripts/contamination.py --runs freeze/results/desc_full freeze/results/desc_claude --spark freeze/results/desc_spark
+#        [--perf results/perf] [--spark-perf results/desc_spark/perf] [--raw DIR ...] [--renamed freeze/results/desc_renamed]
 # --renamed: run of the rn_* kernels (scripts/renamed_kernels.py); compared with the originals on the same model, level
 #            and repeat; its raw replies are read from <renamed>/raw
 # --raw: directories with <cell>.r<round>[.reasoning].txt (several, the same file name in two is read once)

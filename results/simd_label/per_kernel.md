@@ -1,6 +1,6 @@
 # Share of passing programs that are vectorised, per kernel
 
-Programs = final programs of the 21 variants that are strict-correct (strict_ok); share = dynamic packed share >= 0.5. Five strongest = first five rows of tab:pass: Claude Opus 5, Claude Opus 5.5, Kimi-K3.1-Pro, Claude Sonnet 5.5, Claude Haiku 5.5. static = packed arithmetic anywhere in the object file.
+Programs = final programs of the 21 variants that are strict-correct (strict_ok); share = dynamic packed share >= 0.5. Five strongest: Claude Opus 5, Claude Opus 5.5, Kimi-K3.1-Pro, Claude Sonnet 5.5, Claude Haiku 5.5. static = packed arithmetic anywhere in the object file.
 
 | kernel | programs (all) | vectorised % (all) | static % (all) | programs (five) | vectorised % (five) | static % (five) | median share (all) |
 |---|---|---|---|---|---|---|---|

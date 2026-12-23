@@ -140,7 +140,7 @@ def main():
     kernels = sorted({r["kernel"] for r in rows})
     lines = ["# Share of passing programs that are vectorised, per kernel\n",
              "Programs = final programs of the 21 variants that are strict-correct (strict_ok); share = dynamic packed share >= 0.5. "
-             f"Five strongest = the five variants with the highest strict pass rate: {', '.join(STRONGEST)}. static = packed arithmetic anywhere in the object file.\n",
+             f"Five strongest: {', '.join(STRONGEST)}. static = packed arithmetic anywhere in the object file.\n",
              "| kernel | programs (all) | vectorised % (all) | static % (all) | programs (five) | vectorised % (five) | static % (five) | median share (all) |",
              "|---|---|---|---|---|---|---|---|"]
     for k in kernels:

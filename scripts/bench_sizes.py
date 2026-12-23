@@ -33,7 +33,7 @@ Rules
   an interrupted run resumes.
 - A cell counts as correct at the benchmark sizes if status is ok at both sizes.
 
-usage: python3 scripts/bench_sizes.py --freeze DIR --codes DIR --out DIR [--jobs 8] [--long-seconds 3600]
+usage: python3 scripts/bench_sizes.py --out DIR [--jobs 8] [--long-seconds 3600]
           [--skip-long KERNEL...] [--sizes-file NAME]   (--skip-long leaves those kernels' timeouts as timeout and
           writes NAME, for a provisional result while the slow runs of those kernels are still going)
 """

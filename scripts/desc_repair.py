@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # what the repair rounds did: pass rate by round, trajectory classes, stage transitions, repair cost
-# usage: python3 scripts/desc_repair.py results/desc_full [--by model|level|kernel|category]
+# usage: python3 scripts/desc_repair.py freeze/results/desc_full [--by model|level|kernel|category]
 
 import argparse
 import collections

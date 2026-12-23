@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # compare two description->asm runs on the cells both answered (same model, kernel, level, repeat):
 # pass rates with B - A and a 95% CI (bootstrap over kernels), first-try failure mix, cost and time, plans
-# usage: python3 scripts/desc_compare.py results/desc_full results/desc_plan
+# usage: python3 scripts/desc_compare.py freeze/results/desc_full freeze/results/desc_plan
 
 import collections
 import os

@@ -11,7 +11,7 @@ Summary numbers: cells with several attempts per run; cells where the first answ
 kept attempt's round 0 passes ("up") and the reverse ("down"); first-try rate of each variant with the kept attempt and
 with the first answered attempt ("first answer counted instead").
 
-usage: python3 scripts/rerun_cells.py --freeze DIR --out DIR
+usage: python3 scripts/rerun_cells.py --out DIR
 """
 
 import argparse

@@ -35,7 +35,7 @@ Fields
 summary.md gives, per variant, the strict first-try and after-repair rates over the requested cells, and the rates of
 the 21 textbook variants compared on the same kernels (cohort textbook-21).
 
-usage: python3 scripts/strict_endpoint.py --freeze DIR --sizes sizes.jsonl --poison recheck.jsonl
+usage: python3 scripts/strict_endpoint.py --sizes sizes.jsonl --poison recheck.jsonl
           --heldout heldout.csv --cpp cpp_recheck.jsonl --out DIR
 """
 

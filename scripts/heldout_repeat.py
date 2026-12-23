@@ -8,7 +8,7 @@ sandbox, 15 s wall limit per run), --jobs at a time. Output: heldout_repeat.csv 
 verdict, the verdict of each repetition and the stage of every configuration that failed in any repetition;
 changed.csv lists the answers whose verdict differs from the cached one in at least one repetition.
 
-usage: python3 scripts/heldout_repeat.py --endpoint strict_endpoint.jsonl --heldout heldout.csv --codes DIR
+usage: python3 scripts/heldout_repeat.py --endpoint strict_endpoint.jsonl --heldout heldout.csv
           --out DIR [--times 3] [--jobs 4] [--nan-only]
 """
 import argparse

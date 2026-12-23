@@ -45,7 +45,7 @@ gcc -O2 reference object identical to the main runs' in 37 of 37 kernels.
 
 50 programs, 100 (program, size) pairs re-timed.
 
-raw = time now / time in the main run; ref = gcc -O2 now / gcc -O2 in the main run's session; normalised = raw / ref (speed over gcc -O2 now vs then, the quantity the paper combines).
+raw = time now / time in the main run; ref = gcc -O2 now / gcc -O2 in the main run's session; normalised = raw / ref (speed over gcc -O2 now vs then, the quantity the speed results combine).
 
 | group | pairs | median raw | median abs. dev. raw | median ref | median abs. dev. normalised | max abs. dev. normalised | normalised outside 5% |
 |---|---|---|---|---|---|---|---|

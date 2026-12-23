@@ -142,6 +142,8 @@ instruction factor = compiler instructions / LLM instructions; IPC factor = LLM 
 | gcc -O3 | Kimi-K3 (best) | large | 8 | 5.07 | 4.33 | 1.18 | 0.0379 | 0.35 | 0.812 | 0.966 | 0.803 |
 | gcc -O3 | Kimi-K3.1-Pro (best) | small | 8 | 6.92 | 5.04 | 1.38 | 0.234 | 0.965 | 0.496 | 0.548 | 0.279 |
 | gcc -O3 | Kimi-K3.1-Pro (best) | large | 8 | 4.93 | 5.01 | 0.982 | 0.0414 | 0.395 | 0.955 | 0.982 | 0.811 |
+| gcc -O3 | MiMo-V2.6-Pro-RL (best) | small | 0 | - | - | - | - | - | - | - | - |
+| gcc -O3 | MiMo-V2.6-Pro-RL (best) | large | 0 | - | - | - | - | - | - | - | - |
 | gcc -O3 | Claude Opus 5 (median) | small | 8 | 7.1 | 5.32 | 1.33 | 0.133 | 0.783 | 0.496 | 0.555 | 0.293 |
 | gcc -O3 | Claude Opus 5 (median) | large | 8 | 5.51 | 5.38 | 1.02 | 0.0355 | 0.324 | 0.666 | 0.951 | 0.756 |
 | gcc -O3 | Claude Opus 5.5 (median) | small | 8 | 4.39 | 2.97 | 1.49 | 0.178 | 0.912 | 0.614 | 0.614 | 0.375 |
@@ -150,6 +152,8 @@ instruction factor = compiler instructions / LLM instructions; IPC factor = LLM 
 | gcc -O3 | Kimi-K3 (median) | large | 8 | 3.84 | 2.57 | 1.49 | 0.169 | 0.327 | 0.937 | 0.973 | 0.734 |
 | gcc -O3 | Kimi-K3.1-Pro (median) | small | 8 | 4.25 | 2.47 | 1.73 | 0.12 | 0.912 | 0.602 | 0.617 | 0.365 |
 | gcc -O3 | Kimi-K3.1-Pro (median) | large | 8 | 3.82 | 2.45 | 1.56 | 0.17 | 0.327 | 0.936 | 0.978 | 0.741 |
+| gcc -O3 | MiMo-V2.6-Pro-RL (median) | small | 0 | - | - | - | - | - | - | - | - |
+| gcc -O3 | MiMo-V2.6-Pro-RL (median) | large | 0 | - | - | - | - | - | - | - | - |
 | clang -O3 | Claude Opus 5 (best) | small | 8 | 10.5 | 5.81 | 1.78 | 0.0709 | 0.386 | 0.338 | 0.395 | 0.185 |
 | clang -O3 | Claude Opus 5 (best) | large | 8 | 10.1 | 5.96 | 1.7 | 0.0484 | 0.19 | 0.212 | 0.957 | 0.723 |
 | clang -O3 | Claude Opus 5.5 (best) | small | 8 | 6.05 | 2.84 | 2.11 | 0.0969 | 0.879 | 0.41 | 0.513 | 0.242 |
@@ -158,6 +162,8 @@ instruction factor = compiler instructions / LLM instructions; IPC factor = LLM 
 | clang -O3 | Kimi-K3 (best) | large | 8 | 5.82 | 4.12 | 1.41 | 0.0611 | 0.349 | 0.797 | 0.937 | 0.804 |
 | clang -O3 | Kimi-K3.1-Pro (best) | small | 8 | 7.73 | 4.62 | 1.65 | 0.192 | 0.932 | 0.416 | 0.5 | 0.234 |
 | clang -O3 | Kimi-K3.1-Pro (best) | large | 8 | 5.66 | 4.77 | 1.18 | 0.0667 | 0.393 | 0.937 | 0.953 | 0.812 |
+| clang -O3 | MiMo-V2.6-Pro-RL (best) | small | 0 | - | - | - | - | - | - | - | - |
+| clang -O3 | MiMo-V2.6-Pro-RL (best) | large | 0 | - | - | - | - | - | - | - | - |
 | clang -O3 | Claude Opus 5 (median) | small | 8 | 7.93 | 4.87 | 1.6 | 0.109 | 0.756 | 0.415 | 0.506 | 0.246 |
 | clang -O3 | Claude Opus 5 (median) | large | 8 | 6.32 | 5.12 | 1.23 | 0.0573 | 0.323 | 0.653 | 0.923 | 0.757 |
 | clang -O3 | Claude Opus 5.5 (median) | small | 8 | 4.9 | 2.72 | 1.79 | 0.146 | 0.88 | 0.514 | 0.561 | 0.315 |
@@ -166,6 +172,8 @@ instruction factor = compiler instructions / LLM instructions; IPC factor = LLM 
 | clang -O3 | Kimi-K3 (median) | large | 8 | 4.41 | 2.45 | 1.8 | 0.273 | 0.326 | 0.919 | 0.945 | 0.735 |
 | clang -O3 | Kimi-K3.1-Pro (median) | small | 8 | 4.75 | 2.26 | 2.08 | 0.0983 | 0.88 | 0.504 | 0.563 | 0.307 |
 | clang -O3 | Kimi-K3.1-Pro (median) | large | 8 | 4.38 | 2.33 | 1.88 | 0.273 | 0.325 | 0.919 | 0.949 | 0.742 |
+| clang -O3 | MiMo-V2.6-Pro-RL (median) | small | 0 | - | - | - | - | - | - | - | - |
+| clang -O3 | MiMo-V2.6-Pro-RL (median) | large | 0 | - | - | - | - | - | - | - | - |
 
 ## BLAS-3 at the large size: misses per flop and bandwidth, LLM vs OpenBLAS
 
@@ -236,4 +244,6 @@ Geomean over the BLAS-3 kernels, LLM / OpenBLAS (> 1: more than OpenBLAS; speed 
 | Kimi-K3 | median | 5 | 0.246 | 4.41 | 1.08 | 5.19 | 10 | 0.77 | 0.939 |
 | Kimi-K3.1-Pro | best | 5 | 0.364 | 1.65 | 0.595 | 7.01 | 10.3 | 0.781 | 1.1 |
 | Kimi-K3.1-Pro | median | 5 | 0.246 | 4.51 | 1.11 | 5.18 | 9.99 | 0.775 | 0.952 |
+| MiMo-V2.6-Pro-RL | best | 0 | - | - | - | - | - | - | - |
+| MiMo-V2.6-Pro-RL | median | 0 | - | - | - | - | - | - | - |
 

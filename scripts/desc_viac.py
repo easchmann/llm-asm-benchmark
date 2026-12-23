@@ -2,7 +2,7 @@
 # the "via C" baseline next to the assembly run: C-only failure stages, compiler errors, per-kernel pass rates,
 # what still fails, and an offline re-score of answers whose code block was never closed
 # (the extractor then found no block and handed the opening ``` line to the assembler or compiler)
-# usage: python3 scripts/desc_viac.py results/desc_full results/desc_viac
+# usage: python3 scripts/desc_viac.py freeze/results/desc_full freeze/results/desc_viac
 # the re-score reads results/<run>/raw and rebuilds and tests the answers; it makes no API calls
 
 import collections

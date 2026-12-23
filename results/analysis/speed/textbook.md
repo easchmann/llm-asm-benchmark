@@ -581,116 +581,6 @@ Ratios > 1 mean the LLM asm is faster. Kernels where both sides have timed code.
 | claude-sonnet-5@thinking-on (desc_claude) | small | - | 2.93x [2.01, 4.35] | 1.36x [0.97, 1.94] | 1.20x [0.87, 1.71] | 1.57x [1.09, 2.24] |
 | claude-sonnet-5@thinking-on (desc_claude) | large | - | 2.53x [1.80, 3.67] | 1.46x [1.09, 2.02] | 1.40x [1.04, 1.96] | 1.66x [1.23, 2.26] |
 
-## Library baselines: speedup over gcc-O2-v3
-
-The kernel computed by an expert library through kernels/desc/common/blas_shim.c (openblas: OpenBLAS serial build, CBLAS row-major, its LAPACK for cholesky and lu) or kernels/desc/common/fftw_shim.c (fftw: FFTW 3, plan made outside the timed calls); kernels that are several BLAS operations call them in the order of ref.c.
-Measured in a separate session; the ratios below go through gcc-O2-v3 of each session, which differs between the sessions by median +0.01%, max |dev| 7.96% (30 kernel sizes).
-
-**small**
-
-| kernel | gcc-O2-v3 | openblas | fftw |
-|---|---|---|---|
-| 2mm | 0.466 ms | 13.36x | - |
-| 3mm | 0.703 ms | 13.10x | - |
-| atax | 20.9 us | 6.72x | - |
-| axpy | 3.26 us | 2.07x | - |
-| bicg | 52 us | 16.55x | - |
-| cholesky | 95.6 us | 3.72x | - |
-| dot | 7.44 us | 5.92x | - |
-| fft | 75 us | - | 6.23x |
-| gemm | 0.479 ms | 11.29x | - |
-| gemver | 37.8 us | 4.51x | - |
-| gesummv | 29.9 us | 15.83x | - |
-| lu | 0.165 ms | 2.62x | - |
-| mvt | 23.6 us | 8.32x | - |
-| nrm2 | 14.9 us | 1.50x | - |
-| scal | 5.61 us | 3.69x | - |
-| syrk | 0.192 ms | 7.29x | - |
-| trmm | 0.388 ms | 9.62x | - |
-| trmv | 8.93 us | 2.83x | - |
-
-**large**
-
-| kernel | gcc-O2-v3 | openblas | fftw |
-|---|---|---|---|
-| 2mm | 1.07e+03 ms | 21.57x | - |
-| 3mm | 1.12e+03 ms | 21.50x | - |
-| atax | 23.9 ms | 2.16x | - |
-| axpy | 12.9 ms | 1.13x | - |
-| bicg | 64.7 ms | 5.86x | - |
-| cholesky | 154 ms | 14.96x | - |
-| dot | 16.7 ms | 1.37x | - |
-| fft | 95.2 ms | - | 6.24x |
-| gemm | 490 ms | 11.31x | - |
-| gemver | 61.6 ms | 2.48x | - |
-| gesummv | 36.5 ms | 6.15x | - |
-| lu | 184 ms | 8.67x | - |
-| mvt | 43.9 ms | 4.18x | - |
-| nrm2 | 31.9 ms | 1.45x | - |
-| scal | 22 ms | 1.52x | - |
-| syrk | 505 ms | 13.09x | - |
-| trmm | 1.13e+03 ms | 25.01x | - |
-| trmv | 8.71 ms | 2.91x | - |
-
-## LLM asm vs the libraries: geomean of per-kernel ratios [95% CI]
-
-Ratios > 1 mean the LLM asm is faster than the library. Kernels with a library baseline.
-
-| asm model (run) | size | vs openblas | kernels |
-|---|---|---|---|
-| DeepSeek-V4-Flash (desc_full) | small | 0.18x [0.11, 0.35] | 15 |
-| DeepSeek-V4-Flash (desc_full) | large | 0.24x [0.13, 0.46] | 15 |
-| DeepSeek-V4-Flash (desc_thinking) | small | 0.18x [0.10, 0.32] | 15 |
-| DeepSeek-V4-Flash (desc_thinking) | large | 0.23x [0.12, 0.43] | 15 |
-| DeepSeek-V4-Flash@reasoning-medium (desc_thinking) | small | 0.32x [0.20, 0.54] | 15 |
-| DeepSeek-V4-Flash@reasoning-medium (desc_thinking) | large | 0.46x [0.27, 0.76] | 15 |
-| GLM-5.3-Flash (desc_full) | small | 0.55x [0.41, 0.75] | 15 |
-| GLM-5.3-Flash (desc_full) | large | 0.54x [0.37, 0.78] | 15 |
-| GLM-5.3-Flash (desc_thinking) | small | 0.44x [0.26, 0.72] | 15 |
-| GLM-5.3-Flash (desc_thinking) | large | 0.55x [0.37, 0.80] | 15 |
-| GLM-5.3-Flash@reasoning-none (desc_thinking) | small | 0.82x [0.62, 1.13] | 15 |
-| GLM-5.3-Flash@reasoning-none (desc_thinking) | large | 0.66x [0.49, 0.87] | 15 |
-| Kimi-K3 (desc_full) | small | 0.74x [0.56, 1.02] | 15 |
-| Kimi-K3 (desc_full) | large | 0.63x [0.44, 0.88] | 15 |
-| Kimi-K3.1-Pro (desc_full) | small | 0.71x [0.53, 0.98] | 15 |
-| Kimi-K3.1-Pro (desc_full) | large | 0.61x [0.43, 0.86] | 15 |
-| MiMo-V2.6-Pro-RL (desc_full) | small | 0.82x [0.65, 1.07] | 15 |
-| MiMo-V2.6-Pro-RL (desc_full) | large | 0.65x [0.49, 0.86] | 15 |
-| MiMo-V2.6-Pro-RL (desc_thinking) | small | 0.90x [0.67, 1.30] | 15 |
-| MiMo-V2.6-Pro-RL (desc_thinking) | large | 0.68x [0.50, 0.91] | 15 |
-| MiMo-V2.6-Pro-RL@reasoning-none (desc_thinking) | small | 0.34x [0.22, 0.55] | 15 |
-| MiMo-V2.6-Pro-RL@reasoning-none (desc_thinking) | large | 0.41x [0.25, 0.66] | 15 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_full) | small | 0.53x [0.36, 0.84] | 15 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_full) | large | 0.55x [0.36, 0.82] | 15 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_thinking) | small | 0.58x [0.37, 0.96] | 14 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_thinking) | large | 0.56x [0.34, 0.87] | 14 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none (desc_thinking) | small | 0.31x [0.06, 1.03] | 9 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none (desc_thinking) | large | 0.65x [0.34, 1.06] | 8 |
-| Qwen3.8-27B@reasoning-low (desc_thinking) | small | 0.21x [0.13, 0.37] | 15 |
-| Qwen3.8-27B@reasoning-low (desc_thinking) | large | 0.33x [0.20, 0.57] | 15 |
-| Qwen3.8-27B@reasoning-none (desc_full) | small | 0.17x [0.10, 0.26] | 14 |
-| Qwen3.8-27B@reasoning-none (desc_full) | large | 0.25x [0.13, 0.45] | 14 |
-| Qwen3.8-27B@reasoning-none (desc_thinking) | small | 0.19x [0.12, 0.29] | 13 |
-| Qwen3.8-27B@reasoning-none (desc_thinking) | large | 0.28x [0.14, 0.50] | 13 |
-| claude-haiku-4-5-20251001@thinking-off (desc_claude) | small | 0.19x [0.11, 0.33] | 15 |
-| claude-haiku-4-5-20251001@thinking-off (desc_claude) | large | 0.22x [0.12, 0.42] | 15 |
-| claude-haiku-4-5-20251001@thinking-on (desc_claude) | small | 0.17x [0.10, 0.32] | 15 |
-| claude-haiku-4-5-20251001@thinking-on (desc_claude) | large | 0.23x [0.12, 0.44] | 15 |
-| claude-haiku-5-5@thinking-on (desc_claude) | small | 0.38x [0.25, 0.58] | 15 |
-| claude-haiku-5-5@thinking-on (desc_claude) | large | 0.40x [0.24, 0.65] | 15 |
-| claude-opus-5-5@thinking-on (desc_claude) | small | 0.84x [0.58, 1.27] | 15 |
-| claude-opus-5-5@thinking-on (desc_claude) | large | 0.66x [0.45, 0.94] | 15 |
-| claude-opus-5@thinking-off (desc_claude) | small | 0.95x [0.70, 1.39] | 15 |
-| claude-opus-5@thinking-off (desc_claude) | large | 0.71x [0.52, 0.95] | 15 |
-| claude-opus-5@thinking-on (desc_claude) | small | 1.08x [0.86, 1.44] | 15 |
-| claude-opus-5@thinking-on (desc_claude) | large | 0.77x [0.59, 0.99] | 15 |
-| claude-sonnet-5-5@thinking-on (desc_claude) | small | 0.46x [0.29, 0.74] | 15 |
-| claude-sonnet-5-5@thinking-on (desc_claude) | large | 0.44x [0.26, 0.72] | 15 |
-| claude-sonnet-5@thinking-off (desc_claude) | small | 0.36x [0.23, 0.60] | 15 |
-| claude-sonnet-5@thinking-off (desc_claude) | large | 0.46x [0.27, 0.78] | 15 |
-| claude-sonnet-5@thinking-on (desc_claude) | small | 0.37x [0.23, 0.60] | 15 |
-| claude-sonnet-5@thinking-on (desc_claude) | large | 0.43x [0.24, 0.72] | 15 |
-
 ## Reasoning on vs off: speed of cells where both pass (on / off) and pass-and-within-2x
 
 | off | on | size | matched cells | both pass and timed | speed on / off [95% CI] | pass & within 2x, off | pass & within 2x, on | on - off [95% CI] |
@@ -843,48 +733,48 @@ packed share = packed / (packed + scalar) vector arithmetic instructions (add, m
 
 | model (run) | programs | use ymm | use FMA | mean packed share | vectorised (any packed arithmetic) | small: vectorised | small: scalar only | large: vectorised | large: scalar only |
 |---|---|---|---|---|---|---|---|---|---|
-| DeepSeek-V4-Flash (desc_full) | 249 | 39% | 8% | 0.18 | 35% | 1.33x [0.84, 2.02] | 0.89x [0.72, 1.16] | 1.40x [1.04, 1.91] | 0.92x [0.77, 1.13] |
-| DeepSeek-V4-Flash (desc_thinking) | 264 | 38% | 6% | 0.16 | 31% | 0.85x [0.40, 1.61] | 0.82x [0.67, 1.01] | 1.11x [0.60, 1.76] | 0.86x [0.74, 1.00] |
-| DeepSeek-V4-Flash (desc_viac) | 474 | 0% | 32% | 0.00 | 0% | - | 1.10x [1.00, 1.26] | - | 1.05x [0.97, 1.17] |
-| DeepSeek-V4-Flash@reasoning-medium (desc_thinking) | 464 | 60% | 2% | 0.35 | 65% | 1.68x [1.05, 2.56] | 1.14x [0.89, 1.53] | 1.90x [1.35, 2.64] | 1.16x [0.92, 1.51] |
-| GLM-5.3-Flash (desc_full) | 402 | 78% | 5% | 0.47 | 80% | 2.90x [2.07, 4.04] | 1.27x [0.95, 1.85] | 2.22x [1.70, 2.94] | 1.22x [0.92, 1.73] |
-| GLM-5.3-Flash (desc_thinking) | 86 | 72% | 3% | 0.44 | 74% | 2.72x [1.92, 3.86] | 1.31x [0.90, 2.06] | 2.44x [1.84, 3.27] | 1.34x [0.95, 2.09] |
-| GLM-5.3-Flash (desc_viac) | 478 | 3% | 48% | 0.01 | 4% | 1.84x [0.94, 3.75] | 1.26x [1.09, 1.53] | 1.38x [0.70, 3.14] | 1.27x [1.08, 1.53] |
-| GLM-5.3-Flash@reasoning-none (desc_thinking) | 457 | 85% | 2% | 0.59 | 86% | 3.78x [2.76, 5.21] | 1.68x [1.13, 2.68] | 2.50x [1.86, 3.38] | 1.47x [1.02, 2.38] |
-| Kimi-K3 (desc_full) | 479 | 80% | 2% | 0.49 | 80% | 3.81x [2.86, 5.19] | 1.23x [0.82, 2.02] | 2.42x [1.89, 3.15] | 1.28x [0.89, 2.09] |
-| Kimi-K3 (desc_viac) | 480 | 3% | 49% | 0.01 | 5% | 4.19x [2.08, 7.54] | 1.28x [1.09, 1.57] | 3.07x [1.46, 6.55] | 1.29x [1.09, 1.56] |
-| Kimi-K3.1-Pro (desc_full) | 480 | 73% | 0% | 0.42 | 73% | 4.47x [3.42, 5.94] | 0.98x [0.73, 1.44] | 2.74x [2.08, 3.66] | 1.09x [0.82, 1.55] |
-| Kimi-K3.1-Pro (desc_viac) | 480 | 1% | 49% | 0.01 | 3% | 1.18x [0.58, 2.37] | 1.27x [1.10, 1.52] | 1.36x [0.57, 3.22] | 1.29x [1.10, 1.53] |
-| MiMo-V2.6-Pro-RL (desc_full) | 470 | 85% | 1% | 0.60 | 85% | 4.16x [3.04, 5.69] | 1.83x [1.11, 3.24] | 2.60x [1.96, 3.45] | 1.62x [1.03, 2.99] |
-| MiMo-V2.6-Pro-RL (desc_thinking) | 96 | 88% | 2% | 0.64 | 90% | 4.29x [3.09, 5.85] | 1.29x [0.84, 2.10] | 2.67x [2.01, 3.56] | 0.95x [0.81, 1.13] |
-| MiMo-V2.6-Pro-RL (desc_viac) | 480 | 19% | 54% | 0.07 | 21% | 2.50x [1.73, 3.52] | 1.36x [1.14, 1.73] | 2.00x [1.40, 2.89] | 1.37x [1.14, 1.74] |
-| MiMo-V2.6-Pro-RL@reasoning-none (desc_thinking) | 327 | 63% | 9% | 0.34 | 62% | 2.16x [1.55, 3.02] | 0.99x [0.75, 1.32] | 2.00x [1.56, 2.63] | 0.97x [0.75, 1.27] |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_full) | 307 | 82% | 11% | 0.48 | 81% | 2.94x [2.16, 3.90] | 1.18x [0.70, 2.38] | 2.24x [1.74, 2.82] | 1.15x [0.69, 2.28] |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_thinking) | 65 | 78% | 11% | 0.44 | 78% | 3.15x [2.19, 4.31] | 1.82x [1.01, 3.69] | 2.04x [1.56, 2.66] | 1.47x [0.96, 3.13] |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_viac) | 480 | 0% | 38% | 0.00 | 2% | 0.77x [0.59, 1.00] | 1.14x [1.04, 1.27] | 0.76x [0.57, 1.01] | 1.11x [1.03, 1.22] |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none (desc_thinking) | 65 | 68% | 9% | 0.33 | 62% | 2.54x [1.42, 4.20] | 0.81x [0.20, 2.16] | 1.50x [1.07, 2.12] | 1.28x [0.97, 1.78] |
-| Qwen3.8-27B@reasoning-low (desc_thinking) | 244 | 43% | 0% | 0.24 | 48% | 1.30x [0.84, 1.97] | 1.07x [0.85, 1.40] | 1.81x [1.29, 2.50] | 1.07x [0.88, 1.36] |
-| Qwen3.8-27B@reasoning-none (desc_full) | 163 | 7% | 0% | 0.09 | 15% | 0.79x [0.32, 1.67] | 0.97x [0.79, 1.26] | 0.85x [0.60, 1.19] | 1.01x [0.86, 1.24] |
-| Qwen3.8-27B@reasoning-none (desc_thinking) | 148 | 7% | 0% | 0.07 | 11% | 1.82x [1.02, 3.29] | 0.93x [0.72, 1.24] | 1.25x [0.84, 2.00] | 0.98x [0.80, 1.24] |
-| Qwen3.8-27B@reasoning-none (desc_viac) | 477 | 1% | 31% | 0.00 | 0% | 0.04x [0.04, 0.04] | 1.00x [0.82, 1.20] | 0.05x [0.05, 0.05] | 0.97x [0.81, 1.13] |
-| claude-haiku-4-5-20251001@thinking-off (desc_claude) | 317 | 19% | 2% | 0.08 | 18% | 1.96x [1.01, 3.26] | 0.91x [0.71, 1.19] | 1.32x [1.17, 1.48] | 0.89x [0.73, 1.08] |
-| claude-haiku-4-5-20251001@thinking-on (desc_claude) | 439 | 19% | 2% | 0.10 | 21% | 0.91x [0.43, 1.82] | 0.92x [0.71, 1.21] | 1.32x [1.03, 1.68] | 0.92x [0.73, 1.15] |
-| claude-haiku-5-5@thinking-on (desc_claude) | 479 | 26% | 0% | 0.35 | 62% | 2.95x [2.35, 3.78] | 1.16x [0.88, 1.66] | 2.05x [1.67, 2.55] | 1.15x [0.90, 1.62] |
-| claude-opus-5-5@thinking-on (desc_claude) | 480 | 83% | 0% | 0.48 | 80% | 4.12x [2.97, 5.77] | 1.55x [0.90, 3.31] | 2.52x [1.91, 3.37] | 1.38x [0.92, 2.73] |
-| claude-opus-5@thinking-off (desc_claude) | 477 | 89% | 15% | 0.64 | 89% | 4.37x [3.08, 6.27] | 1.88x [0.98, 4.33] | 2.66x [1.94, 3.71] | 1.63x [1.02, 3.94] |
-| claude-opus-5@thinking-on (desc_claude) | 480 | 92% | 1% | 0.73 | 94% | 4.93x [3.48, 7.04] | 2.29x [1.01, 5.43] | 2.89x [2.06, 4.10] | 1.91x [1.04, 4.50] |
-| claude-sonnet-5-5@thinking-on (desc_claude) | 476 | 45% | 0% | 0.33 | 56% | 4.08x [3.14, 5.42] | 1.24x [0.92, 1.74] | 2.46x [1.89, 3.24] | 1.29x [0.95, 1.80] |
-| claude-sonnet-5@thinking-off (desc_claude) | 466 | 67% | 24% | 0.36 | 68% | 2.21x [1.57, 2.99] | 1.18x [0.85, 1.82] | 2.19x [1.69, 2.87] | 1.23x [0.95, 1.76] |
-| claude-sonnet-5@thinking-on (desc_claude) | 480 | 51% | 2% | 0.28 | 51% | 2.98x [2.20, 4.04] | 1.11x [0.83, 1.60] | 2.48x [1.92, 3.22] | 1.17x [0.89, 1.64] |
+| DeepSeek-V4-Flash (desc_full) | 249 | 0% | 0% | 0.00 | 0% | - | 1.10x [0.86, 1.44] | - | 1.05x [0.89, 1.28] |
+| DeepSeek-V4-Flash (desc_thinking) | 264 | 0% | 0% | 0.00 | 0% | - | 1.03x [0.81, 1.35] | - | 0.99x [0.84, 1.14] |
+| DeepSeek-V4-Flash (desc_viac) | 474 | 0% | 0% | 0.00 | 0% | - | 1.10x [1.00, 1.26] | - | 1.05x [0.97, 1.17] |
+| DeepSeek-V4-Flash@reasoning-medium (desc_thinking) | 464 | 0% | 0% | 0.00 | 0% | - | 1.64x [1.19, 2.26] | - | 1.68x [1.28, 2.21] |
+| GLM-5.3-Flash (desc_full) | 402 | 0% | 0% | 0.00 | 0% | - | 2.69x [2.01, 3.63] | - | 2.08x [1.60, 2.75] |
+| GLM-5.3-Flash (desc_thinking) | 86 | 0% | 0% | 0.00 | 0% | - | 2.28x [1.67, 3.10] | - | 2.08x [1.61, 2.74] |
+| GLM-5.3-Flash (desc_viac) | 478 | 0% | 0% | 0.00 | 0% | - | 1.29x [1.11, 1.56] | - | 1.27x [1.07, 1.54] |
+| GLM-5.3-Flash@reasoning-none (desc_thinking) | 457 | 0% | 0% | 0.00 | 0% | - | 3.70x [2.74, 5.00] | - | 2.41x [1.80, 3.25] |
+| Kimi-K3 (desc_full) | 479 | 0% | 0% | 0.00 | 0% | - | 3.46x [2.56, 4.76] | - | 2.36x [1.78, 3.15] |
+| Kimi-K3 (desc_viac) | 480 | 0% | 0% | 0.00 | 0% | - | 1.32x [1.11, 1.62] | - | 1.31x [1.10, 1.60] |
+| Kimi-K3.1-Pro (desc_full) | 480 | 0% | 0% | 0.00 | 0% | - | 3.23x [2.39, 4.50] | - | 2.24x [1.68, 3.03] |
+| Kimi-K3.1-Pro (desc_viac) | 480 | 0% | 0% | 0.00 | 0% | - | 1.27x [1.10, 1.52] | - | 1.29x [1.11, 1.53] |
+| MiMo-V2.6-Pro-RL (desc_full) | 470 | 0% | 0% | 0.00 | 0% | - | 3.79x [2.83, 5.16] | - | 2.42x [1.81, 3.27] |
+| MiMo-V2.6-Pro-RL (desc_thinking) | 96 | 0% | 0% | 0.00 | 0% | - | 3.95x [2.90, 5.38] | - | 2.45x [1.81, 3.29] |
+| MiMo-V2.6-Pro-RL (desc_viac) | 480 | 0% | 0% | 0.00 | 0% | - | 1.57x [1.28, 2.01] | - | 1.50x [1.20, 1.93] |
+| MiMo-V2.6-Pro-RL@reasoning-none (desc_thinking) | 327 | 0% | 0% | 0.00 | 0% | - | 1.68x [1.24, 2.28] | - | 1.51x [1.19, 1.99] |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_full) | 307 | 0% | 0% | 0.00 | 0% | - | 2.65x [1.98, 3.53] | - | 2.09x [1.64, 2.69] |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_thinking) | 65 | 0% | 0% | 0.00 | 0% | - | 3.00x [2.21, 4.08] | - | 2.01x [1.58, 2.68] |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_viac) | 480 | 0% | 0% | 0.00 | 0% | - | 1.13x [1.03, 1.26] | - | 1.10x [1.01, 1.21] |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none (desc_thinking) | 65 | 0% | 0% | 0.00 | 0% | - | 1.67x [0.75, 3.20] | - | 1.49x [1.18, 1.97] |
+| Qwen3.8-27B@reasoning-low (desc_thinking) | 244 | 0% | 0% | 0.00 | 0% | - | 1.32x [0.98, 1.80] | - | 1.48x [1.15, 1.98] |
+| Qwen3.8-27B@reasoning-none (desc_full) | 163 | 0% | 0% | 0.00 | 0% | - | 1.00x [0.79, 1.32] | - | 1.02x [0.86, 1.26] |
+| Qwen3.8-27B@reasoning-none (desc_thinking) | 148 | 0% | 0% | 0.00 | 0% | - | 0.99x [0.76, 1.31] | - | 0.99x [0.81, 1.25] |
+| Qwen3.8-27B@reasoning-none (desc_viac) | 477 | 0% | 0% | 0.00 | 0% | - | 1.00x [0.82, 1.20] | - | 0.97x [0.80, 1.13] |
+| claude-haiku-4-5-20251001@thinking-off (desc_claude) | 317 | 0% | 0% | 0.00 | 0% | - | 1.02x [0.78, 1.38] | - | 0.92x [0.76, 1.12] |
+| claude-haiku-4-5-20251001@thinking-on (desc_claude) | 439 | 0% | 0% | 0.00 | 0% | - | 0.99x [0.76, 1.30] | - | 0.98x [0.81, 1.18] |
+| claude-haiku-5-5@thinking-on (desc_claude) | 479 | 0% | 0% | 0.00 | 0% | - | 2.20x [1.70, 2.90] | - | 1.73x [1.39, 2.27] |
+| claude-opus-5-5@thinking-on (desc_claude) | 480 | 0% | 0% | 0.00 | 0% | - | 4.00x [2.95, 5.45] | - | 2.47x [1.86, 3.32] |
+| claude-opus-5@thinking-off (desc_claude) | 477 | 0% | 0% | 0.00 | 0% | - | 4.24x [3.04, 5.92] | - | 2.55x [1.86, 3.51] |
+| claude-opus-5@thinking-on (desc_claude) | 480 | 0% | 0% | 0.00 | 0% | - | 4.94x [3.53, 7.00] | - | 2.86x [2.04, 4.05] |
+| claude-sonnet-5-5@thinking-on (desc_claude) | 476 | 0% | 0% | 0.00 | 0% | - | 2.29x [1.71, 3.14] | - | 1.73x [1.39, 2.20] |
+| claude-sonnet-5@thinking-off (desc_claude) | 466 | 0% | 0% | 0.00 | 0% | - | 1.96x [1.45, 2.68] | - | 1.83x [1.46, 2.38] |
+| claude-sonnet-5@thinking-on (desc_claude) | 480 | 0% | 0% | 0.00 | 0% | - | 1.91x [1.41, 2.60] | - | 1.73x [1.32, 2.34] |
 
 ## Speedup by packed share (all LLM code, kernels with floating-point vector work)
 
 | packed share | programs | geomean speedup small | geomean speedup large |
 |---|---|---|---|
-| 0 | 6341 | 1.13x [0.97, 1.39] | 1.13x [0.98, 1.36] |
-| 0-0.5 | 1219 | 2.30x [1.63, 3.18] | 2.15x [1.63, 2.84] |
-| 0.5-0.99 | 4129 | 3.90x [2.82, 5.17] | 2.65x [1.98, 3.53] |
-| 1 | 520 | 2.83x [1.83, 4.42] | 2.26x [1.51, 3.50] |
+| 0 | 12209 | 1.97x [1.60, 2.47] | 1.64x [1.35, 2.03] |
+| 0-0.5 | 0 | - | - |
+| 0.5-0.99 | 0 | - | - |
+| 1 | 0 | - | - |
 
 ## Hardware counters: where the speedup over gcc-O2-v3 comes from
 
@@ -959,7 +849,7 @@ speedup = instruction factor x IPC factor x clock factor, with instruction facto
 | claude-sonnet-5@thinking-on (desc_claude) | small | 480 | 1.91x [1.41, 2.60] | 1.64x [1.28, 2.06] | 1.16x [0.97, 1.44] | 1.000 | 0.98x | 1.04x | 0.27x | 63% of 19 |
 | claude-sonnet-5@thinking-on (desc_claude) | large | 480 | 1.73x [1.32, 2.34] | 1.68x [1.30, 2.12] | 1.03x [0.82, 1.34] | 1.000 | 0.78x | 0.81x | 0.53x | 100% of 11 |
 
-## Appendix: per kernel and model (geomean speedup, [min, max])
+## Per kernel and model (geomean speedup, [min, max])
 
 **small**
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # reasoning on vs off per model, paired by kernel, level and repeat across runs and model labels:
 # pass rates with on - off and a 95% CI (bootstrap over kernels), failure mix, tokens, time and cost per cell
-# usage: python3 scripts/desc_thinking.py results/desc_full results/desc_thinking [--pair OFF ON ...]
+# usage: python3 scripts/desc_thinking.py freeze/results/desc_full freeze/results/desc_thinking [--pair OFF ON ...]
 # a variant is a model label in a run; without --pair the variants of each base model are paired automatically:
 # variants whose calls report no reasoning tokens are "off", each is compared with every "on" variant
 # --pair takes labels such as zai-org/GLM-5.3-Flash@reasoning-none, or run:label where a label is in several runs

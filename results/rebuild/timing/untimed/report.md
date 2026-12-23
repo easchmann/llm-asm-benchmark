@@ -16,11 +16,11 @@ Session 20261204T122224: supercomp01a.r-ccs27.riken.jp core 20, kernel 6.12.0-26
 
 9 programs, 9 timed ok at both sizes.
 
-## Timed passing programs (the paper: 8,201 textbook and 1,993 application)
+## Timed passing programs
 
-| set | main timings | with the programs of this session | paper |
-|---|---|---|---|
-| textbook (assembly cells of desc_claude, desc_full, desc_thinking without the desc_thinking cells that repeat a desc_full variant) | 8201 | 8205 | 8,201 / 8,205 |
-| application (desc_spark cells with a program) | 1993 | 1998 | 1,993 / 1,998 |
+| set | main timings | with the programs of this session |
+|---|---|---|
+| textbook (assembly cells of desc_claude, desc_full, desc_thinking without the desc_thinking cells that repeat a desc_full variant) | 8201 | 8205 |
+| application (desc_spark cells with a program) | 1993 | 1998 |
 
 All passing asm cells of the three textbook runs, duplicates included: 8860.

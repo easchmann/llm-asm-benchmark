@@ -36,20 +36,20 @@
 | jacobi2d | 0.267 ms | scalar | 1.00x | 2.64x | 2.64x | 2.44x | 0.99x |
 | lower_bound | 0.367 ms | scalar | 1.00x | 1.00x | 1.00x | 1.04x | 0.98x |
 | mvt | 23.6 us | scalar | 1.00x | 1.00x | 1.00x | 0.62x | 1.00x |
-| ni_faceflux | 0.909 ms | vectorised | 0.78x | 1.91x | 2.58x | 2.34x | 0.91x |
-| ni_flattening | 15.8 us | vectorised | 1.00x | 0.87x | 2.20x | 1.91x | 1.01x |
+| ni_faceflux | 0.909 ms | scalar | 0.78x | 1.91x | 2.58x | 2.34x | 0.91x |
+| ni_flattening | 15.8 us | scalar | 1.00x | 0.87x | 2.20x | 1.91x | 1.01x |
 | nrm2 | 14.9 us | scalar | 1.00x | 1.00x | 3.99x | 0.60x | 1.00x |
 | popcount | 5.39 us | scalar | 0.02x | 1.11x | 1.11x | 3.23x | 0.02x |
 | prefix_sum | 3.39 us | scalar | 1.00x | 1.00x | 1.00x | 1.00x | 0.81x |
 | scal | 5.62 us | scalar | 0.99x | 3.76x | 3.76x | 3.73x | 1.01x |
 | sort8 | 0.103 ms | scalar | 1.00x | 1.00x | 1.00x | 5.55x | 1.02x |
-| spark_cfldt | 17.7 us | vectorised | 0.88x | 1.00x | 1.02x | 1.00x | 0.97x |
-| spark_faceflux | 0.798 ms | vectorised | 0.75x | 1.89x | 2.21x | 2.23x | 0.90x |
-| spark_flattening | 51.1 us | vectorised | 0.88x | 1.06x | 2.63x | 2.32x | 1.04x |
+| spark_cfldt | 17.7 us | scalar | 0.88x | 1.00x | 1.02x | 1.00x | 0.97x |
+| spark_faceflux | 0.798 ms | scalar | 0.75x | 1.89x | 2.21x | 2.23x | 0.90x |
+| spark_flattening | 51.1 us | scalar | 0.88x | 1.06x | 2.63x | 2.32x | 1.04x |
 | spark_riemann | 0.103 ms | scalar | 0.95x | 1.08x | 1.19x | 1.27x | 0.97x |
 | spark_rkupdate | 47.1 us | scalar | 0.93x | 1.51x | 1.53x | 1.80x | 1.06x |
-| spark_shockdetect | 53.1 us | vectorised | 1.00x | 1.00x | 2.96x | 1.05x | 1.00x |
-| spark_weno | 0.587 ms | vectorised | 0.79x | 2.25x | 2.72x | 0.82x | 0.84x |
+| spark_shockdetect | 53.1 us | scalar | 1.00x | 1.00x | 2.96x | 1.05x | 1.00x |
+| spark_weno | 0.587 ms | scalar | 0.79x | 2.25x | 2.72x | 0.82x | 0.84x |
 | spmv | 6.89 us | scalar | 1.10x | 1.17x | 0.96x | 1.06x | 0.98x |
 | syrk | 0.189 ms | scalar | 0.95x | 1.76x | 1.76x | 0.75x | 0.95x |
 | trmm | 0.387 ms | scalar | 1.01x | 1.00x | 1.00x | 0.68x | 0.30x |
@@ -74,20 +74,20 @@
 | jacobi2d | 64.8 ms | scalar | 1.00x | 1.48x | 1.48x | 1.47x | 0.99x |
 | lower_bound | 109 ms | scalar | 1.00x | 0.99x | 0.99x | 0.88x | 1.07x |
 | mvt | 43.9 ms | scalar | 1.00x | 1.00x | 1.00x | 0.72x | 1.00x |
-| ni_faceflux | 234 ms | vectorised | 0.76x | 1.81x | 2.46x | 2.24x | 0.90x |
-| ni_flattening | 9.95 ms | vectorised | 0.92x | 0.99x | 1.78x | 1.29x | 0.95x |
+| ni_faceflux | 234 ms | scalar | 0.76x | 1.81x | 2.46x | 2.24x | 0.90x |
+| ni_flattening | 9.95 ms | scalar | 0.92x | 0.99x | 1.78x | 1.29x | 0.95x |
 | nrm2 | 32 ms | scalar | 1.00x | 0.99x | 2.22x | 0.60x | 1.00x |
 | popcount | 13.6 ms | scalar | 0.03x | 1.03x | 1.03x | 1.18x | 0.03x |
 | prefix_sum | 12.5 ms | scalar | 1.00x | 1.00x | 1.00x | 1.00x | 0.99x |
 | scal | 22 ms | scalar | 0.98x | 1.46x | 1.46x | 1.47x | 1.00x |
 | sort8 | 224 ms | scalar | 1.00x | 1.00x | 1.00x | 1.94x | 1.04x |
-| spark_cfldt | 5.13 ms | vectorised | 0.91x | 1.00x | 1.04x | 1.02x | 1.01x |
-| spark_faceflux | 212 ms | vectorised | 0.75x | 1.81x | 2.17x | 2.17x | 0.92x |
-| spark_flattening | 17.9 ms | vectorised | 0.91x | 1.04x | 2.14x | 1.67x | 1.00x |
+| spark_cfldt | 5.13 ms | scalar | 0.91x | 1.00x | 1.04x | 1.02x | 1.01x |
+| spark_faceflux | 212 ms | scalar | 0.75x | 1.81x | 2.17x | 2.17x | 0.92x |
+| spark_flattening | 17.9 ms | scalar | 0.91x | 1.04x | 2.14x | 1.67x | 1.00x |
 | spark_riemann | 29.7 ms | scalar | 0.96x | 1.06x | 1.15x | 1.28x | 0.98x |
 | spark_rkupdate | 12.8 ms | scalar | 0.93x | 1.38x | 1.39x | 1.47x | 1.06x |
-| spark_shockdetect | 14.1 ms | vectorised | 1.00x | 1.01x | 2.71x | 0.99x | 0.99x |
-| spark_weno | 153 ms | vectorised | 0.75x | 2.24x | 2.68x | 0.77x | 0.84x |
+| spark_shockdetect | 14.1 ms | scalar | 1.00x | 1.01x | 2.71x | 0.99x | 0.99x |
+| spark_weno | 153 ms | scalar | 0.75x | 2.24x | 2.68x | 0.77x | 0.84x |
 | spmv | 49.6 ms | scalar | 1.00x | 1.00x | 0.88x | 1.08x | 1.00x |
 | syrk | 506 ms | scalar | 0.99x | 1.09x | 1.09x | 0.94x | 1.00x |
 | trmm | 1.13e+03 ms | scalar | 1.00x | 1.00x | 1.00x | 0.79x | 0.36x |
@@ -99,7 +99,7 @@
 |---|---|---|---|---|---|---|
 | DeepSeek-V4-Flash (desc_spark) | 30 | 1 | 3% | 0 | 1 | 0 |
 | GLM-5.3-Flash (desc_spark) | 146 | 9 | 6% | 0 | 9 | 0 |
-| Kimi-K3 (desc_spark) | 117 | 3 | 3% | 0 | 3 | 0 |
+| Kimi-K3 (desc_spark) | 122 | 3 | 2% | 0 | 3 | 0 |
 | Kimi-K3.1-Pro (desc_spark) | 173 | 18 | 10% | 0 | 18 | 0 |
 | MiMo-V2.6-Pro-RL (desc_spark) | 177 | 3 | 2% | 0 | 3 | 0 |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_spark) | 69 | 1 | 1% | 0 | 1 | 0 |
@@ -560,7 +560,7 @@ Ratio > 1: first-try code is faster. Kernels where a model has both kinds of pas
 |---|---|---|---|---|---|
 | DeepSeek-V4-Flash (desc_spark) | 180 | 2% | 2.22% [0.00, 5.00] | 17% | 15.56% [6.11, 25.00] |
 | GLM-5.3-Flash (desc_spark) | 180 | 23% | 21.67% [12.78, 30.56] | 81% | 72.78% [55.56, 88.33] |
-| Kimi-K3 (desc_spark) | 119 | 79% | 75.63% [57.94, 87.39] | 98% | 94.96% [89.06, 98.60] |
+| Kimi-K3 (desc_spark) | 124 | 80% | 72.58% [56.38, 83.93] | 98% | 91.13% [82.00, 97.30] |
 | Kimi-K3.1-Pro (desc_spark) | 180 | 87% | 75.56% [47.78, 100.00] | 96% | 80.00% [56.67, 100.00] |
 | MiMo-V2.6-Pro-RL (desc_spark) | 180 | 56% | 55.56% [38.33, 69.44] | 98% | 88.89% [76.67, 98.33] |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_spark) | 180 | 8% | 7.78% [1.67, 14.44] | 38% | 36.67% [15.00, 58.89] |
@@ -581,31 +581,31 @@ packed share = packed / (packed + scalar) vector arithmetic instructions (add, m
 
 | model (run) | programs | use ymm | use FMA | mean packed share | vectorised (any packed arithmetic) | small: vectorised | small: scalar only | large: vectorised | large: scalar only |
 |---|---|---|---|---|---|---|---|---|---|
-| DeepSeek-V4-Flash (desc_spark) | 30 | 0% | 0% | 0.09 | 77% | 0.99x [0.74, 1.61] | 0.80x [0.54, 0.97] | 1.14x [0.93, 1.41] | 0.76x [0.45, 1.03] |
-| GLM-5.3-Flash (desc_spark) | 146 | 12% | 0% | 0.13 | 81% | 0.95x [0.81, 1.13] | 1.35x [0.75, 3.61] | 1.00x [0.83, 1.18] | 1.22x [0.79, 2.10] |
-| Kimi-K3 (desc_spark) | 117 | 10% | 0% | 0.15 | 85% | 1.17x [0.97, 1.41] | 1.09x [0.93, 1.27] | 1.29x [1.16, 1.41] | 1.05x [0.94, 1.17] |
-| Kimi-K3.1-Pro (desc_spark) | 173 | 3% | 0% | 0.07 | 80% | 1.03x [0.76, 1.46] | 1.02x [0.79, 1.37] | 1.01x [0.72, 1.39] | 0.90x [0.79, 0.98] |
-| MiMo-V2.6-Pro-RL (desc_spark) | 177 | 17% | 0% | 0.20 | 86% | 1.18x [0.86, 1.60] | 0.74x [0.48, 1.11] | 1.23x [0.89, 1.62] | 0.69x [0.46, 0.96] |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_spark) | 69 | 3% | 0% | 0.11 | 86% | 1.07x [0.79, 1.42] | 1.09x [1.00, 1.18] | 1.18x [0.88, 1.47] | 1.05x [1.02, 1.07] |
-| Qwen3.8-27B@reasoning-none (desc_spark) | 3 | 0% | 0% | 0.17 | 67% | 0.72x [0.72, 0.72] | 0.60x [0.60, 0.60] | 0.79x [0.79, 0.79] | 0.63x [0.63, 0.63] |
-| claude-haiku-4-5-20251001@thinking-off (desc_spark) | 21 | 0% | 0% | 0.08 | 67% | 0.91x [0.63, 1.68] | 0.78x [0.66, 0.92] | 1.09x [0.86, 1.47] | 0.84x [0.74, 0.96] |
-| claude-haiku-4-5-20251001@thinking-on (desc_spark) | 73 | 0% | 0% | 0.05 | 41% | 0.83x [0.54, 1.35] | 0.76x [0.58, 1.06] | 0.94x [0.58, 1.37] | 0.83x [0.63, 1.08] |
-| claude-haiku-5-5@thinking-on (desc_spark) | 178 | 0% | 0% | 0.06 | 67% | 0.91x [0.69, 1.22] | 0.85x [0.63, 1.15] | 0.95x [0.70, 1.25] | 0.79x [0.55, 1.09] |
-| claude-opus-5-5@thinking-on (desc_spark) | 175 | 2% | 0% | 0.07 | 81% | 1.04x [0.87, 1.24] | 1.10x [1.03, 1.18] | 1.08x [0.88, 1.33] | 1.04x [1.02, 1.06] |
-| claude-opus-5@thinking-off (desc_spark) | 160 | 14% | 3% | 0.13 | 91% | 1.32x [0.97, 1.88] | 1.30x [1.14, 1.48] | 1.33x [0.99, 1.80] | 1.07x [0.94, 1.21] |
-| claude-opus-5@thinking-on (desc_spark) | 180 | 51% | 0% | 0.34 | 87% | 2.03x [1.42, 2.86] | 1.19x [0.93, 1.52] | 1.79x [1.32, 2.45] | 1.04x [0.94, 1.15] |
-| claude-sonnet-5-5@thinking-on (desc_spark) | 180 | 2% | 0% | 0.06 | 83% | 0.97x [0.85, 1.12] | 1.09x [0.99, 1.20] | 1.03x [0.87, 1.20] | 1.12x [0.98, 1.44] |
-| claude-sonnet-5@thinking-off (desc_spark) | 133 | 0% | 0% | 0.06 | 72% | 0.78x [0.61, 0.99] | 0.97x [0.61, 1.62] | 0.78x [0.57, 1.04] | 0.89x [0.62, 1.31] |
-| claude-sonnet-5@thinking-on (desc_spark) | 178 | 0% | 0% | 0.05 | 76% | 0.79x [0.64, 1.00] | 0.89x [0.64, 1.37] | 0.84x [0.65, 1.07] | 0.84x [0.62, 1.12] |
+| DeepSeek-V4-Flash (desc_spark) | 30 | 0% | 0% | 0.00 | 0% | - | 0.96x [0.77, 1.32] | - | 1.06x [0.94, 1.20] |
+| GLM-5.3-Flash (desc_spark) | 146 | 0% | 0% | 0.00 | 0% | - | 0.94x [0.80, 1.11] | - | 0.98x [0.82, 1.15] |
+| Kimi-K3 (desc_spark) | 117 | 0% | 0% | 0.00 | 0% | - | 1.15x [0.96, 1.39] | - | 1.27x [1.12, 1.41] |
+| Kimi-K3.1-Pro (desc_spark) | 173 | 0% | 0% | 0.00 | 0% | - | 1.00x [0.75, 1.38] | - | 0.97x [0.71, 1.32] |
+| MiMo-V2.6-Pro-RL (desc_spark) | 177 | 0% | 0% | 0.00 | 0% | - | 1.13x [0.83, 1.51] | - | 1.17x [0.85, 1.54] |
+| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_spark) | 69 | 0% | 0% | 0.00 | 0% | - | 1.02x [0.78, 1.35] | - | 1.13x [0.85, 1.40] |
+| Qwen3.8-27B@reasoning-none (desc_spark) | 3 | 0% | 0% | 0.00 | 0% | - | 0.68x [0.68, 0.68] | - | 0.73x [0.73, 0.73] |
+| claude-haiku-4-5-20251001@thinking-off (desc_spark) | 21 | 0% | 0% | 0.00 | 0% | - | 0.82x [0.65, 1.22] | - | 0.95x [0.78, 1.19] |
+| claude-haiku-4-5-20251001@thinking-on (desc_spark) | 73 | 0% | 0% | 0.00 | 0% | - | 0.78x [0.59, 1.10] | - | 0.85x [0.64, 1.12] |
+| claude-haiku-5-5@thinking-on (desc_spark) | 178 | 0% | 0% | 0.00 | 0% | - | 0.87x [0.68, 1.13] | - | 0.90x [0.68, 1.19] |
+| claude-opus-5-5@thinking-on (desc_spark) | 175 | 0% | 0% | 0.00 | 0% | - | 1.03x [0.87, 1.23] | - | 1.09x [0.89, 1.34] |
+| claude-opus-5@thinking-off (desc_spark) | 160 | 0% | 0% | 0.00 | 0% | - | 1.32x [0.98, 1.86] | - | 1.31x [0.99, 1.77] |
+| claude-opus-5@thinking-on (desc_spark) | 180 | 0% | 0% | 0.00 | 0% | - | 1.85x [1.28, 2.66] | - | 1.66x [1.21, 2.26] |
+| claude-sonnet-5-5@thinking-on (desc_spark) | 180 | 0% | 0% | 0.00 | 0% | - | 0.96x [0.85, 1.09] | - | 1.02x [0.87, 1.19] |
+| claude-sonnet-5@thinking-off (desc_spark) | 133 | 0% | 0% | 0.00 | 0% | - | 0.79x [0.63, 1.01] | - | 0.80x [0.61, 1.05] |
+| claude-sonnet-5@thinking-on (desc_spark) | 178 | 0% | 0% | 0.00 | 0% | - | 0.84x [0.68, 1.03] | - | 0.87x [0.69, 1.08] |
 
 ## Speedup by packed share (all LLM code, kernels with floating-point vector work)
 
 | packed share | programs | geomean speedup small | geomean speedup large |
 |---|---|---|---|
-| 0 | 573 | 0.82x [0.69, 1.01] | 0.85x [0.70, 1.02] |
-| 0-0.5 | 1302 | 1.01x [0.82, 1.28] | 1.07x [0.85, 1.32] |
-| 0.5-0.99 | 101 | 2.45x [1.82, 3.40] | 2.03x [1.62, 2.62] |
-| 1 | 17 | 2.85x [2.85, 2.85] | 2.81x [2.81, 2.81] |
+| 0 | 1993 | 1.01x [0.82, 1.26] | 1.05x [0.85, 1.30] |
+| 0-0.5 | 0 | - | - |
+| 0.5-0.99 | 0 | - | - |
+| 1 | 0 | - | - |
 
 ## Hardware counters: where the speedup over gcc-O2-v3 comes from
 
@@ -646,7 +646,7 @@ speedup = instruction factor x IPC factor x clock factor, with instruction facto
 | claude-sonnet-5@thinking-on (desc_spark) | small | 178 | 0.84x [0.68, 1.03] | 0.87x [0.69, 1.10] | 0.97x [0.88, 1.03] | 0.998 | 1.25x | 1.20x | 1.25x | 24% of 17 |
 | claude-sonnet-5@thinking-on (desc_spark) | large | 145 | 0.87x [0.69, 1.08] | 0.85x [0.68, 1.06] | 1.02x [0.92, 1.15] | 1.001 | 1.00x | 0.98x | 0.81x | 36% of 11 |
 
-## Appendix: per kernel and model (geomean speedup, [min, max])
+## Per kernel and model (geomean speedup, [min, max])
 
 **small**
 

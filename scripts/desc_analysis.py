@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # analysis of a description->asm run: pass rates with kernel-bootstrap CIs, level effect, failure reasons,
 # kernel difficulty, PolyBench vs other, assembler errors, checks on passing code
-# usage: python3 scripts/desc_analysis.py results/desc_full [results/desc_claude ...] (several runs: their models side by side)
+# usage: python3 scripts/desc_analysis.py freeze/results/desc_full [freeze/results/desc_claude ...] (several runs: their models side by side)
 
 import collections
 import os
