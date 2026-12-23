@@ -16,7 +16,6 @@ MODELS = [("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
           ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),
           ("desc_full", "moonshotai/Kimi-K3", "Kimi-K3"),
           ("desc_claude", "claude-sonnet-5-5@thinking-on", "Claude Sonnet 5.5")]
-PAPER_SMALL = {"Claude Opus 5": 1.28, "Claude Opus 5.5": 1.30, "Kimi-K3": 1.06, "Claude Sonnet 5.5": 0.84}
 SIZES = ["small", "large"]
 K = "histogram"
 
@@ -42,12 +41,11 @@ def main():
     tn, tm = cells_table(new), cells_table(main_)
     print("# histogram re-time against the main timings\n")
     print("Speed over gcc -O3 (geomean over the passing cells; median times):\n")
-    print("| column | paper | main timings | re-time | cells |\n|---|---|---|---|---|")
+    print("| column | main timings | re-time | cells |\n|---|---|---|---|")
     for s in SIZES:
         for name in ["gcc -O3 / -O2"] + [m[2] for m in MODELS]:
-            paper = PAPER_SMALL.get(name) if s == "small" else None
             n = tn[name, s][1]
-            print(f"| {name} {s} | {'' if paper is None else f'{paper:.2f}'} | {tm[name, s][0]:.3f} | "
+            print(f"| {name} {s} | {tm[name, s][0]:.3f} | "
                   f"{tn[name, s][0]:.3f} | {'' if n is None else n} |")
     print("\ngcc -O2 reference, small: main timings {:.0f} ns, re-time {:.0f} ns.\n".format(main_.ref(K, "small"),
                                                                                          new.ref(K, "small")))

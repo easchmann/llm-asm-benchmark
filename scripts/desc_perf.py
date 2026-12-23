@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # speed of passing answers relative to gcc -O2 -march=x86-64-v3 on ref.c, from the timings of perf_run.py
 # geometric means weight kernels equally (geomean over kernels of the per-kernel geomean), 95% CI by bootstrap over kernels
-# usage: python3 scripts/desc_perf.py RUN_DIR... [--perf results/perf] [--metric med|min] [--plots DIR] > report.md
+# usage: python3 scripts/desc_perf.py RUN_DIR... [--perf results/perf] [--metric med|min] [--csv FILE] > report.md
 # --library DIR: the library baselines (perf_run.py --libraries) come from another perf directory on the same host and
 # core; LLM asm / library is then (asm speedup over gcc-O2-v3 in --perf) / (library speedup over gcc-O2-v3 in DIR)
 
@@ -29,7 +29,6 @@ VARIANTS = ["gcc-O2-scalar", "gcc-O3-native", "gcc-O3-native-fastmath", "clang-O
 FORTRAN_VARIANTS = ["fortran-spark", "fortran-ni", "fortran-spark-asis", "fortran-ni-asis"]
 LIBRARY_VARIANTS = ["openblas", "fftw"]
 AS_FAST, WITHIN, SLOW = 0.98, 0.5, 0.1
-COLORS = ["2A78D6", "EB6834", "1BAF7A", "EDA100", "E87BA4", "008300", "7A5BD6", "8C6D3F", "C3C2B7", "0D366B"]
 ARITH_RE = re.compile(r"^(p?add|p?sub|p?mul|div|sqrt|fn?m(add|sub)|max|min|hadd|p?cmp|p?and|p?or|p?xor|ps[lr]|popcnt|"
                       r"pmax|pmin|blend|pblend)")
 COUNTERS = ["cycles", "instructions", "branch_misses", "l1d_misses", "l2_misses"]
@@ -554,22 +553,9 @@ def section_kernels(cells, data, kernels):
         table(["kernel", REFERENCE] + groups, rows)
 
 
-def boxes(values):
-    q = statistics.quantiles(values, n=20, method="inclusive") if len(values) > 1 else [values[0]] * 19
-    return {"lower whisker": q[0], "lower quartile": q[4], "median": q[9], "upper quartile": q[14],
-            "upper whisker": q[18]}
-
-
-def figures(cells, data, out):
-    os.makedirs(out, exist_ok=True)
-    groups = sorted({c["group"] for c in cells})
-    colors = {g: f"c{i}" for i, g in enumerate(groups)}
-    with open(os.path.join(out, "preamble.tex"), "w") as f:
-        f.write("\\usepackage{pgfplots}\n\\usepgfplotslibrary{groupplots, statistics}\n\\pgfplotsset{compat=1.18}\n"
-                + "".join(f"\\definecolor{{c{i}}}{{HTML}}{{{COLORS[i % len(COLORS)]}}}\n" for i in range(len(groups)))
-                + "\\definecolor{inksecondary}{HTML}{52514E}\n\\definecolor{gridline}{HTML}{E1E0D9}\n"
-                  "\\definecolor{baseline}{HTML}{C3C2B7}\n")
-    with open(os.path.join(out, "speedup.csv"), "w", newline="") as f:
+def speedup_csv(cells, data, path):
+    """one row per passing cell with a timed program: speedups over gcc -O2 and the SIMD profile of the program"""
+    with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["run", "model", "kernel", "level", "repeat", "round", "lang", "hash", "speedup_small", "speedup_large",
                     "packed_share", "ymm", "fma"])
@@ -578,43 +564,6 @@ def figures(cells, data, out):
                 p = data.profile(c["hash"])
                 w.writerow([c["run"], c["model"], c["kernel"], c["level"], c["repeat"], c["round"], c["lang"], c["hash"],
                             c["small"] or "", c["large"] or "", f"{p['packed_share']:.3f}", p["ymm"], p["fma"]])
-    axis = ("axis lines*=left, axis line style={baseline}, tick style={baseline}, ymode=log, log basis y=10, "
-            "ymajorgrids, grid style={gridline}, tick label style={font=\\scriptsize, text=inksecondary}, "
-            "label style={font=\\footnotesize, text=inksecondary}, title style={font=\\footnotesize}")
-    body = (f"\\begin{{tikzpicture}}\n\\begin{{groupplot}}[{axis}, group style={{group size=2 by 1, horizontal sep=1.2cm}},\n"
-            f"  width=0.5\\linewidth, height=0.45\\linewidth, ylabel={{speedup over gcc -O2 (log)}},\n"
-            f"  xtick={{{','.join(str(i + 1) for i in range(len(groups)))}}}, xticklabels={{{','.join('{' + g.replace('_', ' ') + '}' for g in groups)}}},\n"
-            f"  xticklabel style={{rotate=40, anchor=east, font=\\tiny}}]\n")
-    for size in SIZES:
-        body += f"\\nextgroupplot[title={{{size} size}}]\n"
-        for i, g in enumerate(groups):
-            xs = [c[size] for c in cells if c["group"] == g and c[size]]
-            if not xs:
-                continue
-            b = boxes(xs)
-            body += (f"  \\addplot[boxplot prepared={{draw position={i + 1}, "
-                     + ", ".join(f"{k}={v:.4g}" for k, v in b.items())
-                     + f"}}, draw={colors[g]}, fill={colors[g]}!25] coordinates {{}};\n")
-        body += f"  \\draw[inksecondary, dashed] (axis cs:0.5,1) -- (axis cs:{len(groups) + 0.5},1);\n"
-    body += "\\end{groupplot}\n\\end{tikzpicture}\n"
-    with open(os.path.join(out, "speedup_by_model.tex"), "w") as f:
-        f.write(body)
-    body = (f"\\begin{{tikzpicture}}\n\\begin{{groupplot}}[{axis}, group style={{group size=2 by 1, horizontal sep=1.2cm}},\n"
-            f"  width=0.5\\linewidth, height=0.45\\linewidth, xmin=-0.05, xmax=1.05, xlabel={{packed share of vector arithmetic}},\n"
-            f"  ylabel={{speedup over gcc -O2 (log)}}, legend style={{draw=none, font=\\tiny, at={{(0.02,0.98)}}, anchor=north west}}]\n")
-    for size in SIZES:
-        body += f"\\nextgroupplot[title={{{size} size}}]\n"
-        for g in groups:
-            pts = [(data.profile(c["hash"])["packed_share"], c[size]) for c in cells if c["group"] == g and c[size]]
-            if pts:
-                body += (f"  \\addplot[only marks, mark=*, mark size=0.8pt, draw={colors[g]}, fill={colors[g]}, opacity=0.5] "
-                         f"coordinates {{{' '.join(f'({x:.3f},{y:.4g})' for x, y in pts)}}};\n")
-                if size == SIZES[0]:
-                    body += f"  \\addlegendentry{{{g.replace('_', ' ')}}}\n"
-        body += "  \\draw[inksecondary, dashed] (axis cs:-0.05,1) -- (axis cs:1.05,1);\n"
-    body += "\\end{groupplot}\n\\end{tikzpicture}\n"
-    with open(os.path.join(out, "speedup_vs_simd.tex"), "w") as f:
-        f.write(body)
 
 
 def main():
@@ -622,7 +571,7 @@ def main():
     p.add_argument("run_dirs", nargs="+")
     p.add_argument("--perf", default=os.path.join(ROOT, "results", "perf"))
     p.add_argument("--metric", choices=["med", "min"], default="med")
-    p.add_argument("--plots")
+    p.add_argument("--csv", help="also write the speedup of every passing cell to this CSV file")
     p.add_argument("--host")
     p.add_argument("--core", type=int)
     p.add_argument("--library")
@@ -647,7 +596,8 @@ def main():
     section_simd(cells, data)
     section_counters(cells, data)
     section_kernels(cells, data, kernels)
-    figures(cells, data, args.plots or os.path.join(args.perf, "plots"))
+    if args.csv:
+        speedup_csv(cells, data, args.csv)
 
 
 if __name__ == "__main__":

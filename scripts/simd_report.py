@@ -3,7 +3,7 @@
 # usage: python3 scripts/simd_report.py --endpoint strict_endpoint.jsonl --programs programs_in.jsonl --counts counts_large.jsonl --out DIR
 # a cell is vectorised if its final program has a dynamic packed share >= 0.5 (counted at --size); the first-try program is the
 # final program when the cell passed in round 0; unanswered and failing cells stay in the denominator (480 per variant)
-# CI: 95% bootstrap over kernels as paper_plots.sboot (kernels resampled with replacement, 2000 draws, seed 0)
+# CI: 95% bootstrap over kernels (kernels resampled with replacement, 2000 draws, seed 0)
 
 import argparse
 import collections
@@ -121,7 +121,6 @@ def main():
            "95% intervals: bootstrap over the 24 kernels (2000 draws, seed 0). first = first try, repair = after repair.\n",
            "| variant | strict first | strict repair | strict & vectorised first | strict & vectorised repair | strict & static first | strict & static repair |",
            "|---|---|---|---|---|---|---|"]
-    latex, latex_ci = [], []
     for run, v, name in VARIANTS:
         cs = by[name]
         assert len(cs) == 480, (name, len(cs))
@@ -130,11 +129,7 @@ def main():
             cells_ci[col] = (rate(cs, col), *boot(cs, col))
         fmt = lambda t: f"{pct(t[0])} [{pct(t[1])}, {pct(t[2])}]"
         out.append(f"| {name} | " + " | ".join(fmt(cells_ci[c]) for c in ("s_first", "s_final", "dyn_first", "dyn_final", "sta_first", "sta_final")) + " |")
-        latex.append(f"{name} & {100 * cells_ci['dyn_first'][0]:.0f}/{100 * cells_ci['dyn_final'][0]:.0f} \\\\")
-        latex_ci.append(f"{name} & {100 * cells_ci['dyn_first'][0]:.0f} [{100 * cells_ci['dyn_first'][1]:.0f}, {100 * cells_ci['dyn_first'][2]:.0f}] / "
-                        f"{100 * cells_ci['dyn_final'][0]:.0f} [{100 * cells_ci['dyn_final'][1]:.0f}, {100 * cells_ci['dyn_final'][2]:.0f}] \\\\")
-    out += ["", "## LaTeX column for tab:pass (strict & vectorised, first try / after repair, dynamic label, percent)", "", "```"] + latex + ["```", "",
-            "With intervals:", "", "```"] + latex_ci + ["```", ""]
+    out.append("")
     passing = [r for r in rows if r["final"]]
     empty = [r["cell"] for r in passing if r["status"] == "ok" and not (counts[programs[r["cell"]]["key"]].get("instructions"))]
     assert not empty, f"{len(empty)} programs counted with no collected instruction, e.g. {empty[:3]}"

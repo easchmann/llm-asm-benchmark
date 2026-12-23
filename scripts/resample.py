@@ -3,7 +3,7 @@
 # usage: python3 scripts/resample.py retro  [--results DIR]            current fig_repair formula + kernel-bootstrap CIs
 #        python3 scripts/resample.py subset                            the stratified 12-kernel subset for the fresh run
 #        python3 scripts/resample.py cost   [--results DIR]            cost estimate of the fresh run (from logged round-0 calls)
-#        python3 scripts/resample.py budget [--results DIR] --fresh DIR [--fig OUT.tex]   budget curves, fresh resamples
+#        python3 scripts/resample.py budget [--results DIR] --fresh DIR [--curves OUT.csv]   budget curves, fresh resamples
 # --results: the directory with desc_full, desc_thinking, desc_claude (default: freeze/results)
 
 import argparse
@@ -17,7 +17,7 @@ from desc_repair import CATEGORY, trajectories
 from gen_desc import load_records
 
 from paths import FREEZE
-VARIANTS = [  # run, model label in the records, paper label
+VARIANTS = [  # run, model label in the records, display name
     ("desc_full", "zai-org/GLM-5.3-Flash", "GLM-5.3-Flash"),
     ("desc_full", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "MiMo-V2.6-Pro"),
     ("desc_full", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B", "Nemotron-3-Ultra"),
@@ -52,7 +52,7 @@ def tokens(r):
     return max(u.get("prompt_tokens") or 0, cli) + (u.get("completion_tokens") or 0)
 
 
-def tokens_paper(r):  # what paper_plots.py fig_repair counts
+def tokens_paper(r):  # the token count of the repair-vs-resampling comparison
     u = r.get("usage") or {}
     return (u.get("prompt_tokens") or 0) + (u.get("completion_tokens") or 0)
 
@@ -363,28 +363,18 @@ def cmd_budget(args):
           "(sequential) / resampling sequential / resampling all-at-once |")
     print("|---|---|---|---|")
     print("\n".join(extra))
-    if args.fig and figs:
-        with open(args.fig, "w") as f:
-            f.write(figure(figs))
+    if args.curves and figs:
+        with open(args.curves, "w") as f:
+            f.write(curves(figs))
 
 
-def figure(figs):
-    def coords(pts):
-        return " ".join("(%.3g,%.3g)" % p for p in pts)
-    panels = []
+def curves(figs):
+    """budget curves as CSV: variant, method, token budget per task (k), pass within budget (%)"""
+    lines = ["variant,method,budget_k,pass_pct"]
     for label, rep, res in figs:
-        panels.append("\\nextgroupplot[title={%s}]\n\\addplot[rkPlum, thick] coordinates {%s};\n"
-                      "\\addplot[rkCoral, dashed, thick] coordinates {%s};" % (label, coords(rep), coords(res)))
-    panels[0] += "\\addlegendentry{repair}\\addlegendentry{fresh resampling}"
-    style = (r"axis lines*=left, axis line style={rkGrey}, tick style={rkGrey}, grid style={rkGrey!15, line width=0.4pt},"
-             r" tick label style={font=\scriptsize, text=rkGrey}, label style={font=\footnotesize, text=rkGrey},"
-             r" title style={font=\footnotesize}, legend style={draw=none, fill=none, font=\scriptsize, text=rkGrey},"
-             r" legend cell align=left")
-    return ("\\begin{tikzpicture}\n\\begin{groupplot}[%s, group style={group size=2 by %d, horizontal sep=0.7cm, "
-            "vertical sep=1.1cm, xlabels at=edge bottom, ylabels at=edge left}, width=0.53\\linewidth, height=3.4cm, "
-            "ymin=0, ymax=100, ytick={0,50,100}, ymajorgrids, xmin=0, xlabel={token budget per task (k)}, "
-            "ylabel={pass within budget (\\%%)}, legend style={at={(0.98,0.05)}, anchor=south east}]\n%s\n"
-            "\\end{groupplot}\n\\end{tikzpicture}\n" % (style, math.ceil(len(figs) / 2), "\n".join(panels)))
+        for method, pts in (("repair", rep), ("resampling", res)):
+            lines += [f'"{label}",{method},{x:.3g},{y:.3g}' for x, y in pts]
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -392,7 +382,7 @@ def main():
     p.add_argument("cmd", choices=["retro", "subset", "cost", "budget"])
     p.add_argument("--results")
     p.add_argument("--fresh", help="run dir of the fresh resampling run")
-    p.add_argument("--fig")
+    p.add_argument("--curves", help="CSV file for the budget curves")
     p.add_argument("--samples", type=int, default=10)
     args = p.parse_args()
     {"retro": cmd_retro, "subset": cmd_subset, "cost": cmd_cost, "budget": cmd_budget}[args.cmd](args)

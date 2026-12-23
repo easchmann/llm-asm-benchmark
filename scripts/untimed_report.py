@@ -14,7 +14,7 @@ from perf_run import SIZES  # noqa: E402
 
 from paths import RESULTS as MAIN  # noqa: E402
 # desc_thinking cells that repeat a variant of desc_full (default reasoning of MiMo, DeepSeek, Nemotron, GLM; Qwen
-# without reasoning) are not extra variants of the paper's 21
+# without reasoning) are not extra variants of the 21 textbook variants
 DUPLICATES = {"XiaomiMiMo/MiMo-V2.6-Pro-RL", "deepseek-ai/DeepSeek-V4-Flash", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
               "zai-org/GLM-5.3-Flash", "Qwen/Qwen3.8-27B@reasoning-none"}
 
@@ -44,17 +44,17 @@ def main():
               f"{f(sp[0] / o3[0] if sp[0] and o3[0] else None, '.2f')} / {f(sp[1] / o3[1] if sp[1] and o3[1] else None, '.2f')} |")
     print(f"\n{len(progs)} programs, {ok} timed ok at both sizes.\n")
 
-    print("## Timed passing programs (the paper: 8,201 textbook and 1,993 application)\n")
+    print("## Timed passing programs\n")
     tb = [p for p in map(json.loads, open(os.path.join(MAIN, "perf", "programs.jsonl")))
           if p["run"] in ("desc_claude", "desc_full", "desc_thinking") and p.get("hash")]
     textbook = [p for p in tb if not (p["run"] == "desc_thinking" and p["model"] in DUPLICATES)]
     app = [p for p in map(json.loads, open(os.path.join(MAIN, "desc_spark", "perf", "programs.jsonl")))
            if p["run"] == "desc_spark" and p.get("hash")]
     n_new = collections.Counter("textbook" if p["run"] == "desc_thinking" else "application" for p in progs)
-    print("| set | main timings | with the programs of this session | paper |\n|---|---|---|---|")
+    print("| set | main timings | with the programs of this session |\n|---|---|---|")
     print(f"| textbook (assembly cells of desc_claude, desc_full, desc_thinking without the desc_thinking cells that repeat a "
-          f"desc_full variant) | {len(textbook)} | {len(textbook) + n_new['textbook']} | 8,201 / 8,205 |")
-    print(f"| application (desc_spark cells with a program) | {len(app)} | {len(app) + n_new['application']} | 1,993 / 1,998 |")
+          f"desc_full variant) | {len(textbook)} | {len(textbook) + n_new['textbook']} |")
+    print(f"| application (desc_spark cells with a program) | {len(app)} | {len(app) + n_new['application']} |")
     print(f"\nAll passing asm cells of the three textbook runs, duplicates included: {len(tb)}.")
 
 
