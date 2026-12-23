@@ -8,11 +8,12 @@ import hashlib
 import json
 import os
 
+from paths import final_file
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", required=True)
-    ap.add_argument("--code", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--cohort", default="textbook-21")
     ap.add_argument("--kernel-set", default="textbook")
@@ -23,9 +24,7 @@ def main():
             r = json.loads(line)
             if r["cohort"] != a.cohort or r["kernel_set"] != a.kernel_set or not r["final"]:
                 continue
-            base = os.path.join(a.code, r["run"], "code", f"{r['cell']}.r{r['final_round']}")
-            path = next((base + e for e in (".S", ".c") if os.path.exists(base + e)), None) \
-                or next(iter(sorted(glob.glob(base + ".*.S") + glob.glob(base + ".*.c"))), None)
+            path = final_file(r["run"], r["cell"])
             if not path:
                 missing += 1
                 continue

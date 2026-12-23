@@ -5,19 +5,15 @@ import os
 
 from desc_repair import CATEGORY, trajectories
 from gen_desc import DESC, ROOT, load_records
+from paths import code_file, run_dir as frozen
 
-HOME = os.path.expanduser("~")
+# label sets: the runs and models each label file covers (as failure_counts.SETS)
 SET = os.environ.get("EA_SET", "main")
-RUNS = {
-    "main": {
-        "desc_full": os.path.join(HOME, "llm-asm-benchmark", "results", "desc_full"),
-        "desc_plan": os.path.join(ROOT, "results", "desc_plan"),
-        "desc_refplan": os.path.join(ROOT, "results", "desc_refplan"),
-    },
-    "claude": {"desc_claude": os.path.join(HOME, "llm-asm-claude", "results", "desc_claude")},
-    "new": {run: os.path.join(HOME, "llm-asm-newmodels", "results", run) for run in ("desc_full", "desc_plan", "desc_refplan")},
-}[SET]
-MODELS = {"new": {"nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "moonshotai/Kimi-K3.1-Pro"}}.get(SET)
+RUNS = {run: frozen(run) for run in ({"claude": ["desc_claude"]}.get(SET, ["desc_full", "desc_plan", "desc_refplan"]))}
+MODELS = {"main": {"Qwen/Qwen3.8-27B@reasoning-none", "deepseek-ai/DeepSeek-V4-Flash", "moonshotai/Kimi-K3",
+                   "zai-org/GLM-5.3-Flash"},
+          "new": {"nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "moonshotai/Kimi-K3.1-Pro"}
+          }.get(SET)
 BASE = os.path.join(ROOT, "results", "error_analysis")
 OUT = BASE if SET == "main" else os.path.join(BASE, SET)
 CATEGORIES = ["A", "B", "C", "D", "E", "F", "G", "X"]
@@ -37,7 +33,13 @@ def attempts(runs=RUNS):
                 yield {"run": run, "run_dir": run_dir, "cell": cell, "tag": tag, "model": r["model"],
                        "kernel": r["kernel"], "kernel_category": CATEGORY[r["kernel"]], "level": r["level"],
                        "repeat": r["repeat"], "attempt": r["round"], "stage": r["stage"], "rec": r,
-                       "asm": os.path.join(run_dir, "code", tag + ".S")}
+                       "asm": asm_file(run, tag, r.get("asm_sha"))}
+
+
+def asm_file(run, tag, asm_sha=None):
+    # program of attempt <cell>.r<round> in answers/<run>/
+    cell, rnd = tag.rsplit(".r", 1)
+    return code_file(run, cell, rnd, asm_sha) or code_file(run, cell, rnd) or ""
 
 
 def retest_path(a):

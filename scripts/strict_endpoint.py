@@ -50,6 +50,7 @@ import manifest as M
 from cpp_recheck import cpp_failed
 from desc_repair import trajectories
 from gen_desc import cell_id, load_records
+from paths import FREEZE
 
 
 def read_jsonl(path):
@@ -74,7 +75,7 @@ def norm(name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--freeze", required=True)
+    ap.add_argument("--freeze", default=os.path.dirname(FREEZE))
     ap.add_argument("--sizes", required=True)
     ap.add_argument("--poison", nargs="+", required=True)
     ap.add_argument("--heldout", required=True)

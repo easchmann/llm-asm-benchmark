@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 
-from ea_common import CATEGORIES, OUT, RUNS, kernel_dir
+from ea_common import CATEGORIES, OUT, RUNS, asm_file, kernel_dir
 from ea_judge import CATS, MODEL_RE, blind_id, evidence, read
 from ea_tables import kappa
 from md import heading, table
@@ -110,7 +110,7 @@ def show_text(row):
     spec = json.load(open(os.path.join(kdir, "spec.json")))
     rt = os.path.join(OUT, "retest", row["run"], row["tag"] + ".json")
     build = json.load(open(rt)).get("build", "") if os.path.exists(rt) else ""
-    asm = read(os.path.join(RUNS[row["run"]], "code", row["tag"] + ".S")).splitlines()[:500]
+    asm = read(asm_file(row["run"], row["tag"])).splitlines()[:500]
     return redact("\n\n".join([f"Function: {spec['signature']}",
                                "Task description given to the model:\n" + read(os.path.join(kdir, row["level"] + ".txt")).strip(),
                                f"Build stage: {row['stage']}\n" + (build.strip() or "(no build output)"),

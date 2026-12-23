@@ -4,7 +4,7 @@
 #        python3 scripts/resample.py subset                            the stratified 12-kernel subset for the fresh run
 #        python3 scripts/resample.py cost   [--results DIR]            cost estimate of the fresh run (from logged round-0 calls)
 #        python3 scripts/resample.py budget [--results DIR] --fresh DIR [--fig OUT.tex]   budget curves, fresh resamples
-# --results: the directory with desc_full, desc_thinking, desc_claude (default: $FREEZE_DIR, or freeze/ in the repository, if present; else ~/llm-asm-newmodels/results)
+# --results: the directory with desc_full, desc_thinking, desc_claude (default: freeze/results)
 
 import argparse
 import collections
@@ -16,8 +16,7 @@ import statistics
 from desc_repair import CATEGORY, trajectories
 from gen_desc import load_records
 
-FREEZE = os.environ.get("FREEZE_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "freeze"))
-LIVE = os.path.expanduser("~/llm-asm-newmodels/results")
+from paths import FREEZE
 VARIANTS = [  # run, model label in the records, paper label
     ("desc_full", "zai-org/GLM-5.3-Flash", "GLM-5.3-Flash"),
     ("desc_full", "XiaomiMiMo/MiMo-V2.6-Pro-RL", "MiMo-V2.6-Pro"),
@@ -41,9 +40,7 @@ N_BOOT = 2000
 
 
 def results_dir(arg):
-    if arg:
-        return arg
-    return os.path.join(FREEZE, "results") if os.path.exists(os.path.join(FREEZE, "FROZEN")) else LIVE
+    return arg or FREEZE
 
 
 def tokens(r):

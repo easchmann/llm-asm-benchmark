@@ -32,7 +32,7 @@ def timed_out():
             if p["run"] != "baseline" and p.get("hash"):
                 cells[p["hash"], p["kernel"]].append({"run": p["run"], "cell": p["cell"], "level": p["level"],
                                                       "model": p["model"], "repeat": p["repeat"]})
-                files.setdefault((p["hash"], p["kernel"]), os.path.join(p["run_dir"], "code", os.path.basename(p["file"])))
+                files.setdefault((p["hash"], p["kernel"]), program_file(p))
         for (h, k, s), r in d.job.items():
             if r["status"] == "timeout":
                 small = d.job.get((h, k, "small"))

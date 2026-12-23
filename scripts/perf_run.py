@@ -29,6 +29,7 @@ import time
 
 from desc_repair import trajectories
 from gen_desc import C_FLAGS, DESC, ROOT, load_records
+from paths import ANSWERS, code_file
 
 SIZES = ["small", "large"]
 BASELINES = {
@@ -318,6 +319,10 @@ def library_variants(kernel, libraries):
 
 
 def answer_file(run_dir, r):
+    # the program of record r: answers/<run>/ for the runs in the repository, else <run_dir>/code/ (a new run)
+    run = os.path.basename(os.path.normpath(run_dir))
+    if os.path.exists(os.path.join(ANSWERS, run, "manifest.csv")):
+        return code_file(run, r["cell"], r["round"], r.get("asm_sha")) or code_file(run, r["cell"], r["round"])
     base = os.path.join(run_dir, "code", f"{r['cell']}.r{r['round']}")
     return next((base + e for e in (".S", ".c") if os.path.exists(base + e)), None)
 

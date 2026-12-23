@@ -20,8 +20,7 @@ import perf_run  # noqa: E402
 from perf_run import (CANARY_EVERY, DRIFT, REFERENCE, SIZES, Builder, Machine, cpu_list, environment, final,  # noqa: E402
                       harness_id)
 
-HOME = os.path.expanduser("~")
-MAIN = os.path.join(HOME, "llm-asm-benchmark", "results")
+from paths import RESULTS as MAIN, program_file  # noqa: E402
 SETS = [("textbook", os.path.join(MAIN, "perf")), ("application", os.path.join(MAIN, "desc_spark", "perf")),
         ("library", os.path.join(MAIN, "perf_lib"))]
 
@@ -127,7 +126,7 @@ def population():
         files = {}
         for p in d.programs:
             if p["run"] != "baseline" and p.get("hash") and p.get("file"):
-                files.setdefault((p["hash"], p["kernel"]), os.path.join(p["run_dir"], "code", os.path.basename(p["file"])))
+                files.setdefault((p["hash"], p["kernel"]), program_file(p))
         pop = {}
         for (h, k, s), r in d.job.items():
             if s == "small" and r["status"] == "ok" and d.job.get((h, k, "large"), {}).get("status") == "ok" \

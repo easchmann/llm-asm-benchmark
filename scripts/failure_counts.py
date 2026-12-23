@@ -28,6 +28,7 @@ import os
 from desc_repair import trajectories
 from ea_tables import kappa
 from gen_desc import load_records
+from paths import FREEZE
 
 SETS = {
     "main": (["desc_full", "desc_plan", "desc_refplan"], "failures.csv",
@@ -42,7 +43,7 @@ CATEGORIES = "ABCDEFGX"
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--freeze", required=True)
+    p.add_argument("--freeze", default=os.path.dirname(FREEZE))
     p.add_argument("--errors", required=True)
     p.add_argument("--out", required=True)
     args = p.parse_args()

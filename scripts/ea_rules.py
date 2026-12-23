@@ -79,7 +79,8 @@ def linker(a, log):
 
 
 def abi(a, rt):
-    out = os.path.join(a["run_dir"], "code", a["tag"] + ".out")
+    out = os.path.join(a["run_dir"], "code", a["tag"] + ".out")  # test output of the run; not in the repository,
+    # where the labels use the retest's failures (rt["orig"]) only
     text = open(out, errors="replace").read() if os.path.exists(out) else ""
     text += "\n".join(rt.get("orig", {}).get("fails", []))
     m = ABI_RE.search(text)

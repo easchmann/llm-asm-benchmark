@@ -19,13 +19,13 @@ import tempfile
 import concurrent.futures
 
 from heldout_recheck import MAIN, check, verdict
+from paths import final_file
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--endpoint", required=True)
     p.add_argument("--heldout", required=True)
-    p.add_argument("--codes", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--times", type=int, default=3)
     p.add_argument("--jobs", type=int, default=4)
@@ -37,8 +37,7 @@ def main():
     for h in csv.DictReader(open(a.heldout)):
         if h["heldout"] == "fail" or (a.nan_only and h["fail_nanguard_only"] == "1"):
             r = final[h["run"], h["cell"]]
-            base = os.path.join(a.codes, h["run"], "code", f"{h['cell']}.r{r['final_round']}")
-            path = base + (".S" if os.path.exists(base + ".S") else ".c")
+            path = final_file(h["run"], h["cell"])
             todo.append((h, path))
 
     def one(t):

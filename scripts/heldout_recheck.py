@@ -161,7 +161,8 @@ def same_code(path, want):
     text = open(path).read()
     body = text.rstrip()
     wanted = {hashlib.sha256((body + tail).encode()).hexdigest()[:12] for tail in ("",) + tuple("\n" * k for k in range(1, 12))}
-    return want is None or want in wanted or hashlib.sha256(text[:-1].encode()).hexdigest()[:12] == want
+    return (want is None or want in wanted or hashlib.sha256(text[:-1].encode()).hexdigest()[:12] == want
+            or hashlib.sha256(text.encode()).hexdigest()[:12] == want)
 
 
 def answers_main(args):

@@ -22,7 +22,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import llm_client
-from ea_common import OUT, RUNS, kernel_dir
+from ea_common import OUT, RUNS, asm_file, kernel_dir
 from gen_desc import ROOT, THINK_RE
 
 RUBRIC = open(os.path.join(ROOT, "prompts", "error_rubric.md")).read()
@@ -52,7 +52,7 @@ def evidence(row, blind=False):
     run_dir = RUNS[row["run"]]
     kdir = kernel_dir(row["kernel"])
     spec = json.load(open(os.path.join(kdir, "spec.json")))
-    asm = read(os.path.join(run_dir, "code", row["tag"] + ".S")).splitlines()[:500]
+    asm = read(asm_file(row["run"], row["tag"])).splitlines()[:500]
     rt_path = os.path.join(OUT, "retest", row["run"], row["tag"] + ".json")
     rt = json.load(open(rt_path)) if os.path.exists(rt_path) else {}
     parts = [f"Function: {spec['signature']}", f"Memory layout: {spec['layout']}",

@@ -12,6 +12,7 @@ import sys
 from desc_repair import trajectories
 from gen_desc import load_records
 from md import heading, table
+from perf_run import answer_file
 
 POLYBENCH = {"atax", "bicg", "mvt", "gemm", "gemver", "2mm", "3mm", "gesummv", "syrk", "trmm",
              "jacobi1d", "jacobi2d", "heat3d"}
@@ -133,8 +134,8 @@ def main():
         n = calls = suspicious = 0
         for c in of(m):
             last = c[-1]
-            path = os.path.join(run_dirs[last["run"]], "code", f"{last['cell']}.r{last['round']}.S")
-            if last["stage"] != "pass" or not os.path.exists(path):
+            path = answer_file(run_dirs[last["run"]], last)
+            if last["stage"] != "pass" or not path or not path.endswith(".S"):
                 continue
             asm = open(path, errors="replace").read()
             sizes = {int(x) for s in last["sizes"] for x in re.findall(r"\d+", s)} - {0, 1, 2, 3, 4, 8}

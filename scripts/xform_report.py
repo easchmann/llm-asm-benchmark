@@ -18,10 +18,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_perf import Data, cells_of, geomean  # noqa: E402
 from perf_run import REFERENCE, SIZES, final, load_timings, valid_rows  # noqa: E402
+from paths import RESULTS  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOME = os.path.expanduser("~")
-MAIN = os.path.join(HOME, "llm-asm-benchmark", "results", "perf")
+MAIN = os.path.join(RESULTS, "perf")
 FREEZE = os.path.join(os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze")), "results")
 MODELS = [("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
           ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),

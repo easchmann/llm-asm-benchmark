@@ -17,10 +17,9 @@ from desc_perf import COUNTERS, Data, cells_of  # noqa: E402
 from md import table  # noqa: E402
 from perf_run import SIZES  # noqa: E402
 
-HOME = os.path.expanduser("~")
-NM = os.path.join(HOME, "llm-asm-newmodels", "results")
-RUNS = {"desc_claude": os.path.join(HOME, "llm-asm-claude", "results", "desc_claude"),
-        "desc_full": os.path.join(NM, "desc_full")}
+from paths import RESULTS, program_file, run_dir  # noqa: E402
+
+RUNS = {"desc_claude": run_dir("desc_claude"), "desc_full": run_dir("desc_full")}
 MODELS = [("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
           ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),
           ("desc_full", "moonshotai/Kimi-K3", "Kimi-K3"),
@@ -32,8 +31,8 @@ BASE = ["gcc-O2-v3", "gcc-O3-native", "gcc-O3-native-fastmath", "clang-O3-native
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--perf", default=os.path.join(NM, "perf"))
-    p.add_argument("--lib", default=os.path.join(HOME, "llm-asm-lib", "results", "perf_lib"))
+    p.add_argument("--perf", default=os.path.join(RESULTS, "perf"))
+    p.add_argument("--lib", default=os.path.join(RESULTS, "perf_lib"))
     p.add_argument("--out", required=True)
     p.add_argument("--models", choices=["main", *EXTRA], default="main",
                    help="main: the four models of the paper's counter table; mimo: MiMo only (later session)")
@@ -58,7 +57,7 @@ def main():
                 cell = next(pp for pp in data.programs if pp["run"] == run and pp.get("hash") == c["hash"]
                             and pp["kernel"] == k and pp.get("model") == model)
                 sel.append({"label": label, "role": role, "run": run, "model": model, "kernel": k, "hash": c["hash"],
-                            "file": cell["file"] if os.path.isabs(cell["file"]) else os.path.join(cell["run_dir"], "code", os.path.basename(cell["file"])), "cell": cell["cell"], "n_programs": len(mine),
+                            "file": program_file(cell), "cell": cell["cell"], "n_programs": len(mine),
                             "speedup_small": c["small"], "speedup_large": c["large"]})
     for k in KERNELS:
         for v in BASE:

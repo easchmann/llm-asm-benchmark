@@ -54,6 +54,7 @@ import perf_run as P
 from desc_repair import trajectories
 from gen_desc import C_FLAGS, ROOT, load_records
 from heldout_recheck import kernel_set
+from paths import FREEZE, code_file
 
 HARNESS_REV = "802cea0^"
 RUNS = ["desc_full", "desc_claude", "desc_thinking", "desc_viac", "desc_plan", "desc_refplan", "desc_spark", "desc_lib"]
@@ -192,8 +193,7 @@ class Checker:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--freeze", required=True)
-    p.add_argument("--codes", required=True, help="dir with <run>/code from scripts/answer_code.py")
+    p.add_argument("--freeze", default=os.path.dirname(FREEZE), help="the freeze folder (default freeze/)")
     p.add_argument("--out", required=True)
     p.add_argument("--jobs", type=int, default=8)
     p.add_argument("--long-seconds", type=int, default=3600)
@@ -228,8 +228,7 @@ def main():
         for cell, rounds in sorted(trajectories(load_records(os.path.join(args.freeze, "results", run))).items()):
             r = rounds[-1]
             if r["stage"] == "pass":
-                base = os.path.join(args.codes, run, "code", f"{r['cell']}.r{r['round']}")
-                path = next((base + e for e in (".S", ".c") if os.path.exists(base + e)), None)
+                path = code_file(run, r["cell"], r["round"], r.get("asm_sha"))
                 answers.append({"run": run, "cell": cell, "model": r["model"], "kernel": r["kernel"],
                                 "round": r["round"], "kernel_set": kernel_set(r["kernel"]), "path": path})
     assert all(a["path"] for a in answers), "answer code missing"

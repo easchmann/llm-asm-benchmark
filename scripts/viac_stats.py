@@ -2,8 +2,8 @@
 # Statistics: level effect (TOST, rates per level, level x variant tests), reasoning effects (for the TOST margin),
 # application and library-grade kernels against the textbook kernels (paired by variant, bootstrap over kernels)
 # usage: python3 scripts/viac_stats.py [--results DIR] [--lib-extra DIR ...] [--perms N] > report.md
-# --results: directory with desc_full, desc_claude, desc_thinking, desc_spark, desc_lib (default: this worktree's
-#   sibling ~/llm-asm-newmodels/results, or the freeze); --lib-extra: further desc_lib dirs whose shards are merged
+# --results: directory with desc_full, desc_claude, desc_thinking, desc_spark, desc_lib (default: freeze/results);
+#   --lib-extra: further desc_lib dirs whose shards are merged
 #   (identical lines are dropped, so shards that exist in both dirs count once)
 
 import argparse
@@ -19,6 +19,7 @@ from scipy import stats
 from desc_repair import trajectories
 from gen_desc import log_files
 from md import heading, table
+from paths import FREEZE
 
 LEVELS = ["L0", "L1", "L2", "L3"]
 VARIANTS = [
@@ -265,8 +266,8 @@ def pooled_two_sample(groups, final, n=2000, seed=0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--results", default=os.path.expanduser("~/llm-asm-newmodels/results"))
-    ap.add_argument("--lib-extra", nargs="*", default=[os.path.expanduser("~/llm-asm-lib/results/desc_lib")])
+    ap.add_argument("--results", default=FREEZE)
+    ap.add_argument("--lib-extra", nargs="*", default=[])
     ap.add_argument("--perms", type=int, default=10000)
     ap.add_argument("--json", help="write the main numbers to this file")
     args = ap.parse_args()

@@ -8,7 +8,6 @@ from desc_perf import Data, cells_of, geomean, bootstrap, kernel_geomean  # noqa
 from perf_run import SIZES  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOME = os.path.expanduser("~")
 MAIN = os.path.join(REPO, "results", "perf")
 LIB = os.path.join(REPO, "results", "perf_lib")
 UNTIMED = os.path.join(REPO, "results", "rebuild", "timing", "untimed", "perf")

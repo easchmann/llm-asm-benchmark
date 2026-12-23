@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_perf import Data  # noqa: E402
 from perf_run import SIZES  # noqa: E402
 
-MAIN = os.path.join(os.path.expanduser("~"), "llm-asm-benchmark", "results")
+from paths import RESULTS as MAIN  # noqa: E402
 # desc_thinking cells that repeat a variant of desc_full (default reasoning of MiMo, DeepSeek, Nemotron, GLM; Qwen
 # without reasoning) are not extra variants of the paper's 21
 DUPLICATES = {"XiaomiMiMo/MiMo-V2.6-Pro-RL", "deepseek-ai/DeepSeek-V4-Flash", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
