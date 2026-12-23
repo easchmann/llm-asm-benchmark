@@ -1,6 +1,6 @@
 import itertools
-import tables_common as t
-import tables_xform as X
+import speed_common as t
+import speed_xform as X
 from desc_perf import geomean
 
 data, cells = t.load()

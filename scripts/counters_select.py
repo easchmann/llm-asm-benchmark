@@ -35,7 +35,7 @@ def main():
     p.add_argument("--lib", default=os.path.join(RESULTS, "perf_lib"))
     p.add_argument("--out", required=True)
     p.add_argument("--models", choices=["main", *EXTRA], default="main",
-                   help="main: the four models of the paper's counter table; mimo: MiMo only (later session)")
+                   help="main: the four models of the main counter session; mimo: MiMo only (later session)")
     a = p.parse_args()
     models = MODELS if a.models == "main" else EXTRA[a.models]
     data = Data(a.perf, "med")

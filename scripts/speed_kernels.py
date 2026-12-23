@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # Speed per kernel, against the transformed-C controls and against OpenBLAS, for the five models with the fastest code
-# in their default setting (tables_common.FIVE) and Claude Sonnet 5.5:
+# in their default setting (speed_common.FIVE) and Claude Sonnet 5.5:
 #   perkernel/   speedup over gcc -O3 -march=native per textbook kernel (geomean over the passing cells), and gcc -O3
 #                over gcc -O2
 #   xform/       per kernel: fastest C control over gcc -O3 (xC/O3); per model the geomean speed over gcc -O3 (O3) and
 #                over the control (xC); intervals, fixed-compiler and best-of values (xform_results.json)
 #   lib/         OpenBLAS over gcc -O2 and the models over OpenBLAS per BLAS level and per kernel, overall with a 95%
 #                bootstrap interval over kernels (lib_results.json)
-# usage: python3 scripts/speed_tables.py [--out results/analysis]
+# usage: python3 scripts/speed_kernels.py [--out results/analysis]
 import argparse
 import json
 import os
 
-import tables_common as t
-import tables_lib as L
-import tables_xform as X
+import speed_common as t
+import speed_lib as L
+import speed_xform as X
 from desc_perf import bootstrap, kernel_geomean
 
 FIVE = [t.FIVE[0], t.FIVE[1], t.FIVE[3], t.FIVE[2], t.FIVE[4]]

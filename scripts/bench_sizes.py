@@ -26,7 +26,7 @@ Rules
 - A program with status timeout at a size (the timing process kills a run after 120 s wall / 300 s CPU, and the
   check above has the same limits) is run again in check mode at that size without those limits (--long-seconds wall and
   CPU, default 3600). If it then computes the correct result its status becomes ok_slow (counts as correct at the
-  benchmark size, the way the paper counts the programs that exceed the timing limit but compute the right result); any
+  benchmark size, the way the results count the programs that exceed the timing limit but compute the right result); any
   other outcome is kept (wrong_large, crash) and a run that exceeds even --long-seconds stays timeout, which does not
   count as correct. Results are cached in long_checks.jsonl.
 - Identical programs (same kernel and object hash) are checked once; check results are cached in checks.jsonl so that

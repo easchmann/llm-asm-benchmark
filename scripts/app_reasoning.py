@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-# Reasoning and description-level numbers of the application-kernel results (RQ5, paragraph after tab:spark), from
+# Reasoning and description-level numbers of the application-kernel results, from
 # the strict endpoint per cell (results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl):
 #  - thinking on - off for the three Claude models run both ways, strict pass rate, first try and after repair,
 #    application kernels (with a 95% CI) and textbook kernels (point estimate);
 #  - first-try pass rate per description level over all cells of the application run, strict and visible tests.
-# Strict rate: over all requested cells (unanswered cells fail). Visible tests: over the answered cells, as in tab:spark.
+# Strict rate: over all requested cells (unanswered cells fail). Visible tests: over the answered cells, as in app_lib_rates.py.
 # CI: bootstrap over kernels, paired by cell (kernel, level, repeat), 2000 resamples, seed 0, kernels in sorted order,
 # percentile with 2.5% cut from each tail (indices 50 and 1949). Point estimates are exact fractions; half-up rounding.
-# usage: python3 scripts/tables_spark_reasoning.py [--endpoint FILE] [--out results/tables/spark_reasoning]
+# usage: python3 scripts/app_reasoning.py [--endpoint FILE] [--out results/analysis/app_reasoning]
 
 import argparse
 import collections
@@ -69,7 +69,7 @@ def level_rates(cells, ok, answered_only):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", default=os.path.join(REPO, "results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl"))
-    ap.add_argument("--out", default=os.path.join(REPO, "results/tables/spark_reasoning"))
+    ap.add_argument("--out", default=os.path.join(REPO, "results/analysis/app_reasoning"))
     args = ap.parse_args()
     rows = [json.loads(l) for l in open(args.endpoint)]
     spark = [r for r in rows if r["run"] == "desc_spark"]

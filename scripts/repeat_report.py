@@ -140,7 +140,7 @@ def main():
                          "os": main_env[sess]["kernel"], "raw": raw, "norm": norm, "ref": rn / rm})
     print(f"{len(sample['drift'])} programs, {len(recs)} (program, size) pairs re-timed.\n")
     print("raw = time now / time in the main run; ref = gcc -O2 now / gcc -O2 in the main run's session; "
-          "normalised = raw / ref (speed over gcc -O2 now vs then, the quantity the paper combines).\n")
+          "normalised = raw / ref (speed over gcc -O2 now vs then, the quantity the speed results combine).\n")
     print("| group | pairs | median raw | median abs. dev. raw | median ref | median abs. dev. normalised | max abs. dev. normalised | normalised outside 5% |")
     print("|---|---|---|---|---|---|---|---|")
     def row(label, rs):

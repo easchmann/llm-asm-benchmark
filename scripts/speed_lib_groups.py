@@ -1,5 +1,5 @@
-import tables_common as t
-import tables_lib as L
+import speed_common as t
+import speed_lib as L
 from desc_perf import geomean
 
 GROUPS = [("BLAS-1 without nrm2", "axpy dot scal"), ("nrm2", "nrm2"), ("fused BLAS-2", "atax bicg gemver mvt"),

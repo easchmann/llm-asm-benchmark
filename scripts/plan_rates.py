@@ -4,7 +4,7 @@
 # level, repeat). Delta: difference to no plan in points, 95% CI from a bootstrap over kernels (2000 resamples, seed 0,
 # percentile: indices 50 and 1949 of the sorted resamples, i.e. 2.5% cut from each tail; kernels in sorted order; paired
 # by cell). Point estimates are exact fractions. Half-up rounding.
-# usage: python3 scripts/tables_plan.py [--out results/analysis/plan]
+# usage: python3 scripts/plan_rates.py [--out results/analysis/plan]
 # frozen records: FREEZE_DIR (default freeze/ in the repository)
 
 import argparse

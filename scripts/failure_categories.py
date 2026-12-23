@@ -3,7 +3,7 @@
 # failed attempts per cell (per_cell.md), per category without and with plans (plan.md), category shares per model
 # (shares.md), and the shares, repair transitions and bootstrap intervals in report.md. Repair transitions read the
 # frozen run records.
-# usage: python3 scripts/tables_failures.py [--out results/analysis/failures]
+# usage: python3 scripts/failure_categories.py [--out results/analysis/failures]
 # frozen records: FREEZE_DIR (default freeze/ in the repository)
 
 import argparse

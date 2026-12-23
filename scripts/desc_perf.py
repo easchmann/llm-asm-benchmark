@@ -539,7 +539,7 @@ def section_counters(cells, data):
 
 
 def section_kernels(cells, data, kernels):
-    heading("Appendix: per kernel and model (geomean speedup, [min, max])")
+    heading("Per kernel and model (geomean speedup, [min, max])")
     groups = sorted({c["group"] for c in cells})
     for size in SIZES:
         rows = []

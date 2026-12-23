@@ -4,7 +4,7 @@ import os
 import statistics
 import sys
 
-import tables_common as t
+import speed_common as t
 from perf_run import load_timings, valid_rows
 from desc_perf import bootstrap, geomean, kernel_geomean
 

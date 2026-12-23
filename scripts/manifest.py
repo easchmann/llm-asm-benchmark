@@ -63,7 +63,7 @@ MODELS = {
 SUFFIX = {"": ("default", ""), "@thinking-on": ("thinking on", ""), "@thinking-off": ("thinking off", " (no thinking)"),
           "@reasoning-none": ("reasoning none", " (no reasoning)"), "@reasoning-low": ("reasoning low", " (reasoning)"),
           "@reasoning-medium": ("reasoning medium", " (reasoning)")}
-# the 21 textbook variants of tab:pass: (run, variant)
+# the 21 textbook variants compared on the same kernels (cohort textbook-21): (run, variant)
 TAB_PASS = [("desc_claude", f"{m}@thinking-on") for m in ("claude-opus-5", "claude-opus-5-5", "claude-sonnet-5",
                                                           "claude-sonnet-5-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001")] \
     + [("desc_claude", f"{m}@thinking-off") for m in ("claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001")] \

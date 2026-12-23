@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Speed of each variant against Claude Opus 5 (thinking) on the same cells (matched reference)
-# usage: python3 scripts/tables_matched.py   (writes results/analysis/speed_matched/matched.json and report.md)
+# usage: python3 scripts/speed_matched.py   (writes results/analysis/speed_matched/matched.json and report.md)
 import collections
 import json
 import os
 
-import tables_common as t
+import speed_common as t
 from desc_perf import bootstrap, geomean
 
 OUT = os.path.join(t.REPO, "results", "analysis", "speed_matched")

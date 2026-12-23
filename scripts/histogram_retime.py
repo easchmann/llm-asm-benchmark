@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# histogram re-time against the main timings: the histogram cells of tab:perkernel (speed over gcc -O3, geomean over
+# histogram re-time against the main timings: the histogram cells of the per-kernel speed (speed_kernels.py) (speed over gcc -O3, geomean over
 # the passing cells) from each perf directory, and the per-program ratio of median times between the two sessions
 # usage: python3 scripts/histogram_retime.py RETIME_DIR [--perf results/perf] > report.md
 import argparse

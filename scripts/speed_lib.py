@@ -1,7 +1,7 @@
 import os
 import sys
 
-import tables_common as t
+import speed_common as t
 from desc_perf import Data, bootstrap, geomean, kernel_geomean
 
 LEVELS = t.BLAS

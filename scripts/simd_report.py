@@ -12,7 +12,7 @@ import os
 import random
 
 THRESHOLD = 0.5
-# (run, variant) of the 21 variants of tab:pass, in the order and with the names of the table
+# (run, variant) of the 21 textbook variants (cohort textbook-21), with their display names
 VARIANTS = [
     ("desc_claude", "claude-opus-5@thinking-on", "Claude Opus 5"),
     ("desc_claude", "claude-opus-5-5@thinking-on", "Claude Opus 5.5"),
@@ -140,7 +140,7 @@ def main():
     kernels = sorted({r["kernel"] for r in rows})
     lines = ["# Share of passing programs that are vectorised, per kernel\n",
              "Programs = final programs of the 21 variants that are strict-correct (strict_ok); share = dynamic packed share >= 0.5. "
-             f"Five strongest = first five rows of tab:pass: {', '.join(STRONGEST)}. static = packed arithmetic anywhere in the object file.\n",
+             f"Five strongest = the five variants with the highest strict pass rate: {', '.join(STRONGEST)}. static = packed arithmetic anywhere in the object file.\n",
              "| kernel | programs (all) | vectorised % (all) | static % (all) | programs (five) | vectorised % (five) | static % (five) | median share (all) |",
              "|---|---|---|---|---|---|---|---|"]
     for k in kernels:

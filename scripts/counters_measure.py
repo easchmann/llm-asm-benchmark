@@ -7,7 +7,7 @@
 # LOCK: the lock file every timing job holds; OUT: output directory of the counter session
 #   flock $LOCK python3 scripts/counters_measure.py --sel $OUT/selection.json \
 #       --out $OUT/perf [--reps 2] [--core 20] [--no-pad]
-# --test: allow another host (prototype; numbers not for the paper)
+# --test: allow another host (prototype; numbers not comparable)
 import argparse
 import json
 import os
@@ -90,7 +90,7 @@ class CounterBuilder(Builder):
         obj = os.path.join(self.obj_dir, h + ".o")
         # code layout: answers often have .text alignment 1, and their speed depends on the address modulo 64
         # (measured: up to 1.5x). Pad so that the program's entry point has the same address mod 64 as in the
-        # perf_run.py binary (kernels/desc/common/timing/bench.h harness), whose timings the paper reports.
+        # perf_run.py binary (kernels/desc/common/timing/bench.h harness), whose timings the speed results use.
         want = self.entry(kernel, h, main=True)
         have = self.entry(kernel, h, main=False, pad=0)
         pad = (want - have) % 64 if self.match_layout and want is not None and have is not None else 0

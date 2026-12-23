@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# list of the final passing programs of the textbook cells of tab:pass (cohort textbook-21) with the path of their code
+# list of the final passing programs of the textbook cells of the 21 textbook variants (cohort textbook-21) with the path of their code
 # usage: python3 scripts/simd_programs.py --endpoint strict_endpoint.jsonl --code answer_code_dir --out programs_in.jsonl [--cohort textbook-21]
 
 import argparse

@@ -52,7 +52,7 @@ def tokens(r):
     return max(u.get("prompt_tokens") or 0, cli) + (u.get("completion_tokens") or 0)
 
 
-def tokens_paper(r):  # the token count of the repair-vs-resampling comparison
+def tokens_budget(r):  # the token count of the repair-vs-resampling comparison
     u = r.get("usage") or {}
     return (u.get("prompt_tokens") or 0) + (u.get("completion_tokens") or 0)
 
@@ -85,7 +85,7 @@ def pass_at_k(cells, k):
     return sum(vals) / len(vals) if vals else float("nan")
 
 
-def retro_stats(cells, tok=tokens_paper):
+def retro_stats(cells, tok=tokens_budget):
     """repair: pass after repair at the mean token count of a full repair path T_rep.
     resampling: pass@k at k * t1 (t1 = mean first-try tokens), linearly interpolated at k_eff = T_rep / t1
     (pass@0 = 0; k_eff > 5 is capped at pass@5 and flagged)."""

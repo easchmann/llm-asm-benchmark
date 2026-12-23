@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# RQ5: application (desc_spark) and library-grade (desc_lib) kernels against the textbook kernels (desc_full for the
+# Application (desc_spark) and library-grade (desc_lib) kernels against the textbook kernels (desc_full for the
 # open-weight models, desc_claude for the Claude models), from the strict endpoint per cell:
 #  - per variant: pass rate on the visible tests (answered cells), difference to textbook (points), strict pass rate
 #    (all requested cells);
@@ -8,7 +8,7 @@
 #    each tail), and the same per variant;
 #  - per-variant rates quoted in the text.
 # Point estimates are exact fractions; half-up rounding.
-# usage: python3 scripts/tables_spark.py [--endpoint FILE] [--out results/analysis/spark]
+# usage: python3 scripts/app_lib_rates.py [--endpoint FILE] [--out results/analysis/app_lib_rates]
 
 import argparse
 import collections
@@ -97,7 +97,7 @@ def fmt_ci(d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", default=os.path.join(REPO, "results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl"))
-    ap.add_argument("--out", default=os.path.join(REPO, "results/analysis/spark"))
+    ap.add_argument("--out", default=os.path.join(REPO, "results/analysis/app_lib_rates"))
     args = ap.parse_args()
     rows = [json.loads(l) for l in open(args.endpoint)]
     textbook = [r for r in rows if r["run"] in TEXTBOOK_RUNS]
