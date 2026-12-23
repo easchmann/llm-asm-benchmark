@@ -12,7 +12,7 @@ Rules
   keyed by this hash and the kernel. The answer files are the ones recovered by scripts/answer_code.py.
 - Timing rows count if they are of type "timing", role "job", not dropped by an "invalidate" row (same session and
   block) and made with the harness that was current when the timing was done. That harness is the one of the commit
-  before the held-out change (HARNESS_REV): bench.c, ref.c, common/bench.h and common/check.h of that commit hash to the
+  before the held-out change (kernels/desc/common/timing): bench.c, ref.c, common/timing/bench.h and check.h hash to the
   harness ids in the rows (checked for every kernel, otherwise the script stops). The first timing session of the
   textbook set used an older harness; its rows are not used.
 - A row is final if it is not contended or has try >= MAX_TRIES (perf_run.final). If a program has several final rows
@@ -21,7 +21,7 @@ Rules
 - Timing data lookup: textbook kernels in results/perf, hydro kernels in results/desc_spark/perf, library kernels in
   results/perf_lib; programs.jsonl of the same directory is used as a cross-check (run, cell, round -> hash).
 - Programs without a final timing row at a size are run in check mode here: executable = bench.c + ref.c (compiled -O2
-  -I common, from the HARNESS_REV files) + the answer object, run under the harness limits (120 s wall, 300 s CPU, 4000
+  -I common/timing -I common) + the answer object, run under the harness limits (120 s wall, 300 s CPU, 4000
   MB address space). The row is marked source "check". No time is taken from these runs.
 - A program with status timeout at a size (the timing process kills a run after 120 s wall / 300 s CPU, and the
   check above has the same limits) is run again in check mode at that size without those limits (--long-seconds wall and
@@ -52,22 +52,12 @@ import time
 
 import perf_run as P
 from desc_repair import trajectories
-from gen_desc import C_FLAGS, ROOT, load_records
+from gen_desc import C_FLAGS, DESC, ROOT, load_records
 from heldout_recheck import kernel_set
 from paths import FREEZE, code_file
 
-HARNESS_REV = "802cea0^"
 RUNS = ["desc_full", "desc_claude", "desc_thinking", "desc_viac", "desc_plan", "desc_refplan", "desc_spark", "desc_lib"]
 TIMING_DIR = {"textbook": "results/perf", "spark": "results/desc_spark/perf", "library": "results/perf_lib"}
-
-
-def harness_source(dest):
-    """kernels/desc as of HARNESS_REV"""
-    shutil.rmtree(dest, ignore_errors=True)
-    os.makedirs(dest)
-    tar = subprocess.run(["git", "-C", ROOT, "archive", HARNESS_REV, "kernels/desc"], capture_output=True, check=True)
-    subprocess.run(["tar", "-x", "-C", dest], input=tar.stdout, check=True)
-    return os.path.join(dest, "kernels", "desc")
 
 
 def harness_ids(desc):
@@ -75,7 +65,7 @@ def harness_ids(desc):
     for k in sorted(d for d in os.listdir(desc) if os.path.exists(os.path.join(desc, d, "bench.c"))):
         x = hashlib.sha256()
         for path in (os.path.join(desc, k, "bench.c"), os.path.join(desc, k, "ref.c"),
-                     os.path.join(desc, "common", "bench.h"), os.path.join(desc, "common", "check.h")):
+                     os.path.join(desc, "common", "timing", "bench.h"), os.path.join(desc, "common", "timing", "check.h")):
             x.update(open(path, "rb").read())
         h[k] = x.hexdigest()[:12]
     return h
@@ -113,7 +103,7 @@ def limits():
 
 
 class Checker:
-    """bench small|large check, built from the HARNESS_REV sources"""
+    """bench small|large check, built with the timing harness (kernels/desc/common/timing)"""
 
     def __init__(self, desc, work):
         self.desc, self.work = desc, work
@@ -126,7 +116,7 @@ class Checker:
             objs = []
             for src in ("bench.c", "ref.c"):
                 obj = os.path.join(d, src[:-2] + ".o")
-                subprocess.run(["gcc", "-O2", "-I", os.path.join(self.desc, "common"), "-c",
+                subprocess.run(["gcc", "-O2", "-I", os.path.join(self.desc, "common", "timing"), "-I", os.path.join(self.desc, "common"), "-c",
                                 os.path.join(self.desc, kernel, src), "-o", obj], check=True)
                 objs.append(obj)
             self.objs[kernel] = objs
@@ -203,7 +193,7 @@ def main():
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     work = args.work or os.path.join(args.out, "build")
-    desc = harness_source(os.path.join(work, "harness_src"))
+    desc = DESC
     ids = harness_ids(desc)
 
     timing = {}

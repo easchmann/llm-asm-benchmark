@@ -19,7 +19,7 @@ import subprocess
 from desc_analysis import short
 from gen_desc import DESC
 from md import heading, table
-from perf_run import LIBRARIES, SIZES, function_name, harness_id
+from perf_run import LIBRARIES, SIZES, TIMING_INC, function_name, harness_id
 
 PIN = ["taskset", "-c", "0-15"]
 
@@ -29,7 +29,7 @@ def build(work, kernel, variant):
     shim, cflags, lflags, _ = LIBRARIES[variant]
     d = os.path.join(work, kernel, harness_id(kernel), variant)
     os.makedirs(d, exist_ok=True)
-    inc = ["-I", os.path.join(DESC, "common")]
+    inc = TIMING_INC
     objs = {"bench": os.path.join(d, "bench.o"), "ref": os.path.join(d, "ref.o"),
             "bench_lib": os.path.join(d, "bench_lib.o"), "shim": os.path.join(d, "shim.o"),
             "shim_lib": os.path.join(d, "shim_lib.o")}

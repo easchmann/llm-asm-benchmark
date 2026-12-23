@@ -19,7 +19,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import perf_run  # noqa: E402
-from perf_run import (DESC, MAX_TRIES, SIZES, Builder, Machine, cpu_list, environment, final, function_name,  # noqa: E402
+from perf_run import (DESC, MAX_TRIES, SIZES, TIMING_INC, Builder, Machine, cpu_list, environment, final, function_name,  # noqa: E402
                       harness_id)
 
 CTR_INC = os.path.join(os.path.dirname(DESC), "counters")
@@ -72,7 +72,7 @@ class CounterBuilder(Builder):
         self.layout = {}
         self.match_layout = match_layout   # False: link as it comes (first session of layout_measure.py)
 
-    # the main timings' objects, linked with the counter bench.h (kernels/counters) instead of kernels/desc/common/bench.h
+    # the main timings' objects, linked with the counter bench.h (kernels/counters) instead of kernels/desc/common/timing/bench.h
     def exe(self, kernel, h):
         path = os.path.join(self.bin_dir, kernel, "ctr_" + harness_id(kernel), h)
         if os.path.exists(path):
@@ -81,7 +81,7 @@ class CounterBuilder(Builder):
             d = os.path.join(self.harness_dir, kernel)
             os.makedirs(d, exist_ok=True)
             bench, ref = os.path.join(d, "bench_ctr.o"), os.path.join(d, "ref.o")
-            subprocess.run(["gcc", "-O2", "-I", CTR_INC, "-I", os.path.join(DESC, "common"), "-c",
+            subprocess.run(["gcc", "-O2", "-I", CTR_INC, *TIMING_INC, "-c",
                             os.path.join(DESC, kernel, "bench.c"), "-o", bench], check=True, capture_output=True)
             subprocess.run(["gcc", "-O2", "-c", os.path.join(DESC, kernel, "ref.c"), "-o", ref], check=True)
             self.harness[kernel] = [bench, ref]
@@ -90,7 +90,7 @@ class CounterBuilder(Builder):
         obj = os.path.join(self.obj_dir, h + ".o")
         # code layout: answers often have .text alignment 1, and their speed depends on the address modulo 64
         # (measured: up to 1.5x). Pad so that the program's entry point has the same address mod 64 as in the
-        # perf_run.py binary (kernels/desc/common/bench.h harness), whose timings the paper reports.
+        # perf_run.py binary (kernels/desc/common/timing/bench.h harness), whose timings the paper reports.
         want = self.entry(kernel, h, main=True)
         have = self.entry(kernel, h, main=False, pad=0)
         pad = (want - have) % 64 if self.match_layout and want is not None and have is not None else 0
@@ -118,7 +118,7 @@ class CounterBuilder(Builder):
         if main:
             bench = os.path.join(d, "bench_main.o")
             if not os.path.exists(bench):
-                subprocess.run(["gcc", "-O2", "-I", os.path.join(DESC, "common"), "-c",
+                subprocess.run(["gcc", "-O2", *TIMING_INC, "-c",
                                 os.path.join(DESC, kernel, "bench.c"), "-o", bench], check=True, capture_output=True)
             objs = [bench, os.path.join(d, "ref.o")]
         else:

@@ -3,15 +3,14 @@
 # timings through gcc -O2 of each session: speed over gcc -O2 = (median gcc -O2 time of the control sessions) / time.
 #   1. per kernel and size: times of the C builds, the control (fastest of the transformed and the reference builds
 #      gcc -O3, gcc -O3 -ffast-math, clang -O3), session-to-session spread
-#   2. the table of the paper (tab:xform): xC/O3 and, per model, geomean speed over gcc -O3 and over the control
+#   2. per kernel and size: xC/O3 and, per model, geomean speed over gcc -O3 and over the control
 #   3. the fastest passing assembly of each kernel against the control
-# usage: python3 scripts/xform_report.py DIR [--paper SECTIONS/appendix.tex] > DIR/report.md
+# usage: python3 scripts/xform_report.py DIR > DIR/report.md
 import argparse
 import collections
 import json
 import math
 import os
-import re
 import statistics
 import sys
 
@@ -30,22 +29,9 @@ ORDER = ["2mm", "3mm", "trmm", "gemm", "syrk", "bicg", "mvt", "atax", "gemver", 
 REFERENCE_BUILDS = ["gcc-O3-native", "gcc-O3-native-fastmath", "clang-O3-native"]
 
 
-def paper_table(path):
-    text = open(path).read()
-    body = text[text.index("\\label{tab:xform}"):]
-    body = body[:body.index("\\end{tabular}")]
-    out = {}
-    for line in body.splitlines():
-        m = re.match(r"\s*(\w+) & (.*?)\\\\", line)
-        if m and m.group(1) in ORDER:
-            out[m.group(1)] = [tuple(float(x) for x in cell.split("/")) for cell in m.group(2).split("&")]
-    return out
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("dir")
-    p.add_argument("--paper", default=os.path.join(os.environ.get("PAPER_SECTIONS", "paper/sections"), "appendix.tex"))
     a = p.parse_args()
     rows = load_timings(a.dir)
     envs = [r for r in rows if r.get("type") == "env"]
@@ -96,11 +82,10 @@ def main():
     print(f"\nRatio control / main: median {statistics.median(drift):.3f}, min {min(drift):.3f}, max {max(drift):.3f} "
           f"over {len(drift)} kernel-size pairs.\n")
 
-    paper = paper_table(a.paper) if os.path.exists(a.paper) else {}
     table = {}
-    print("## Table of the appendix (small / large)\n")
+    print("## Speed against the control per kernel (small / large)\n")
     print("xC/O3 = control over gcc -O3 on the reference; O3 = geomean speed of a model's passing cells over gcc -O3; "
-          "xC = the same over the control. Each cell: this run (paper).\n")
+          "xC = the same over the control.\n")
     head = ["kernel", "xC/O3"] + [f"{m[2]} {c}" for m in MODELS for c in ("O3", "xC")]
     print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
     for k in kernels:
@@ -116,21 +101,8 @@ def main():
                 xc.append(g / (ref[k, s] / control[k, s]))
             vals += [o3, xc]
         table[k] = vals
-        pp = paper.get(k)
-        cell = lambda i: f"{vals[i][0]:.1f} / {vals[i][1]:.1f}" + (f" ({pp[i][0]} / {pp[i][1]})" if pp else "")
+        cell = lambda i: f"{vals[i][0]:.1f} / {vals[i][1]:.1f}"
         print("| " + " | ".join([k] + [cell(i) for i in range(len(vals))]) + " |")
-    if paper:
-        diffs = [(k, i, s, table[k][i][s], paper[k][i][s]) for k in table if k in paper for i in range(7) for s in range(2)]
-        off = [d for d in diffs if abs(d[3] - d[4]) > 0.051 + 0.01 * d[4]]
-        print(f"\nCells differing from the paper by more than rounding (0.05 plus 1%): {len(off)} of {len(diffs)}.\n")
-        print("| column | kernel | size | this run | paper |\n|---|---|---|---|---|")
-        names = ["xC/O3"] + [f"{m[2]} {c}" for m in MODELS for c in ("O3", "xC")]
-        for k, i, s, mine, theirs in sorted(off, key=lambda d: -abs(d[3] / d[4] - 1))[:40]:
-            print(f"| {names[i]} | {k} | {SIZES[s]} | {mine:.2f} | {theirs} |")
-        o3_only = [d for d in diffs if d[1] in (1, 3, 5)]
-        print(f"\nThe model O3 columns do not use the control sessions (main timings only): "
-              f"{sum(abs(d[3] - d[4]) > 0.051 + 0.01 * d[4] for d in o3_only)} of {len(o3_only)} cells differ from the paper.")
-
     print("\n## Fastest passing assembly against the control (speed over gcc -O2, main timings; control from the control sessions)\n")
     print("| kernel | size | fastest asm | model | control | asm / control | asm / gcc -O3 (main) |\n|---|---|---|---|---|---|---|")
     asm = [c for c in cells if c["passed"] and c["lang"] == "asm"]

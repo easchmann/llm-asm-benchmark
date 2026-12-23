@@ -23,7 +23,7 @@ import threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_perf import simd_profile
 from gen_desc import C_FLAGS, DESC
-from perf_run import BASELINES, STRIP, function_name, harness_id
+from perf_run import BASELINES, STRIP, TIMING_INC, function_name, harness_id
 from simd_label import INTEGER_KERNELS, classify, disassemble, weighted
 
 TIMEOUT = 3600
@@ -46,7 +46,7 @@ class Harness:
                 objs = []
                 for src in ("bench.c", "ref.c"):
                     obj = os.path.join(d, src[:-2] + ".o")
-                    subprocess.run(["gcc", "-O2", "-I", os.path.join(DESC, "common"), "-c", os.path.join(DESC, kernel, src),
+                    subprocess.run(["gcc", "-O2", *TIMING_INC, "-c", os.path.join(DESC, kernel, src),
                                     "-o", obj], check=True, capture_output=True)
                     objs.append(obj)
                 self.done[kernel] = objs

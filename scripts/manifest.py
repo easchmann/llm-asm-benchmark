@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # result manifest of the frozen data set: one row per (run, variant, kernel set) with the model id, display name,
 # reasoning setting, cells expected / attempted / answered / no answer / interrupted, pass first try and after repair,
-# and the paper's cohort; optional check against the pass-rate table of the paper (tab:pass)
-# usage: python3 scripts/manifest.py --results $FREEZE_DIR/results [--out manifest.csv] [--check-tab 05-results.tex]
+# and the cohort (the variants compared on the same kernels)
+# usage: python3 scripts/manifest.py [--results freeze/results] [--out manifest.csv]
 #
-# Definitions (as the paper's scripts: desc_repair.trajectories, desc_analysis.rate):
+# Definitions (as desc_repair.trajectories, desc_analysis.rate):
 #   attempted   cells with at least one record
 #   complete    cells with a complete try (last record has stop_reason); trajectories() keeps the last complete try
 #   answered    complete cells whose first round is not no_answer
@@ -26,6 +26,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from desc_repair import CATEGORY, classify, trajectories  # noqa: E402
 from gen_desc import load_records, log_files  # noqa: E402
+from paths import FREEZE  # noqa: E402
 
 RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_spark", "desc_lib", "desc_plan", "desc_refplan"]
 LEVELS = ["L0", "L1", "L2", "L3"]
@@ -41,7 +42,7 @@ SLICE = {"levels": ["L0", "L3"], "repeats": 2}
 SLICED = {("desc_thinking", "zai-org/GLM-5.3-Flash"), ("desc_thinking", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B"),
           ("desc_thinking", "XiaomiMiMo/MiMo-V2.6-Pro-RL")}
 
-# model id (gateway / CLI id) -> display name as in the paper, open-weight or not, default reasoning setting
+# model id (gateway / CLI id) -> display name, open-weight or not, default reasoning setting
 MODELS = {
     "claude-opus-5": ("Claude Opus 5", False),
     "claude-opus-5-5": ("Claude Opus 5.5", False),
@@ -58,7 +59,7 @@ MODELS = {
     "Qwen/Qwen3.8-27B": ("Qwen3.8-27B", True),
 }
 # variant suffix -> (reasoning setting, display suffix); "" = the model's default (reasoning on for the open-weight
-# models except Qwen, whose default in the paper is reasoning-none)
+# models except Qwen, whose default here is reasoning-none)
 SUFFIX = {"": ("default", ""), "@thinking-on": ("thinking on", ""), "@thinking-off": ("thinking off", " (no thinking)"),
           "@reasoning-none": ("reasoning none", " (no reasoning)"), "@reasoning-low": ("reasoning low", " (reasoning)"),
           "@reasoning-medium": ("reasoning medium", " (reasoning)")}
@@ -72,7 +73,7 @@ TAB_PASS = [("desc_claude", f"{m}@thinking-on") for m in ("claude-opus-5", "clau
     + [("desc_thinking", m) for m in ("deepseek-ai/DeepSeek-V4-Flash@reasoning-medium", "zai-org/GLM-5.3-Flash@reasoning-none",
                                       "XiaomiMiMo/MiMo-V2.6-Pro-RL@reasoning-none", "Qwen/Qwen3.8-27B@reasoning-low",
                                       "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B@reasoning-none")]
-# display names that differ from the generated ones (the paper's own spelling)
+# display names that differ from the generated ones 
 TAB_NAMES = {"Qwen/Qwen3.8-27B@reasoning-none": "Qwen3.8-27B", "zai-org/GLM-5.3-Flash@reasoning-none": "GLM-5.3-Flash (``no reasoning'')"}
 # runs whose cohort is "every variant in the run" (Spark and library-grade: 7 open-weight + 9 Claude = 16 variants)
 FULL_COHORT = {"desc_spark": "spark", "desc_lib": "library"}
@@ -87,7 +88,7 @@ def display(label):
     model, suffix = split_variant(label)
     name = MODELS[model][0]
     if model == "Qwen/Qwen3.8-27B" and suffix == "@reasoning-none":
-        return name  # Qwen's paper default
+        return name  # Qwen's default setting in this study
     return name + SUFFIX[suffix][1]
 
 
@@ -189,37 +190,10 @@ def rows_for(results, exclude=(), add=()):
     return rows
 
 
-def check_tab(rows, tex):
-    text = open(tex).read()
-    body = text.split(r"\label{tab:pass}")[1].split(r"\bottomrule")[0].split(r"\midrule")[1]
-    paper = {}
-    for line in body.strip().splitlines():
-        cols = [c.strip() for c in line.rstrip("\\ ").split("&")]
-        paper[cols[0]] = (int(cols[1]), int(cols[2]), int(re.sub(r"[^\d+-]", "", cols[3].replace("$", ""))))
-    ours = {r["display_name"]: (r["pass_first_try_pct"], r["pass_after_repair_pct"], r["delta_L3_L0_first_try_pts"])
-            for r in rows if r["cohort"] == "textbook-21"}
-    # the paper's spelling of a few names
-    alias = {"MiMo-V2.6-Pro-RL (no reasoning)": "MiMo-V2.6-Pro-RL (no reasoning)",
-             "Nemotron-3-Ultra (no reasoning)": "Nemotron-3-Ultra (no reasoning)"}
-    bad = 0
-    for name, want in paper.items():
-        got = ours.get(alias.get(name, name))
-        ok = got == want
-        bad += not ok
-        print(f"{'ok  ' if ok else 'DIFF'} {name:40s} paper {want} manifest {got}")
-    missing = set(ours) - set(paper)
-    for m in sorted(missing):
-        print(f"DIFF {m}: in the manifest's textbook cohort but not in tab:pass")
-    bad += len(missing)
-    print(f"tab:pass: {len(paper)} rows, {bad} differences")
-    return bad
-
-
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--results", required=True, help="directory holding desc_full, desc_claude, ... (the freeze)")
+    ap.add_argument("--results", default=FREEZE, help="directory holding desc_full, desc_claude, ... (default freeze/results)")
     ap.add_argument("--out", help="CSV file (default: stdout)")
-    ap.add_argument("--check-tab", help="LaTeX file with tab:pass to compare against")
     ap.add_argument("--exclude", nargs="*", default=[], help="shard files to leave out, as run/shard.jsonl")
     ap.add_argument("--add", nargs="*", default=[], help="extra shard files, as run=path")
     args = ap.parse_args()
@@ -230,8 +204,6 @@ def main():
     w.writerows(rows)
     if args.out:
         out.close()
-    if args.check_tab:
-        sys.exit(1 if check_tab(rows, args.check_tab) else 0)
 
 
 if __name__ == "__main__":

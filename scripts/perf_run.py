@@ -98,10 +98,17 @@ def kernel_group(names):
     return out
 
 
+# the timing harness: common/timing holds bench.h and the check.h the timings were made with (the check.h of the
+# commit before the held-out tests; the held-out code only takes effect with -DHELDOUT, so the timed binaries are the
+# same either way, but the harness id of every timing row is computed from these files)
+TIMING = os.path.join(DESC, "common", "timing")
+TIMING_INC = ["-I", TIMING, "-I", os.path.join(DESC, "common")]
+
+
 def harness_id(kernel):
     h = hashlib.sha256()
     for path in (os.path.join(DESC, kernel, "bench.c"), os.path.join(DESC, kernel, "ref.c"),
-                 os.path.join(DESC, "common", "bench.h"), os.path.join(DESC, "common", "check.h")):
+                 os.path.join(TIMING, "bench.h"), os.path.join(TIMING, "check.h")):
         h.update(open(path, "rb").read())
     return h.hexdigest()[:12]
 
@@ -241,7 +248,7 @@ class Builder:
             objs = []
             for src in ("bench.c", "ref.c"):
                 obj = os.path.join(d, src[:-2] + ".o")
-                subprocess.run(["gcc", "-O2", "-I", os.path.join(DESC, "common"), "-c",
+                subprocess.run(["gcc", "-O2", *TIMING_INC, "-c",
                                 os.path.join(DESC, kernel, src), "-o", obj], check=True)
                 objs.append(obj)
             self.harness[kernel] = objs

@@ -13,7 +13,7 @@ import os
 import random
 import sys
 
-from desc_plots import FAILURES, classify
+from desc_compare import FAILURES, classify
 from desc_repair import trajectories
 from gen_desc import load_records
 from md import heading, table

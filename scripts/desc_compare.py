@@ -8,10 +8,29 @@ import os
 import random
 import sys
 
-from desc_plots import FAILURES, classify
 from desc_repair import trajectories
 from gen_desc import load_records
 from md import heading, table
+
+# failure classes of a first try, from its stage and test output
+FAILURES = [("assembler error", "failA"), ("crash or timeout", "failB"),
+            ("ABI or memory violation", "failC"), ("wrong values, larger sizes only", "failD"),
+            ("wrong values, all sizes", "failE"), ("other (link, unfinished)", "failF")]
+
+
+def classify(r):
+    stage = r["stage"]
+    if stage in ("assemble_fail", "compile_fail"):
+        return "failA"
+    if stage in ("crash", "timeout"):
+        return "failB"
+    if stage != "wrong":
+        return "failF"
+    text = " ".join(r.get("test_failures") or [])
+    if any(s in text for s in ("callee-saved", "stack pointer", "outside the array", "input was modified")):
+        return "failC"
+    sizes = list((r.get("sizes") or {}).values())
+    return "failD" if sizes and sizes[0] == "pass" and "fail" in sizes else "failE"
 
 LEVELS = ["L0", "L1", "L2", "L3"]
 
