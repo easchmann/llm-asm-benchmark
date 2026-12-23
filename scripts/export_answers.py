@@ -26,7 +26,8 @@ from gen_desc import DESC, extract_asm, extract_c, load_records, sha  # noqa: E4
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FREEZE = os.environ.get("FREEZE_DIR", os.path.join(REPO, "freeze"))
-RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_spark", "desc_lib", "desc_plan", "desc_refplan"]
+RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_spark", "desc_lib", "desc_plan", "desc_refplan",
+        "desc_resample", "desc_renamed"]
 
 
 def matches(text, want):
@@ -55,8 +56,7 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="count only, copy nothing")
     a = p.parse_args()
     sources = sorted(d for d in glob.glob(a.sources) if os.path.isdir(d))
-    summary = []
-    sums = []
+    summary, sums = [], []
     for run in a.runs:
         records = load_records(os.path.join(FREEZE, "results", run))
         final = {id(rounds[-1]) for rounds in trajectories(records).values()}
@@ -113,18 +113,30 @@ def main():
                 w = csv.DictWriter(f, fieldnames=list(rows[0]))
                 w.writeheader()
                 w.writerows(rows)
-            for name in sorted(os.listdir(out_dir)):
-                if name != "manifest.csv":
-                    h = hashlib.sha256(open(os.path.join(out_dir, name), "rb").read()).hexdigest()
-                    sums.append(f"{h}  {run}/{name}")
-        summary.append((run, len(rows), count["matched"], count["raw"], count["missing"],
-                        count["matched final"], count["raw final"], count["missing final"]))
         print(f"{run}: {len(rows)} records with code: {count['matched']} code file, {count['raw']} from the reply, "
               f"{count['missing']} missing; final attempts: {count['matched final']} code file, "
               f"{count['raw final']} from the reply, {count['missing final']} missing; {count['renamed']} stored under their hash "
               "(cell and round answered twice)", flush=True)
     if a.dry_run:
         return
+    # SHA256SUMS and summary.md cover every run folder in OUT (also those exported by earlier calls), in RUNS order
+    present = [r for r in RUNS if os.path.exists(os.path.join(a.out, r, "manifest.csv"))]
+    present += sorted(r for r in os.listdir(a.out) if r not in present
+                      and os.path.exists(os.path.join(a.out, r, "manifest.csv")))
+    for run in present:
+        out_dir = os.path.join(a.out, run)
+        for name in sorted(os.listdir(out_dir)):
+            if name != "manifest.csv":
+                h = hashlib.sha256(open(os.path.join(out_dir, name), "rb").read()).hexdigest()
+                sums.append(f"{h}  {run}/{name}")
+        c = collections.Counter()
+        rows = list(csv.DictReader(open(os.path.join(out_dir, "manifest.csv"))))
+        for r in rows:
+            c[r["status"]] += 1
+            if r["final"] == "1":
+                c[r["status"] + " final"] += 1
+        summary.append((run, len(rows), c["matched"], c["raw"], c["missing"],
+                        c["matched final"], c["raw final"], c["missing final"]))
     with open(os.path.join(a.out, "SHA256SUMS"), "w") as f:
         f.write("\n".join(sums) + "\n")
     with open(os.path.join(a.out, "summary.md"), "w") as f:

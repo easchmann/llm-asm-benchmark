@@ -1,6 +1,6 @@
 # Generated programs of the frozen runs
 
-The code of every answer in the eight frozen runs (`freeze/results/<run>/calls/`): one file per record that has an
+The code of every answer in the ten frozen runs (`freeze/results/<run>/calls/`): one file per record that has an
 `asm_sha`, named `<cell>.r<round>.S` (`.c` in `desc_viac`). Made with
 
     python3 scripts/export_answers.py --sources "$HOME/llm-asm-*" --out answers
