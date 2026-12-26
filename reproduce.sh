@@ -25,7 +25,7 @@ numbers() {
     py scripts/check/rerun_cells.py --out $C/rerun_cells > /dev/null
     py scripts/check/manifest.py --out $A/manifest/manifest.csv
     # pass rates and repair per run; paired comparisons
-    for run in desc_full desc_claude desc_thinking desc_viac desc_spark desc_lib desc_plan desc_refplan desc_resample; do
+    for run in desc_full desc_claude desc_thinking desc_viac desc_lib desc_plan desc_refplan desc_resample; do
         py scripts/analyze/desc_analysis.py $R/$run > $A/runs/$run.md
     done
     py scripts/analyze/desc_thinking.py $R/desc_full $R/desc_thinking > $A/compare/reasoning_open.md
@@ -35,8 +35,7 @@ numbers() {
     py scripts/analyze/desc_compare.py $R/desc_full $R/desc_refplan > $A/compare/teacher_plan.md
     py scripts/analyze/plan_rates.py
     py scripts/analyze/viac_stats.py --json $A/compare/levels_and_sets.json > $A/compare/levels_and_sets.md
-    py scripts/analyze/app_lib_rates.py > /dev/null
-    py scripts/analyze/app_reasoning.py > /dev/null
+    py scripts/analyze/lib_rates.py > /dev/null
     py scripts/analyze/contamination.py --runs $R/desc_full $R/desc_claude --renamed $R/desc_renamed > $A/compare/contamination.md
     py scripts/analyze/resample.py retro > $A/resample/retro.md
     py scripts/analyze/resample.py budget --fresh $R/desc_resample --curves $A/resample/curves.csv > $A/resample/budget.md
@@ -49,7 +48,6 @@ numbers() {
     # speed
     py scripts/analyze/desc_perf.py $R/desc_full $R/desc_claude $R/desc_thinking $R/desc_viac --perf data/timing/textbook \
         --csv $A/speed/speedup_textbook.csv > $A/speed/textbook.md
-    py scripts/analyze/desc_perf.py $R/desc_spark --perf data/timing/application > $A/speed/application.md
     py scripts/analyze/desc_perf.py $R/desc_lib --perf data/timing/library --library data/timing/library > $A/speed/library.md
     py scripts/analyze/speed_kernels.py
     py scripts/analyze/speed_matched.py > /dev/null
@@ -74,8 +72,8 @@ numbers() {
 }
 
 check() {
-    # every final passing program of the eight main runs (from data/answers/), against the current harness
-    local runs="$R/desc_full $R/desc_claude $R/desc_thinking $R/desc_viac $R/desc_plan $R/desc_refplan $R/desc_spark $R/desc_lib"
+    # every final passing program of the seven main runs (from data/answers/), against the current harness
+    local runs="$R/desc_full $R/desc_claude $R/desc_thinking $R/desc_viac $R/desc_plan $R/desc_refplan $R/desc_lib"
     py scripts/check/heldout_recheck.py $runs --out $K/heldout --jobs 16 --csv $K/heldout/heldout.csv > $K/heldout/heldout.md
     py scripts/check/poison_recheck.py $runs --out $K/poison --jobs 16 > $K/poison/recheck.md
     py scripts/check/cpp_recheck.py $runs --out $K/cpp_recheck --jobs 8 > $K/cpp_recheck/cpp_recheck.md

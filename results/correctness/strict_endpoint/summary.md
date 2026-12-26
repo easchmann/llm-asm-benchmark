@@ -50,22 +50,6 @@ Rates are over all requested cells (unanswered cells count as failures). first =
 | desc_refplan | moonshotai/Kimi-K3.1-Pro | textbook | open-weight-7 | 480 | 480 | 99.6 | 100.0 | 99.6 | 100.0 | 0 |
 | desc_refplan | nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B | textbook | open-weight-7 | 480 | 480 | 42.9 | 84.8 | 42.7 | 84.4 | 0 |
 | desc_refplan | zai-org/GLM-5.3-Flash | textbook | open-weight-7 | 480 | 480 | 48.8 | 96.7 | 48.3 | 95.6 | 0 |
-| desc_spark | Qwen/Qwen3.8-27B@reasoning-none | spark | spark-16 | 180 | 180 | 0.6 | 1.7 | 0.6 | 1.7 | 0 |
-| desc_spark | XiaomiMiMo/MiMo-V2.6-Pro-RL | spark | spark-16 | 180 | 180 | 56.1 | 98.3 | 56.1 | 96.7 | 0 |
-| desc_spark | claude-haiku-4-5-20251001@thinking-off | spark | spark-16 | 180 | 180 | 0.6 | 11.7 | 0.0 | 11.1 | 5 |
-| desc_spark | claude-haiku-4-5-20251001@thinking-on | spark | spark-16 | 180 | 180 | 9.4 | 40.6 | 8.9 | 38.9 | 1 |
-| desc_spark | claude-haiku-5-5@thinking-on | spark | spark-16 | 180 | 180 | 82.2 | 98.9 | 77.8 | 93.3 | 0 |
-| desc_spark | claude-opus-5-5@thinking-on | spark | spark-16 | 180 | 180 | 87.2 | 97.2 | 87.2 | 97.2 | 0 |
-| desc_spark | claude-opus-5@thinking-off | spark | spark-16 | 180 | 180 | 57.2 | 88.9 | 56.7 | 87.8 | 0 |
-| desc_spark | claude-opus-5@thinking-on | spark | spark-16 | 180 | 180 | 93.3 | 100.0 | 93.3 | 100.0 | 0 |
-| desc_spark | claude-sonnet-5-5@thinking-on | spark | spark-16 | 180 | 180 | 92.2 | 100.0 | 92.2 | 100.0 | 0 |
-| desc_spark | claude-sonnet-5@thinking-off | spark | spark-16 | 180 | 180 | 20.0 | 73.9 | 18.3 | 66.1 | 2 |
-| desc_spark | claude-sonnet-5@thinking-on | spark | spark-16 | 180 | 180 | 88.9 | 98.9 | 74.4 | 80.6 | 0 |
-| desc_spark | deepseek-ai/DeepSeek-V4-Flash | spark | spark-16 | 180 | 180 | 2.2 | 16.7 | 2.2 | 16.1 | 0 |
-| desc_spark | moonshotai/Kimi-K3 | spark | spark-16 | 180 | 124 | 55.0 | 67.8 | 53.3 | 66.1 | 0 |
-| desc_spark | moonshotai/Kimi-K3.1-Pro | spark | spark-16 | 180 | 180 | 86.7 | 96.1 | 81.7 | 86.1 | 0 |
-| desc_spark | nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B | spark | spark-16 | 180 | 180 | 8.3 | 38.3 | 7.2 | 36.7 | 1 |
-| desc_spark | zai-org/GLM-5.3-Flash | spark | spark-16 | 180 | 180 | 22.8 | 81.1 | 22.2 | 76.1 | 1 |
 | desc_thinking | Qwen/Qwen3.8-27B@reasoning-low | textbook | textbook-21 | 480 | 471 | 8.3 | 50.8 | 8.3 | 49.0 | 0 |
 | desc_thinking | Qwen/Qwen3.8-27B@reasoning-none | textbook |  | 480 | 480 | 10.8 | 30.8 | 10.0 | 29.8 | 2 |
 | desc_thinking | XiaomiMiMo/MiMo-V2.6-Pro-RL | textbook |  | 96 | 96 | 64.6 | 100.0 | 63.5 | 97.9 | 0 |

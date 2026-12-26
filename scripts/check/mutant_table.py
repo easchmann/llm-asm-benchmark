@@ -7,8 +7,8 @@ Rules
 - held-out tests detect a variant if the control passes and at least one of the four main held-out configurations
   (seeds 1-3, misaligned) does not pass; the NaN guard-zone run is reported separately.
 - "either": detected by the visible tests or the held-out tests.
-- kernels named rn_* (renamed copies used for the contamination check) are listed separately and not part of the 131
-  variants of the textbook, application and library kernels. hand.S of every kernel is the known-good program; it must
+- kernels named rn_* (renamed copies used for the contamination check) are listed separately and not part of the
+  variants of the textbook and library kernels. hand.S of every kernel is the known-good program; it must
   pass everything.
 usage: python3 scripts/check/mutant_table.py --in mutants.jsonl --out DIR"""
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
@@ -44,8 +44,9 @@ def main():
                 "tests | detected by visible or held-out | missed by both | missed by both, caught by NaN guard |\n"
                 "|---|---|---|---|---|---|---|---|\n")
         total = collections.Counter()
-        for kset in ("textbook", "spark", "library", "all (131)", "renamed"):
-            xs = [t for t in table if t["set"] == kset or (kset == "all (131)" and t["set"] != "renamed")]
+        n_all = sum(t["set"] != "renamed" for t in table)
+        for kset in ("textbook", "library", f"all ({n_all})", "renamed"):
+            xs = [t for t in table if t["set"] == kset or (kset == f"all ({n_all})" and t["set"] != "renamed")]
             c = {"n": len(xs), "vis": sum(t["visible"] for t in xs), "miss": sum(not t["visible"] for t in xs),
                  "held": sum((not t["visible"]) and t["heldout"] for t in xs), "either": sum(t["either"] for t in xs),
                  "both": sum(not t["either"] for t in xs), "nan": sum((not t["either"]) and t["nanguard"] for t in xs)}

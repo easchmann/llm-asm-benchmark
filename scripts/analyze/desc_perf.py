@@ -24,11 +24,10 @@ from desc_thinking import load as load_variants
 from gen_desc import load_records
 from paths import TIMING_SETS
 from md import heading, table
-from perf_run import BASELINES, MAX_TRIES, REFERENCE, SIZES, final, load_timings, valid_rows
+from perf_run import MAX_TRIES, REFERENCE, SIZES, final, load_timings, valid_rows
 
 LEVELS = ["L0", "L1", "L2", "L3"]
 VARIANTS = ["gcc-O2-scalar", "gcc-O3-native", "gcc-O3-native-fastmath", "clang-O3-native", "hand"]
-FORTRAN_VARIANTS = ["fortran-spark", "fortran-ni", "fortran-spark-asis", "fortran-ni-asis"]
 LIBRARY_VARIANTS = ["openblas", "fftw"]
 AS_FAST, WITHIN, SLOW = 0.98, 0.5, 0.1
 ARITH_RE = re.compile(r"^(p?add|p?sub|p?mul|div|sqrt|fn?m(add|sub)|max|min|hadd|p?cmp|p?and|p?or|p?xor|ps[lr]|popcnt|"
@@ -334,37 +333,6 @@ def section_relative(cells, data):
            "vs gcc O3 native fast-math", "vs clang O3 native"], rows)
 
 
-def section_fortran(cells, data, kernels):
-    kernels = [k for k in kernels if any((k, v) in data.base_hash for v in FORTRAN_VARIANTS)]
-    if not kernels:
-        return
-    heading(f"Fortran baselines: speedup over {REFERENCE}")
-    print("The original Flash-X routines (Spark; NewImpl where it agrees with Spark) built with FFLAGS_OPT and called "
-          "through harness/hydro/fortran_shim.c. fortran-spark and fortran-ni keep the Flash-X arrays between calls and copy the "
-          "read-only pencil into them once (in/out state on every call); the -asis variants are the verification "
-          "wrappers, which allocate the arrays and copy the pencil on every call. Values < 1: slower than gcc on ref.c.\n")
-    for size in SIZES:
-        rows = [[k, fmt_time(data.ref(k, size))] +
-                [f"{data.ref(k, size) / data.base[k, v, size]:.2f}x" if data.ref(k, size) and data.base.get((k, v, size))
-                 else "-" for v in FORTRAN_VARIANTS] for k in kernels]
-        print(f"**{size}**\n")
-        table(["kernel", REFERENCE] + FORTRAN_VARIANTS, rows)
-    heading("LLM asm vs the Fortran: geomean of per-kernel ratios [95% CI]")
-    print("Ratios > 1 mean the LLM asm is faster than the Flash-X routine. Kernels with a Fortran baseline.\n")
-    asm = [c for c in cells if c["lang"] == "asm" and c["kernel"] in kernels]
-    rows = []
-    for g in sorted({c["group"] for c in asm}):
-        for size in SIZES:
-            a = by_kernel([c for c in asm if c["group"] == g], size)
-            row = [g, size]
-            for v in FORTRAN_VARIANTS[:2]:
-                pairs = {k: [(geomean(xs), data.ref(k, size) / data.base[k, v, size])] for k, xs in a.items()
-                         if data.base.get((k, v, size)) and data.ref(k, size)}
-                row += [fmt_ci(ratio_ci(pairs)), len(pairs)]
-            rows.append(row)
-    table(["asm model (run)", "size", "vs Spark Fortran", "kernels", "vs NewImpl Fortran", "kernels"], rows)
-
-
 def section_library(cells, data, lib, kernels):
     # kernels with a library baseline in lib, also those that --perf has no baselines for (e.g. cholesky, lu, fft)
     kernels = sorted({k for k in set(kernels) | {k for k, _ in lib.base_hash}
@@ -590,7 +558,6 @@ def main():
     section_wrong(cells)
     section_speed(cells)
     section_relative(cells, data)
-    section_fortran(cells, data, kernels)
     section_library(cells, data, lib, kernels)
     section_thinking(args.run_dirs, cells)
     section_repair(cells)

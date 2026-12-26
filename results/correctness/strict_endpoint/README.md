@@ -1,6 +1,6 @@
 # Strict endpoint per cell
 
-strict_endpoint.jsonl: one JSON line per requested cell (25,568 cells, eight runs); summary.md: per-variant strict rates, and the strict rates of the 21 textbook variants.
+strict_endpoint.jsonl: one JSON line per requested cell (22,688 cells, seven runs); summary.md: per-variant strict rates, and the strict rates of the 21 textbook variants.
 
 ## Command
 

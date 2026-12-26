@@ -28,14 +28,13 @@ from desc_repair import CATEGORY, classify, trajectories  # noqa: E402
 from gen_desc import load_records, log_files  # noqa: E402
 from paths import FREEZE  # noqa: E402
 
-RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_spark", "desc_lib", "desc_plan", "desc_refplan"]
+RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_lib", "desc_plan", "desc_refplan"]
 LEVELS = ["L0", "L1", "L2", "L3"]
 REPEATS = 5
 TEXTBOOK = ["axpy", "dot", "nrm2", "scal", "atax", "bicg", "gemver", "gesummv", "mvt", "trmv", "gemm", "2mm", "3mm",
             "syrk", "trmm", "jacobi1d", "jacobi2d", "heat3d", "prefix_sum", "histogram", "popcount", "spmv",
             "lower_bound", "sort8"]
 KERNEL_SETS = {"textbook": TEXTBOOK,
-               "spark": [k for k, c in CATEGORY.items() if c == "hydro"],
                "library": [k for k, c in CATEGORY.items() if c == "library"]}
 # desc_thinking default-reasoning control slices of GLM, Nemotron and MiMo: 24 kernels x L0, L3 x repeats 0-1
 SLICE = {"levels": ["L0", "L3"], "repeats": 2}
@@ -76,7 +75,7 @@ TAB_PASS = [("desc_claude", f"{m}@thinking-on") for m in ("claude-opus-5", "clau
 # display names that differ from the generated ones 
 TAB_NAMES = {"Qwen/Qwen3.8-27B@reasoning-none": "Qwen3.8-27B", "zai-org/GLM-5.3-Flash@reasoning-none": "GLM-5.3-Flash (no reasoning)"}
 # runs whose cohort is "every variant in the run" (Spark and library-grade: 7 open-weight + 9 Claude = 16 variants)
-FULL_COHORT = {"desc_spark": "spark", "desc_lib": "library"}
+FULL_COHORT = {"desc_lib": "library"}
 
 
 def split_variant(label):

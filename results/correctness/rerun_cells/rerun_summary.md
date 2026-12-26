@@ -6,7 +6,6 @@
 | desc_claude | 1 | 0 | 1 | 0 |
 | desc_viac | 37 | 0 | 0 | 0 |
 | desc_thinking | 110 | 0 | 1 | 0 |
-| desc_spark | 188 | 7 | 0 | 0 |
 | desc_lib | 198 | 0 | 1 | 0 |
 | desc_plan | 76 | 0 | 2 | 0 |
 | desc_refplan | 71 | 0 | 0 | 0 |

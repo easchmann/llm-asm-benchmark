@@ -3,12 +3,11 @@
 | kernel set | variants | detected by visible tests | missed by visible tests | missed ones caught by held-out tests | detected by visible or held-out | missed by both | missed by both, caught by NaN guard |
 |---|---|---|---|---|---|---|---|
 | textbook | 46 | 39 | 7 | 6 | 45 | 1 | 1 |
-| spark | 58 | 56 | 2 | 2 | 58 | 0 | 0 |
 | library | 27 | 25 | 2 | 2 | 27 | 0 | 0 |
-| all (131) | 131 | 120 | 11 | 10 | 130 | 1 | 1 |
+| all (73) | 73 | 64 | 9 | 8 | 72 | 1 | 1 |
 | renamed | 12 | 12 | 0 | 0 | 12 | 0 | 0 |
 
-Known-good programs (hand.S): 43, passing the visible and the four main held-out runs: 43; failing the NaN guard run: 0.
+Known-good programs (hand.S): 34, passing the visible and the four main held-out runs: 34; failing the NaN guard run: 0.
 
 ## Variants the visible tests miss
 
@@ -23,5 +22,3 @@ Known-good programs (hand.S): 43, passing the visible and the four main held-out
 | lu | pivot_window_256 | yes | seed1,seed2,seed3,align8 | caught |
 | mvt | aligned_y1 | yes | align8 | - |
 | mvt | second_block_y1 | yes | seed1,seed2,seed3,align8 | caught |
-| spark_flattening | aligned_store | yes | align8 | - |
-| spark_flattening | scratch_1026 | yes | seed1,seed2,seed3,align8 | caught |

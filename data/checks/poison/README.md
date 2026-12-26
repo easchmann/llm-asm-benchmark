@@ -1,18 +1,20 @@
 # Poisoned-register recheck
 
-Poisoned-register recheck (scripts/check/poison_recheck.py: ymm8-15, bits 64-255 of ymm0-7, rax, r10, r11 filled with a NaN pattern before the call; control build with the unchanged headers) of every final passing answer of the 8 runs.
+Poisoned-register recheck (scripts/check/poison_recheck.py: ymm8-15, bits 64-255 of ymm0-7, rax, r10, r11 filled with a NaN pattern before the call; control build with the unchanged headers) of every final passing answer of the 7 runs.
 
-Coverage check of data/checks/seed/recheck/recheck.jsonl and data/checks/seed/recheck_lib/recheck.jsonl on main against the 20,393 final passing answers (final attempt by time): `coverage.csv` (column covered_on_main). Covered: 14,430 answers (desc_claude 4,094, desc_viac 3,349, desc_full 2,548, desc_thinking 2,145, desc_spark 1,991, desc_lib 303). NOT covered on main and rechecked here: 5,963 answers: desc_plan 2,461 and desc_refplan 2,751 (never rechecked on main), desc_lib 667, desc_thinking 75, desc_spark 7 (the 5 Kimi-K3 spark_rkupdate programs and 2 others), desc_full 2 (GLM-5.3-Flash syrk L0 rep3, 3mm L3 rep4). `recheck.jsonl` = the rows taken over from main for covered answers plus the new rows; `recheck.md` = the tables of poison_recheck.py over all 8 runs.
+Coverage check of data/checks/seed/recheck/recheck.jsonl and data/checks/seed/recheck_lib/recheck.jsonl on main against the 18,395 final passing answers (final attempt by time): `coverage.csv` (column covered_on_main). Covered: 12,439 answers (desc_claude 4,094, desc_viac 3,349, desc_full 2,548, desc_thinking 2,145, desc_lib 303). NOT covered on main and rechecked here: 5,956 answers: desc_plan 2,461 and desc_refplan 2,751 (never rechecked on main), desc_lib 667, desc_thinking 75, desc_full 2 (GLM-5.3-Flash syrk L0 rep3, 3mm L3 rep4). `recheck.jsonl` = the rows taken over from main for covered answers plus the new rows; `recheck.md` = the tables of poison_recheck.py over all 7 runs.
 
-Result: all 20,393 control builds pass; 26 final passing answers fail when poisoned (desc_claude 7, desc_full 5, desc_plan 6, desc_thinking 8, desc_viac 0, desc_refplan 0, desc_spark 0, desc_lib 0; see recheck.md for the list).
+Result: all 18,395 control builds pass; 26 final passing answers fail when poisoned (desc_claude 7, desc_full 5, desc_plan 6, desc_thinking 8, desc_viac 0, desc_refplan 0, desc_lib 0; see recheck.md for the list).
 
 Rows taken over from the earlier recheck carry no hash of the code they were made with.
+
+The application kernels (desc_spark) were later removed from this repository: their rows were dropped from the files here and the reports regenerated from the stored rows without rebuilding anything. The Inputs and Run sections below describe the run as made, with desc_spark included.
 
 ## Command
 
 ```
 (coverage and seeding: python snippet in the rebuild, see coverage.csv; rows of data/checks/seed/recheck*/recheck.jsonl for covered answers copied into recheck.jsonl first)
-python3 scripts/check/poison_recheck.py data/freeze/results/desc_full ... (all 8 runs, as in heldout) --out data/checks/poison --jobs 16 > recheck.md
+python3 scripts/check/poison_recheck.py data/freeze/results/desc_full ... (all 7 runs, as in heldout) --out data/checks/poison --jobs 16 > recheck.md
 ```
 
 ## Inputs (SHA-256)

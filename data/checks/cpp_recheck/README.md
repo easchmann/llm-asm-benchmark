@@ -1,11 +1,13 @@
 # C-preprocessor rescue
 
-Sensitivity check of the .S convention (scripts/check/cpp_recheck.py): for every cell whose final round failed with a preprocessor error, the rounds that failed with it are rebuilt with '#' comment lines turned into '//' comments and checked as usual; a cell is rescued if one of those rounds then passes (upper bound). Run over all 8 runs on the recovered code. cpp_recheck.jsonl has one row per rebuilt round (730 rows), cpp_recheck.md the tables. The 609 rows that data/checks/seed/cpp_recheck/cpp_recheck.jsonl on main has for the same keys give identical verdicts (0 different); the other 121 rows are for runs main did not cover (desc_plan, desc_refplan, desc_lib) or cells that the time rule adds. The rescue flag per cell is used by strict_endpoint (field cpp_rescue); it does not change strict_ok.
+Sensitivity check of the .S convention (scripts/check/cpp_recheck.py): for every cell whose final round failed with a preprocessor error, the rounds that failed with it are rebuilt with '#' comment lines turned into '//' comments and checked as usual; a cell is rescued if one of those rounds then passes (upper bound). Run over all 7 runs on the recovered code. cpp_recheck.jsonl has one row per rebuilt round (367 rows), cpp_recheck.md the tables. The 249 rows that data/checks/seed/cpp_recheck/cpp_recheck.jsonl on main has for the same keys give identical verdicts (0 different); the other 118 rows are for runs main did not cover (desc_plan, desc_refplan, desc_lib) or cells that the time rule adds. The rescue flag per cell is used by strict_endpoint (field cpp_rescue); it does not change strict_ok.
+
+The application kernels (desc_spark) were later removed from this repository: their rows were dropped from the files here and the reports regenerated from the stored rows without rebuilding anything. The Inputs and Run sections below describe the run as made, with desc_spark included.
 
 ## Command
 
 ```
-python3 scripts/check/cpp_recheck.py data/freeze/results/<run> (all 8 runs) --out data/checks/cpp_recheck --jobs 3 > cpp_recheck.md
+python3 scripts/check/cpp_recheck.py data/freeze/results/<run> (all 7 runs) --out data/checks/cpp_recheck --jobs 3 > cpp_recheck.md
 ```
 
 ## Inputs (SHA-256)

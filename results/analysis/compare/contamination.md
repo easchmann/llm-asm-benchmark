@@ -85,13 +85,6 @@ If the models recalled PolyBench implementations, the PolyBench advantage should
 | GLM-5.3-Flash | 25% / 50% | -25 [-43, -9] | 83% / 83% | -0 [-13, +13] |
 | all models | 60% / 66% | -6 [-14, +1] | 83% / 87% | -5 [-10, +1] |
 
-## Spark: Flash-X port vs reimplementation (first try / after repair, cells)
-
-flattening and faceflux exist in both versions (same mathematics, different code); the paired columns use only these two kernels.
-
-| model | all 7 Flash-X port | both reimpl. | port (flat.+faceflux) | reimpl. (flat.+faceflux) | spark_flattening | ni_flattening | spark_faceflux | ni_faceflux |
-|---|---|---|---|---|---|---|---|---|
-
 (no replies in data/freeze/results/desc_renamed/raw)
 
 ## Renamed and restructured PolyBench variants vs the originals (same models, kernels, levels and repeats)

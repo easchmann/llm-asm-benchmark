@@ -30,7 +30,7 @@ import time
 
 from desc_repair import trajectories
 from gen_desc import C_FLAGS, KERNELS, load_records
-from paths import ANSWERS, COMMON, HYDRO, TIMING_H, TIMING_SETS, code_file
+from paths import ANSWERS, COMMON, TIMING_H, TIMING_SETS, code_file
 
 SIZES = ["small", "large"]
 BASELINES = {
@@ -41,26 +41,13 @@ BASELINES = {
     "clang-O3-native": ["clang", "-O3", "-march=native"],
 }
 REFERENCE = "gcc-O2-v3"
-# Fortran baselines of the hydro kernels: the original Flash-X routine, Spark or NewImpl, from the FFLAGS_OPT build of
-# harness/hydro/build_oracle.sh, called through harness/hydro/fortran_shim.c; "-asis" uses the oracle wrappers (allocate and copy per call)
-# mutants the benchmark input cannot reveal (their drivers catch them): the path they change is not taken on a
-# realistic pencil, so --selftest reports them instead of failing
+# mutants the benchmark input cannot reveal (their drivers catch them): the path they change is not taken on the
+# benchmark input, so --selftest reports them instead of failing
 BENCH_BLIND = {
-    ("ni_faceflux", "no_density_floor"): "the density floor (1e-12) is never reached",
-    ("ni_flattening", "wrong_constant"): "no cell falls in the steepness band where the constant matters",
-    ("spark_cfldt", "first_cell_skipped"): "the largest signal speed is not in cell 0",
-    ("spark_cfldt", "no_dbl_max_for_zero"): "needs a pencil at rest with zero sound speed",
-    ("spark_cfldt", "signed_velocity"): "the largest |u| is positive at the large size (caught at the small size)",
-    ("spark_riemann", "vacuum_faces_not_zeroed"): "no near-vacuum faces",
-    ("spark_shockdetect", "no_density_guard"): "the density guard (tiny = 1e-30) is never active",
     ("cholesky", "accepts_zero_pivot"): "the benchmark matrix is positive definite",
     ("cholesky", "zero_based_failure"): "the benchmark matrix is positive definite",
     ("lu", "stops_at_zero_pivot"): "the benchmark matrix has no zero pivot",
 }
-FORTRAN_LIB = os.path.join(HYDRO, "build", "O2", "liboracle.a")
-FORTRAN = {"spark_flattening": ["spark"], "ni_flattening": ["ni"], "spark_faceflux": ["spark"], "ni_faceflux": ["ni"],
-           **{k: ["spark", "ni"] for k in ("spark_weno", "spark_riemann", "spark_shockdetect", "spark_cfldt",
-                                           "spark_rkupdate")}}
 # library baselines (--libraries): the kernel computed by an expert library through a shim with the kernel's C signature
 # in harness/common; variant: (shim, compile flags, link flags, kernels)
 LIBRARIES = {"openblas": ("blas_shim.c", ["-I/usr/include/openblas"], ["-l:libopenblas.so.0"],
@@ -75,8 +62,8 @@ STRIP = ["--strip-all", "-R", ".comment", "-R", ".note.GNU-stack", "-R", ".note.
 
 
 # --kernels: restrict the kernels (baselines, selftest, canaries) to a group, so an out dir keeps its scope when it is
-# extended from a worktree with more kernels: data/timing/textbook = textbook (24), data/timing/application = textbook and application (33),
-# data/timing/library = all (37). Groups: textbook, hydro, library (CATEGORY in desc_repair.py), or kernel names.
+# extended from a worktree with more kernels: data/timing/textbook = textbook (24), data/timing/library = textbook and
+# library (28). Groups: textbook, library (CATEGORY in desc_repair.py), or kernel names.
 ONLY_KERNELS = None
 
 
@@ -90,8 +77,8 @@ def kernel_group(names):
     out = set()
     for n in names:
         if n == "textbook":
-            out |= {k for k, c in CATEGORY.items() if c not in ("hydro", "library")}
-        elif n in ("hydro", "library"):
+            out |= {k for k, c in CATEGORY.items() if c != "library"}
+        elif n == "library":
             out |= {k for k, c in CATEGORY.items() if c == n}
         else:
             out.add(n)
@@ -179,7 +166,6 @@ class Builder:
             os.makedirs(d, exist_ok=True)
         self.tmp = tempfile.mkdtemp(prefix="perf_build_")
         self.harness = {}
-        self.gfortran = set()
         self.libs = {}
 
     def compile(self, cmd, src):
@@ -213,20 +199,6 @@ class Builder:
         name = function_name(kernel)
         return self.compile([*BASELINES[variant], f"-Dref_{kernel}={name}"], os.path.join(KERNELS, kernel, "ref.c"))
 
-    def fortran(self, kernel, variant):
-        if not os.path.exists(FORTRAN_LIB):
-            return None, f"{FORTRAN_LIB} missing (harness/hydro/fetch_sources.sh, harness/hydro/build_oracle.sh)"
-        flags = [f"-DK_{kernel}"] + ["-DNI"] * ("-ni" in variant) + ["-DASIS"] * variant.endswith("-asis")
-        shim, tmp = os.path.join(self.tmp, "shim.o"), os.path.join(self.tmp, "x.o")
-        for cmd in (["gcc", "-O2", *flags, "-c", os.path.join(HYDRO, "fortran_shim.c"), "-o", shim],
-                    ["ld", "-r", shim, FORTRAN_LIB, "-o", tmp]):
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode:
-                return None, r.stderr[-2000:]
-        h = self.store(tmp, f"{kernel} {variant}".encode())   # the stripped code does not name the entry point
-        self.gfortran.add(h)
-        return h, ""
-
     def library(self, kernel, variant):
         shim, cflags, lflags, _ = LIBRARIES[variant]
         tmp = os.path.join(self.tmp, "x.o")
@@ -253,7 +225,7 @@ class Builder:
                 objs.append(obj)
             self.harness[kernel] = objs
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        libs = ["-lgfortran"] if h in self.gfortran else self.libs.get(h, [])
+        libs = self.libs.get(h, [])
         r = subprocess.run(["gcc", *self.harness[kernel], os.path.join(self.obj_dir, h + ".o"), "-o", path, *libs, "-lm"],
                            capture_output=True, text=True)
         return (path, "") if r.returncode == 0 else (None, r.stderr[-2000:])
@@ -317,10 +289,6 @@ def warm_up(builder, machine, log, seconds=WARMUP_SECONDS):
     log(f"warm-up: {n} discarded runs in {seconds} s")
 
 
-def fortran_variants(kernel):
-    return [f"fortran-{impl}{asis}" for impl in FORTRAN.get(kernel, []) for asis in ("", "-asis")]
-
-
 def library_variants(kernel, libraries):
     return [v for v, (*_, ks) in LIBRARIES.items() if kernel in ks] if libraries else []
 
@@ -344,10 +312,6 @@ def collect(run_dirs, builder, log, libraries=False, extras=()):
         h, err = builder.answer(os.path.join(KERNELS, kernel, "hand.S"))
         rows.append({"run": "baseline", "cell": f"{kernel}__hand", "kernel": kernel, "variant": "hand",
                      "lang": "asm", "hash": h, "build_error": err or None})
-        for variant in fortran_variants(kernel):
-            h, err = builder.fortran(kernel, variant)
-            rows.append({"run": "baseline", "cell": f"{kernel}__{variant}", "kernel": kernel, "variant": variant,
-                         "lang": "fortran", "hash": h, "build_error": err or None})
         for variant in library_variants(kernel, libraries):
             h, err = builder.library(kernel, variant)
             rows.append({"run": "baseline", "cell": f"{kernel}__{variant}", "kernel": kernel, "variant": variant,
@@ -417,7 +381,6 @@ def selftest(builder, machine, libraries=False):
     for kernel in kernels():
         programs = [(v, builder.baseline(kernel, v)[0]) for v in BASELINES]
         programs.append(("hand", builder.answer(os.path.join(KERNELS, kernel, "hand.S"))[0]))
-        programs += [(v, builder.fortran(kernel, v)[0]) for v in fortran_variants(kernel)]
         programs += [(v, builder.library(kernel, v)[0]) for v in library_variants(kernel, libraries)]
         for m in sorted(glob.glob(os.path.join(KERNELS, kernel, "mutants", "*.S"))):
             programs.append(("mutant " + os.path.basename(m)[:-2], builder.answer(m)[0]))
@@ -498,7 +461,7 @@ def main():
     p.add_argument("--selftest", action="store_true")
     p.add_argument("--stability", action="store_true")
     p.add_argument("--libraries", action="store_true", help="also time the LIBRARIES baselines")
-    p.add_argument("--kernels", nargs="+", help="only these kernels or groups (textbook, hydro, library); default all")
+    p.add_argument("--kernels", nargs="+", help="only these kernels or groups (textbook, library); default all")
     p.add_argument("--extra-programs", help="JSON lines of extra programs timed like baselines (see the usage above)")
     args = p.parse_args()
     global ONLY_KERNELS

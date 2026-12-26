@@ -23,9 +23,6 @@ CATEGORY = {
     "jacobi1d": "stencil", "jacobi2d": "stencil", "heat3d": "stencil",
     "prefix_sum": "integer", "histogram": "integer", "popcount": "integer",
     "spmv": "irregular", "lower_bound": "irregular", "sort8": "irregular",
-    "spark_flattening": "hydro", "ni_flattening": "hydro", "spark_shockdetect": "hydro", "spark_cfldt": "hydro",
-    "spark_weno": "hydro", "spark_riemann": "hydro", "spark_rkupdate": "hydro", "spark_faceflux": "hydro",
-    "ni_faceflux": "hydro",
     "fft": "library", "cholesky": "library", "lu": "library", "cg": "library",
     # renamed/restructured PolyBench variants (contamination check), same category as the original
     "rn_gemm": "blas3", "rn_trmm": "blas3", "rn_bicg": "blas2", "rn_mvt": "blas2", "rn_gesummv": "blas2",

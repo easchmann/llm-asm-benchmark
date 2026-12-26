@@ -24,7 +24,7 @@ def main():
     ap.add_argument("--size", default="large")
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
-    kernels = sorted(k for k, c in CATEGORY.items() if c not in ("hydro", "library") and not k.startswith("rn_"))
+    kernels = sorted(k for k, c in CATEGORY.items() if c != "library" and not k.startswith("rn_"))
     variants = [v for v in BASELINES if shutil.which(BASELINES[v][0])]
     harness = Harness(tempfile.mkdtemp(prefix="simd_harness_"))
     jobs = [(k, v) for k in kernels for v in variants]

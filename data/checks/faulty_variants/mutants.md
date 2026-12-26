@@ -84,21 +84,6 @@
 | mvt | textbook | second_block_y1 | pass | all: wrong | wrong |
 | mvt | textbook | swapped_y | wrong | all: wrong | wrong |
 | mvt | textbook | x2_not_transposed | wrong | all: wrong | wrong |
-| ni_faceflux | spark | hand | pass | pass | pass |
-| ni_faceflux | spark | centred_compression_test | wrong | all: wrong | wrong |
-| ni_faceflux | spark | modifies_input | wrong | all: wrong | wrong |
-| ni_faceflux | spark | no_density_floor | wrong | all: wrong | wrong |
-| ni_faceflux | spark | no_hlle_path | wrong | all: wrong | wrong |
-| ni_faceflux | spark | no_monotonicity_reset | wrong | all: wrong | wrong |
-| ni_faceflux | spark | viscosity_sign_flipped | wrong | all: wrong | wrong |
-| ni_faceflux | spark | wrong_guard_offset | wrong | all: wrong | wrong |
-| ni_flattening | spark | hand | pass | pass | pass |
-| ni_flattening | spark | centred_compression_test | wrong | all: wrong | wrong |
-| ni_flattening | spark | clobbers_rbx | wrong | all: wrong | wrong |
-| ni_flattening | spark | missing_zero_clamp | wrong | all: wrong | wrong |
-| ni_flattening | spark | one_sided_wide_difference | wrong | all: wrong | wrong |
-| ni_flattening | spark | wrong_constant | wrong | some seeds: wrong | pass |
-| ni_flattening | spark | wrong_guard_offset | wrong | all: wrong | wrong |
 | nrm2 | textbook | hand | pass | pass | pass |
 | nrm2 | textbook | missing_sqrt | wrong | all: wrong | wrong |
 | popcount | textbook | hand | pass | pass | pass |
@@ -127,58 +112,6 @@
 | scal | textbook | one_past_end | wrong | all: wrong | pass |
 | sort8 | textbook | hand | pass | pass | pass |
 | sort8 | textbook | missing_comparator | wrong | all: wrong | wrong |
-| spark_cfldt | spark | hand | pass | pass | pass |
-| spark_cfldt | spark | clobbers_rbx | wrong | all: wrong | wrong |
-| spark_cfldt | spark | first_cell_skipped | wrong | all: wrong | wrong |
-| spark_cfldt | spark | no_dbl_max_for_zero | wrong | all: wrong | wrong |
-| spark_cfldt | spark | rate_times_dx | wrong | all: wrong | wrong |
-| spark_cfldt | spark | signed_velocity | wrong | all: wrong | wrong |
-| spark_cfldt | spark | sound_speed_without_gamma | wrong | all: wrong | wrong |
-| spark_faceflux | spark | hand | pass | pass | pass |
-| spark_faceflux | spark | face_states_swapped | wrong | all: wrong | wrong |
-| spark_faceflux | spark | modifies_input | wrong | all: wrong | wrong |
-| spark_faceflux | spark | no_flattening | wrong | all: wrong | wrong |
-| spark_faceflux | spark | no_hlle_path | wrong | all: wrong | wrong |
-| spark_faceflux | spark | no_monotonicity_reset | wrong | all: wrong | wrong |
-| spark_faceflux | spark | no_viscosity | wrong | all: wrong | wrong |
-| spark_faceflux | spark | wrong_guard_offset | wrong | all: wrong | wrong |
-| spark_flattening | spark | hand | pass | pass | pass |
-| spark_flattening | spark | aligned_store | pass | misaligned only: crash | pass |
-| spark_flattening | spark | clobbers_rbx | wrong | all: wrong | wrong |
-| spark_flattening | spark | compression_test_reversed | wrong | all: wrong | wrong |
-| spark_flattening | spark | no_neighbour_min | wrong | all: wrong | wrong |
-| spark_flattening | spark | scratch_1026 | pass | all: wrong | wrong |
-| spark_flattening | spark | wrong_constant | wrong | align8/seed1: wrong | wrong |
-| spark_flattening | spark | wrong_guard_offset | wrong | all: wrong | wrong |
-| spark_flattening | spark | z_without_gamma | wrong | all: wrong | wrong |
-| spark_riemann | spark | hand | pass | pass | pass |
-| spark_riemann | spark | energy_flux_without_pressure | wrong | all: wrong | wrong |
-| spark_riemann | spark | energy_without_half | wrong | all: wrong | wrong |
-| spark_riemann | spark | left_state_from_wrong_cell | wrong | all: wrong | wrong |
-| spark_riemann | spark | modifies_input | wrong | all: wrong | wrong |
-| spark_riemann | spark | no_hlle_path | wrong | all: wrong | wrong |
-| spark_riemann | spark | one_sided_shock_flag | wrong | all: wrong | wrong |
-| spark_riemann | spark | vacuum_faces_not_zeroed | wrong | all: wrong | wrong |
-| spark_rkupdate | spark | hand | pass | pass | pass |
-| spark_rkupdate | spark | c1_c2_swapped | wrong | all: wrong | wrong |
-| spark_rkupdate | spark | clobbers_rbp | wrong | all: wrong | wrong |
-| spark_rkupdate | spark | flux_sign_flipped | wrong | all: wrong | wrong |
-| spark_rkupdate | spark | kinetic_energy_without_half | wrong | all: wrong | wrong |
-| spark_rkupdate | spark | no_eint_floor | wrong | all: wrong | wrong |
-| spark_rkupdate | spark | right_face_offset | wrong | all: wrong | wrong |
-| spark_shockdetect | spark | hand | pass | pass | pass |
-| spark_shockdetect | spark | centre_only_minimum | wrong | all: wrong | wrong |
-| spark_shockdetect | spark | clobbers_rbx | wrong | all: wrong | wrong |
-| spark_shockdetect | spark | no_density_guard | wrong | all: wrong | wrong |
-| spark_shockdetect | spark | pressure_test_without_half | wrong | all: wrong | wrong |
-| spark_shockdetect | spark | wrong_guard_offset | wrong | all: wrong | wrong |
-| spark_weno | spark | hand | pass | pass | pass |
-| spark_weno | spark | clobbers_rbx | wrong | all: wrong | wrong |
-| spark_weno | spark | no_extremum_check | wrong | all: wrong | wrong |
-| spark_weno | spark | no_pressure_floor | wrong | all: wrong | wrong |
-| spark_weno | spark | plus_face_uses_minus_weights | wrong | all: wrong | wrong |
-| spark_weno | spark | wrong_guard_offset | wrong | all: wrong | wrong |
-| spark_weno | spark | wrong_stencil_offset | wrong | all: wrong | wrong |
 | spmv | textbook | hand | pass | pass | pass |
 | spmv | textbook | x_indexed_by_k | wrong | all: wrong | wrong |
 | spmv | textbook | y_wrong_stack_slot | crash | all: crash | crash |

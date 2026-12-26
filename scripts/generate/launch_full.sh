@@ -4,7 +4,7 @@
 # running it again resumes: finished cells are skipped, sessions that still exist are left alone
 # DRY_RUN=1 prints the commands instead of starting sessions
 # ONLY="axpy atax ..." restricts every shard to these kernels (shards left with none are skipped)
-# KERNEL_LIST="k1 k2 ..." (or KERNEL_LIST=hydro) replaces the default kernel groups; each model's shards
+# KERNEL_LIST="k1 k2 ..." replaces the default kernel groups; each model's shards
 #   split the list between them (every 2nd kernel for kimi-1/2, every 3rd for glm-1/2/3)
 # KIMI_SHARDS=4 (with KERNEL_LIST) splits the list over kimi-1..4 instead (every 4th kernel)
 # new models (shards nemo-<i>, mimo-<i>, kpro-<i> and their *-none-<i> for i = 1..NM_SHARDS, default 3): each takes every
@@ -25,8 +25,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 G1="axpy atax gemm jacobi1d prefix_sum spmv dot gesummv"
 G2="scal bicg 2mm jacobi2d histogram lower_bound nrm2 trmv"
 G3="mvt gemver 3mm heat3d popcount sort8 syrk trmm"
-HYDRO="spark_flattening ni_flattening spark_shockdetect spark_cfldt spark_weno spark_riemann spark_rkupdate \
-spark_faceflux ni_faceflux"
 
 declare -A MODEL=(
     [kimi-1]=moonshotai/Kimi-K3 [kimi-2]=moonshotai/Kimi-K3 [kimi-3]=moonshotai/Kimi-K3 [kimi-4]=moonshotai/Kimi-K3
@@ -60,7 +58,6 @@ K=${KIMI_SHARDS:-2}
 declare -A PART=([kimi-1]="1 $K" [kimi-2]="2 $K" [kimi-3]="3 $K" [kimi-4]="4 $K" [glm-1]="1 3" [glm-2]="2 3" [glm-3]="3 3" [deepseek]="1 1" [qwen]="1 1")
 for s in $NEW; do PART[$s]="${s##*-} $NM"; done
 LIST=${KERNEL_LIST:-}
-[ "$LIST" = hydro ] && LIST=$HYDRO
 ALL="kimi-1 kimi-2 $([ "$K" = 4 ] && echo kimi-3 kimi-4 || true) glm-1 glm-2 glm-3 deepseek qwen"
 
 total=0

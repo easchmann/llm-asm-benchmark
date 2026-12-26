@@ -18,13 +18,12 @@ Three parts: `harness/` and `prompts/` run the experiment, `data/` holds what wa
 | `harness/common/` | `check.h` (test helpers, ABI trampoline, guard zones, held-out tests with `-DHELDOUT`), `check_int.h`, `numlib.h`, library shims |
 | `harness/common/timing/` | `bench.h` and the `check.h` the timings were made with (see "Timing harness") |
 | `harness/counters/` | `bench.h` with the hardware-counter events |
-| `harness/hydro/` | Fortran baselines of the application kernels (`fetch_sources.sh`, `build_oracle.sh`) |
 | `prompts/` | Prompt templates: assembly, C, plan, from-plan, repair, failure-label rubric |
 | `plans/claude-opus-5-5/` | Teacher plans |
-| `data/freeze/` | Records of the ten runs (one JSON line per model answer and test result); `SHA256SUMS` |
+| `data/freeze/` | Records of the nine runs (one JSON line per model answer and test result); `SHA256SUMS` |
 | `data/answers/` | The generated program of every record with code; `<run>/manifest.csv` maps cell, round and `asm_sha` to the file |
 | `data/checks/` | Check results: held-out tests, poisoned registers, benchmark sizes, preprocessor rescue, faulty variants; `seed/` the earlier rechecks whose rows the poison and preprocessor checks reused |
-| `data/timing/textbook`, `application`, `library` | Main timings of the textbook, application and library-grade kernels |
+| `data/timing/textbook`, `library` | Main timings of the textbook and library-grade kernels |
 | `data/timing/sessions/` | Side timing sessions: repeats, transformed-C controls, counters, untimed programs, runs over 120 s, library baselines |
 | `data/labels/` | Failure labels: rule labels, judge verdicts, hand labels, test drivers of the retest |
 | `data/simd_counts/` | Executed instruction counts for the SIMD label; definitions in its README |
@@ -36,8 +35,8 @@ Three parts: `harness/` and `prompts/` run the experiment, `data/` holds what wa
 | `scripts/` | All code, by stage (below) |
 
 Runs: `desc_full` (open-weight models), `desc_claude` (Claude models), `desc_thinking` (reasoning settings),
-`desc_viac` (C instead of assembly), `desc_plan` / `desc_refplan` (own plan / teacher plan), `desc_spark` (application
-kernels), `desc_lib` (library-grade kernels), `desc_resample` (fresh resamples for repair against resampling),
+`desc_viac` (C instead of assembly), `desc_plan` / `desc_refplan` (own plan / teacher plan), `desc_lib` (library-grade
+kernels), `desc_resample` (fresh resamples for repair against resampling),
 `desc_renamed` (renamed PolyBench kernels). A cell is (kernel, level, model, repeat); its final attempt is the one that
 finished last by its `time` field (`desc_repair.trajectories`).
 
@@ -80,7 +79,6 @@ session at a time:
 
     python3 scripts/time/perf_run.py data/freeze/results/desc_full data/freeze/results/desc_claude data/freeze/results/desc_thinking \
         data/freeze/results/desc_viac --core 20 --out data/timing/textbook
-    python3 scripts/time/perf_run.py data/freeze/results/desc_spark --core 20 --out data/timing/application
     python3 scripts/time/perf_run.py data/freeze/results/desc_lib --core 20 --libraries --out data/timing/library
 
 The side sessions (`data/timing/sessions/*/README.md`) use `perf_session.py`, `perf_unlimited.py`,
@@ -101,10 +99,9 @@ answers.
 - The READMEs in `data/` and `results/` record how each data set was made. Their Inputs and Run sections give the
   state at the time, on the machines and in the run directories used then (`answer_code` is the code later exported to
   `data/answers/`, `$FREEZE_DIR` is `data/freeze/`); their commands are written for this repository.
-- `data/freeze/manifest.csv` was written when the freeze was made, before the final attempt was defined by the `time`
-  field. Five Kimi-K3 cells of `spark_rkupdate` and one interrupted Qwen3.8-27B cell of `desc_spark` count differently
-  there; `results/analysis/manifest/manifest.csv` uses the current definition.
-- 28 non-final attempts have no code (`data/answers/<run>/manifest.csv`, status `missing`); every final attempt has its code.
+- `data/freeze/manifest.csv` was written when the freeze was made; `results/analysis/manifest/manifest.csv` recomputes
+  it and differs only in one display name (written with TeX quotes in the frozen file).
+- 7 non-final attempts have no code (`data/answers/<run>/manifest.csv`, status `missing`); every final attempt has its code.
 - `results/labels/summary.md`: its repair transitions are recomputed from the frozen records with the final
   attempt by time; the version made before the freeze (from an earlier copy of the records) differs by one or two
   transitions in rows A, C, D and E. The transitions in `results/analysis/failures/report.md` are unchanged.

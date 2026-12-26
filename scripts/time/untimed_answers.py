@@ -22,16 +22,11 @@ from gen_desc import load_records, sha  # noqa: E402
 from paths import FREEZE, REPO, TIMING_SETS, code_file  # noqa: E402
 
 PERF = {"desc_full": "textbook", "desc_thinking": "textbook", "desc_viac": "textbook", "desc_claude": "textbook",
-        "desc_spark": "application", "desc_lib": "library"}
+        "desc_lib": "library"}
 CELLS = [("desc_thinking", "sort8", "L0", "zai-org/GLM-5.3-Flash@reasoning-none", 0),
          ("desc_thinking", "trmm", "L0", "zai-org/GLM-5.3-Flash@reasoning-none", 4),
          ("desc_thinking", "trmm", "L1", "zai-org/GLM-5.3-Flash@reasoning-none", 4),
-         ("desc_thinking", "trmm", "L3", "zai-org/GLM-5.3-Flash@reasoning-none", 4),
-         ("desc_spark", "spark_rkupdate", "L0", "moonshotai/Kimi-K3", 1),
-         ("desc_spark", "spark_rkupdate", "L1", "moonshotai/Kimi-K3", 1),
-         ("desc_spark", "spark_rkupdate", "L0", "moonshotai/Kimi-K3", 2),
-         ("desc_spark", "spark_rkupdate", "L2", "moonshotai/Kimi-K3", 2),
-         ("desc_spark", "spark_rkupdate", "L1", "moonshotai/Kimi-K3", 4)]
+         ("desc_thinking", "trmm", "L3", "zai-org/GLM-5.3-Flash@reasoning-none", 4)]
 
 
 def attempts(records):

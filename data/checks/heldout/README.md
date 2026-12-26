@@ -1,17 +1,19 @@
 # Held-out recheck of the final passing answers
 
-Held-out recheck of every final passing answer of the 8 runs (textbook: desc_full, desc_claude, desc_thinking, desc_viac, desc_plan, desc_refplan; application: desc_spark; library: desc_lib): control build against the unchanged drivers, held-out build (-DHELDOUT) with seeds 1-3, the misaligned run (HELDOUT_ALIGN=8) and the NaN guard-zone run, exactly as scripts/check/heldout_recheck.py defines them. The final attempt of a cell is the one that finished last by its time field.
+Held-out recheck of every final passing answer of the 7 runs (textbook: desc_full, desc_claude, desc_thinking, desc_viac, desc_plan, desc_refplan; library: desc_lib): control build against the unchanged drivers, held-out build (-DHELDOUT) with seeds 1-3, the misaligned run (HELDOUT_ALIGN=8) and the NaN guard-zone run, exactly as scripts/check/heldout_recheck.py defines them. The final attempt of a cell is the one that finished last by its time field.
 
 Files: heldout.jsonl (cache: one row per answer, all configurations), heldout.csv (one row per final passing answer: run, model, kernel set, kernel, level, cell, passed first try or after repair, control, heldout verdict, failure kind, NaN-guard-only flag), heldout.md (the tables the script prints).
 
-Result: 20,393 final passing answers (17,425 textbook, 1,998 application, 970 library). Every control build passes again (no control mismatch). Held-out failures (four main configurations): textbook 104 cells, application 4, library 0; further 27 textbook answers fail only the NaN guard-zone run (reported separately, not part of the held-out verdict). Counts are over cells (answers), not distinct programs.
+Result: 18,395 final passing answers (17,425 textbook, 970 library). Every control build passes again (no control mismatch). Held-out failures (four main configurations): textbook 104 cells, library 0; further 27 textbook answers fail only the NaN guard-zone run (reported separately, not part of the held-out verdict). Counts are over cells (answers), not distinct programs.
+
+The application kernels (desc_spark) were later removed from this repository: their rows were dropped from the files here and the reports regenerated from the stored rows without rebuilding anything. The Inputs and Run sections below describe the run as made, with desc_spark included.
 
 Code files: data/answers/<run>/ (each file's hash is checked against the record by same_code).
 
 ## Command
 
 ```
-python3 scripts/check/heldout_recheck.py data/freeze/results/desc_full data/freeze/results/desc_claude data/freeze/results/desc_thinking data/freeze/results/desc_viac data/freeze/results/desc_plan data/freeze/results/desc_refplan data/freeze/results/desc_spark data/freeze/results/desc_lib --out data/checks/heldout --jobs 16 --csv data/checks/heldout/heldout.csv > data/checks/heldout/heldout.md
+python3 scripts/check/heldout_recheck.py data/freeze/results/desc_full data/freeze/results/desc_claude data/freeze/results/desc_thinking data/freeze/results/desc_viac data/freeze/results/desc_plan data/freeze/results/desc_refplan data/freeze/results/desc_lib --out data/checks/heldout --jobs 16 --csv data/checks/heldout/heldout.csv > data/checks/heldout/heldout.md
 ```
 
 ## Inputs (SHA-256)

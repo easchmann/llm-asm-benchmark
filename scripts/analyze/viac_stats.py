@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Statistics: level effect (TOST, rates per level, level x variant tests), reasoning effects (for the TOST margin),
-# application and library-grade kernels against the textbook kernels (paired by variant, bootstrap over kernels)
+# library-grade kernels against the textbook kernels (paired by variant, bootstrap over kernels)
 # usage: python3 scripts/analyze/viac_stats.py [--results DIR] [--lib-extra DIR ...] [--perms N] > report.md
-# --results: directory with desc_full, desc_claude, desc_thinking, desc_spark, desc_lib (default: data/freeze/results);
+# --results: directory with desc_full, desc_claude, desc_thinking, desc_lib (default: data/freeze/results);
 #   --lib-extra: further desc_lib dirs whose shards are merged
 #   (identical lines are dropped, so shards that exist in both dirs count once)
 
@@ -221,7 +221,7 @@ def holm(ps):
     return adj
 
 
-# ---------- application / library-grade vs textbook ----------
+# ---------- library-grade vs textbook ----------
 
 def two_sample(groups, final, n=2000, seed=0):
     # groups: label -> (textbook cells, other cells); kernels of each set resampled independently, the same
@@ -275,7 +275,7 @@ def main():
     R = args.results
     out = {}
 
-    runs = {r: load_cells([os.path.join(R, r)]) for r in ("desc_full", "desc_claude", "desc_thinking", "desc_spark")}
+    runs = {r: load_cells([os.path.join(R, r)]) for r in ("desc_full", "desc_claude", "desc_thinking")}
     runs["desc_lib"] = load_cells([os.path.join(R, "desc_lib")] + args.lib_extra)
     V = {label: [c for c in runs[run] if c[0]["model"] == model] for run, model, label in VARIANTS}
     labels = [l for _, _, l in VARIANTS]
@@ -369,9 +369,9 @@ def main():
     heading("Summary of the level tests")
     table(["endpoint", "test", "level main effect", "level x variant"], rows)
 
-    heading("Application and library-grade kernels minus textbook kernels "
+    heading("Library-grade kernels minus textbook kernels "
             "(per variant, 95% CI, kernels of each set resampled independently)")
-    for run, name in (("desc_spark", "application"), ("desc_lib", "library-grade")):
+    for run, name in (("desc_lib", "library-grade"),):
         groups = {}
         for r, model, l in VARIANTS:
             other = [c for c in runs[run] if c[0]["model"] == model]

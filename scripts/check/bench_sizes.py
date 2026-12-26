@@ -18,8 +18,7 @@ Rules
 - A row is final if it is not contended or has try >= MAX_TRIES (perf_run.final). If a program has several final rows
   for a size, the latest by time is used. status: ok, crash, timeout, wrong_large (wrong result at that size),
   link_fail, error.
-- Timing data lookup: textbook kernels in data/timing/textbook, hydro kernels in data/timing/application, library kernels in
-  data/timing/library; programs.jsonl of the same directory is used as a cross-check (run, cell, round -> hash).
+- Timing data lookup: textbook kernels in data/timing/textbook, library kernels in data/timing/library; programs.jsonl of the same directory is used as a cross-check (run, cell, round -> hash).
 - Programs without a final timing row at a size are run in check mode here: executable = bench.c + ref.c (compiled -O2
   -I common/timing -I common) + the answer object, run under the harness limits (120 s wall, 300 s CPU, 4000
   MB address space). The row is marked source "check". No time is taken from these runs.
@@ -57,8 +56,8 @@ from gen_desc import C_FLAGS, KERNELS, load_records
 from heldout_recheck import kernel_set
 from paths import COMMON, FREEZE, TIMING_H, TIMING_SETS, code_file
 
-RUNS = ["desc_full", "desc_claude", "desc_thinking", "desc_viac", "desc_plan", "desc_refplan", "desc_spark", "desc_lib"]
-TIMING_DIR = {"textbook": TIMING_SETS["textbook"], "spark": TIMING_SETS["application"], "library": TIMING_SETS["library"]}
+RUNS = ["desc_full", "desc_claude", "desc_thinking", "desc_viac", "desc_plan", "desc_refplan", "desc_lib"]
+TIMING_DIR = {"textbook": TIMING_SETS["textbook"], "library": TIMING_SETS["library"]}
 
 
 def harness_ids(desc):

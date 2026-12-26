@@ -50,22 +50,6 @@ control: rebuilt against the unchanged drivers; held-out: -DHELDOUT size tables,
 | Kimi-K3.1-Pro (desc_refplan) | textbook | 480 | 480 | 480 | 0 | 0.0% | 0 | 0 | 0 | 0 |
 | NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_refplan) | textbook | 407 | 407 | 405 | 2 | 0.5% | 2 | 0 | 1 | 3 |
 | GLM-5.3-Flash (desc_refplan) | textbook | 464 | 464 | 460 | 4 | 0.9% | 4 | 0 | 1 | 5 |
-| Qwen3.8-27B@reasoning-none (desc_spark) | spark | 3 | 3 | 3 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| MiMo-V2.6-Pro-RL (desc_spark) | spark | 177 | 177 | 177 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-haiku-4-5-20251001@thinking-off (desc_spark) | spark | 21 | 21 | 20 | 1 | 4.8% | 1 | 0 | 0 | 1 |
-| claude-haiku-4-5-20251001@thinking-on (desc_spark) | spark | 73 | 73 | 73 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-haiku-5-5@thinking-on (desc_spark) | spark | 178 | 178 | 178 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-opus-5-5@thinking-on (desc_spark) | spark | 175 | 175 | 175 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-opus-5@thinking-off (desc_spark) | spark | 160 | 160 | 159 | 1 | 0.6% | 1 | 0 | 0 | 1 |
-| claude-opus-5@thinking-on (desc_spark) | spark | 180 | 180 | 180 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-sonnet-5-5@thinking-on (desc_spark) | spark | 180 | 180 | 180 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-sonnet-5@thinking-off (desc_spark) | spark | 133 | 133 | 133 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| claude-sonnet-5@thinking-on (desc_spark) | spark | 178 | 178 | 178 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| DeepSeek-V4-Flash (desc_spark) | spark | 30 | 30 | 30 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| Kimi-K3 (desc_spark) | spark | 122 | 122 | 122 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| Kimi-K3.1-Pro (desc_spark) | spark | 173 | 173 | 173 | 0 | 0.0% | 0 | 0 | 0 | 0 |
-| NVIDIA-Nemotron-3-Ultra-550B-A55B (desc_spark) | spark | 69 | 69 | 67 | 2 | 2.9% | 2 | 0 | 0 | 2 |
-| GLM-5.3-Flash (desc_spark) | spark | 146 | 146 | 146 | 0 | 0.0% | 0 | 0 | 0 | 0 |
 | Qwen3.8-27B@reasoning-low (desc_thinking) | textbook | 244 | 244 | 235 | 9 | 3.7% | 2 | 7 | 0 | 9 |
 | Qwen3.8-27B@reasoning-none (desc_thinking) | textbook | 148 | 148 | 143 | 5 | 3.4% | 0 | 5 | 0 | 5 |
 | MiMo-V2.6-Pro-RL (desc_thinking) | textbook | 96 | 96 | 94 | 2 | 2.1% | 1 | 1 | 0 | 2 |
@@ -90,12 +74,10 @@ Does repair against the visible tests produce answers that fail more often on he
 
 | kernels | passed | answers | fail held-out | share | fail held-out or NaN guard | share |
 |---|---|---|---|---|---|---|
-| all | first try | 14833 | 48 | 0.32% | 62 | 0.42% |
-| all | after repair | 5560 | 60 | 1.08% | 73 | 1.31% |
+| all | first try | 13460 | 45 | 0.33% | 59 | 0.44% |
+| all | after repair | 4935 | 59 | 1.20% | 72 | 1.46% |
 | library | first try | 684 | 0 | 0.00% | 0 | 0.00% |
 | library | after repair | 286 | 0 | 0.00% | 0 | 0.00% |
-| spark | first try | 1373 | 3 | 0.22% | 3 | 0.22% |
-| spark | after repair | 625 | 1 | 0.16% | 1 | 0.16% |
 | textbook | first try | 12776 | 45 | 0.35% | 59 | 0.46% |
 | textbook | after repair | 4649 | 59 | 1.27% | 72 | 1.55% |
 
@@ -122,20 +104,11 @@ Does repair against the visible tests produce answers that fail more often on he
 | lower_bound | textbook | 716 | 1 | 0.1% | 0 |
 | lu | library | 249 | 0 | 0.0% | 0 |
 | mvt | textbook | 743 | 1 | 0.1% | 4 |
-| ni_faceflux | spark | 166 | 0 | 0.0% | 0 |
-| ni_flattening | spark | 255 | 1 | 0.4% | 0 |
 | nrm2 | textbook | 773 | 14 | 1.8% | 4 |
 | popcount | textbook | 764 | 3 | 0.4% | 0 |
 | prefix_sum | textbook | 774 | 2 | 0.3% | 0 |
 | scal | textbook | 793 | 12 | 1.5% | 0 |
 | sort8 | textbook | 709 | 0 | 0.0% | 0 |
-| spark_cfldt | spark | 268 | 0 | 0.0% | 0 |
-| spark_faceflux | spark | 158 | 0 | 0.0% | 0 |
-| spark_flattening | spark | 243 | 1 | 0.4% | 0 |
-| spark_riemann | spark | 207 | 1 | 0.5% | 0 |
-| spark_rkupdate | spark | 246 | 0 | 0.0% | 0 |
-| spark_shockdetect | spark | 245 | 1 | 0.4% | 0 |
-| spark_weno | spark | 210 | 0 | 0.0% | 0 |
 | spmv | textbook | 756 | 1 | 0.1% | 0 |
 | syrk | textbook | 688 | 5 | 0.7% | 0 |
 | trmm | textbook | 680 | 0 | 0.0% | 0 |
@@ -227,10 +200,6 @@ Does repair against the visible tests produce answers that fail more often on he
 | desc_refplan | gesummv__L1__zai-org_GLM-5.3-Flash__rep3 | first try | NaN guard only: wrong | 2 3 5 17 31 129 257 1021 | size 2: fail y: 1/2 wrong, max abs err nan |
 | desc_refplan | gesummv__L2__zai-org_GLM-5.3-Flash__rep4 | after repair | all: wrong | 2 3 | size 2: fail y: 2/2 wrong, max abs err 93.5361 |
 | desc_refplan | jacobi2d__L0__zai-org_GLM-5.3-Flash__rep2 | after repair | all: wrong | t2_n6 | size t2_n6: fail A: 16/36 wrong, max abs err 10.8166 |
-| desc_spark | ni_flattening__L3__claude-haiku-4-5-20251001@thinking-off__rep4 | first try | all: crash |  |  |
-| desc_spark | spark_riemann__L3__claude-opus-5@thinking-off__rep3 | first try | all: wrong | n65_nearfloor_hybrid_tiny n4099_nearfloor_hybrid_tiny | size n65_nearfloor_hybrid_tiny: fail flux: 290/330 wrong, max abs err 13.3872 |
-| desc_spark | spark_flattening__L2__nvidia_NVIDIA-Nemotron-3-Ultra-550B-A55B__rep0 | after repair | align8/seed1/seed3: wrong | n13_shock n127_tube | size n13_shock: fail flat: 1/13 wrong, max abs err 1 |
-| desc_spark | spark_shockdetect__L3__nvidia_NVIDIA-Nemotron-3-Ultra-550B-A55B__rep4 | first try | align8/seed1/seed2: wrong | n65_noise | size n65_noise: fail shock: 1/65 wrong, first at 64: got 1, want 0 |
 | desc_thinking | axpy__L0__Qwen_Qwen3.8-27B@reasoning-low__rep3 | after repair | misaligned only: crash |  |  |
 | desc_thinking | axpy__L1__Qwen_Qwen3.8-27B@reasoning-low__rep1 | after repair | misaligned only: crash |  |  |
 | desc_thinking | axpy__L2__Qwen_Qwen3.8-27B@reasoning-low__rep2 | after repair | misaligned only: crash |  |  |

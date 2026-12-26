@@ -135,7 +135,7 @@ def subset():
     rng = random.Random(SUBSET_SEED)
     cats = collections.defaultdict(list)
     for k, c in CATEGORY.items():
-        if c not in ("hydro", "library"):
+        if c != "library":
             cats[c].append(k)
     return sorted(k for c in sorted(cats) for k in rng.sample(sorted(cats[c]), 2))
 

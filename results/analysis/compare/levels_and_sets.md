@@ -192,34 +192,7 @@ Mean over the 21 variants: L3 - L0 -2.7 pts, 95% [-4, -1], 90% [-4, -1]
 | after repair | LR (stratum = variant x kernel fixed effects), 4791 cells in non-constant strata | chi2 = 18.6, df 3, p = 0.000328 | chi2 = 54.0, df 48, p = 0.257 |
 | after repair | permutation of levels within (variant, kernel, repeat), 2513 blocks, 10000 perms | p = 0.0004 | p = 0.0644 |
 
-## Application and library-grade kernels minus textbook kernels (per variant, 95% CI, kernels of each set resampled independently)
-
-## application kernels (desc_spark)
-
-| variant | cells | kernels | first % | repair % | - textbook, first | - textbook, repair |
-|---|---|---|---|---|---|---|
-| Claude Opus 5 | 180 | 9 | 93 | 100 | -5 [-13, +1] | +0 [+0, +0] |
-| Claude Opus 5.5 | 180 | 9 | 87 | 97 | -11 [-23, -2] | -3 [-7, +0] |
-| Kimi-K3.1-Pro | 180 | 9 | 87 | 96 | -12 [-30, +1] | -4 [-9, +0] |
-| Claude Sonnet 5.5 | 180 | 9 | 92 | 100 | -4 [-10, +0] | +1 [+0, +2] |
-| Claude Haiku 5.5 | 180 | 9 | 82 | 99 | -14 [-23, -6] | -1 [-3, +0] |
-| Claude Sonnet 5 | 180 | 9 | 89 | 99 | -2 [-10, +6] | -1 [-3, +0] |
-| Kimi-K3 | 124 | 8 | 80 | 98 | -7 [-27, +5] | -1 [-8, +1] |
-| Claude Opus 5 (no thinking) | 180 | 9 | 57 | 89 | -26 [-47, -7] | -10 [-26, +0] |
-| MiMo-V2.6-Pro-RL | 180 | 9 | 56 | 98 | -10 [-27, +5] | +0 [-3, +3] |
-| Claude Sonnet 5 (no thinking) | 180 | 9 | 20 | 74 | -42 [-57, -27] | -23 [-38, -11] |
-| Claude Haiku 4.5 | 180 | 9 | 9 | 41 | -44 [-55, -31] | -51 [-73, -30] |
-| GLM-5.3-Flash | 180 | 9 | 23 | 81 | -9 [-21, +1] | -3 [-15, +8] |
-| Claude Haiku 4.5 (no thinking) | 180 | 9 | 1 | 12 | -24 [-35, -15] | -54 [-65, -43] |
-| Nemotron-3-Ultra | 180 | 9 | 8 | 38 | -12 [-21, -3] | -26 [-49, -2] |
-| DeepSeek-V4-Flash | 180 | 9 | 2 | 17 | -18 [-24, -11] | -35 [-48, -22] |
-| Qwen3.8-27B | 180 | 9 | 1 | 2 | -8 [-13, -4] | -32 [-42, -22] |
-| mean over 16 variants |  |  |  |  | -16 [-23, -9] | -15 [-22, -9] |
-| all cells pooled | 2824 |  |  |  | -16 [-24, -10] | -16 [-23, -9] |
-
-Mean over 15 variants without Kimi-K3: first -16 [-23, -10], repair -16 [-23, -10]
-
-application: first-try pass rate by level over all variants' cells: L0 47%, L1 49%, L2 49%, L3 49%
+## Library-grade kernels minus textbook kernels (per variant, 95% CI, kernels of each set resampled independently)
 
 ## library-grade kernels (desc_lib)
 

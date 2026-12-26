@@ -15,8 +15,8 @@ API_KEY = os.environ.get("RIVAULT_API_KEY")
 BACKEND = os.environ.get("LLM_BACKEND", "http")   # claude-cli: scripts/lib/claude_cli.py, through the Claude subscription
 REQUEST_TIMEOUT = 900
 # LLM_STREAM=1: stream the answer (server-sent events) and assemble it here. The gateway cuts non-streamed requests
-# at 600 s (504), which loses every answer that takes longer; a streamed request is not cut (2026-11-12: MiMo
-# faceflux L0, 104k tokens in 1993 s). Same request otherwise; records get "stream": true.
+# at 600 s (504), which loses every answer that takes longer; a streamed request is not cut. Same request otherwise;
+# records get "stream": true.
 STREAM = os.environ.get("LLM_STREAM") == "1"
 
 # Retries for transient gateway failures (429/500/502/503/504, timeout, connection reset). Other HTTP errors and

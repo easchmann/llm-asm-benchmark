@@ -35,12 +35,11 @@ CONFIGS = {"seed1": {"HELDOUT_SEED": "1"}, "seed2": {"HELDOUT_SEED": "2"}, "seed
            "nanguard": {"HELDOUT_SEED": "1", "HELDOUT_GUARD": "nan"}}
 MAIN = ("seed1", "seed2", "seed3", "align8")  # the held-out verdict; nanguard (values read past an array are used)
                                               # is reported separately
-TEXTBOOK_HYDRO = ("spark_", "ni_")
 LIBRARY = ("cg", "cholesky", "fft", "lu")
 
 
 def kernel_set(kernel):
-    return "spark" if kernel.startswith(TEXTBOOK_HYDRO) else "library" if kernel in LIBRARY else "textbook"
+    return "library" if kernel in LIBRARY else "textbook"
 
 
 # The harness's limits (llm_runner.run_binary: 30 s CPU, 4,194,304,000 bytes of address space, 1,048,576,000 bytes of

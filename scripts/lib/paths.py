@@ -1,6 +1,6 @@
 # Locations in the repository. Every script reads its inputs and writes its outputs through these names.
 #   harness/    kernels (spec, description levels, drivers, references, faulty variants), common headers, the timing
-#               and counter headers, and the Fortran baselines of the application kernels
+#               and counter headers
 #   prompts/, plans/   prompt templates and the teacher plans
 #   data/       what was collected and measured: run records, programs, check results, timings, labels, instruction
 #               counts; written only by the run, check and timing steps
@@ -15,7 +15,6 @@ KERNELS = os.path.join(HARNESS, "kernels")        # one folder per kernel
 COMMON = os.path.join(HARNESS, "common")          # check.h, shims and headers of the correctness tests
 TIMING_H = os.path.join(COMMON, "timing")         # bench.h and the check.h the timings were made with
 COUNTERS_H = os.path.join(HARNESS, "counters")    # bench.h of the hardware-counter sessions
-HYDRO = os.path.join(HARNESS, "hydro")            # Fortran baselines of the application kernels
 PROMPTS = os.path.join(REPO, "prompts")
 PLANS = os.path.join(REPO, "plans")
 
@@ -24,15 +23,14 @@ FREEZE = os.path.join(DATA, "freeze", "results")  # frozen run records: <run>/ca
 ANSWERS = os.path.join(DATA, "answers")           # programs: <run>/<file>, <run>/manifest.csv
 NEW_RUNS = os.path.join(DATA, "runs")             # records of runs started with scripts/generate/run_desc.py
 TIMING = os.path.join(DATA, "timing")
-TIMING_SETS = {"textbook": os.path.join(TIMING, "textbook"), "application": os.path.join(TIMING, "application"),
-               "library": os.path.join(TIMING, "library")}
+TIMING_SETS = {"textbook": os.path.join(TIMING, "textbook"), "library": os.path.join(TIMING, "library")}
 SESSIONS = os.path.join(TIMING, "sessions")       # side timing sessions (repeat, xform, counters, untimed, ...)
 CHECKS = os.path.join(DATA, "checks")             # held-out, poison, benchmark sizes, preprocessor, faulty variants
 LABELS = os.path.join(DATA, "labels")             # failure labels: rules, judge verdicts, hand labels, drivers
 SIMD_COUNTS = os.path.join(DATA, "simd_counts")   # executed instruction counts of the SIMD label
 
 RESULTS = os.path.join(REPO, "results")
-RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_spark", "desc_lib", "desc_plan", "desc_refplan",
+RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_lib", "desc_plan", "desc_refplan",
         "desc_resample", "desc_renamed"]
 
 

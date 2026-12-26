@@ -1,8 +1,10 @@
 # Faulty variants: detection by the visible and the held-out tests
 
-Every known-good program (hand.S, 43) and every faulty variant (harness/kernels/*/mutants/*.S, 143: 131 on the textbook, application and library-grade kernels and 12 on the renamed kernels rn_*) built against the unchanged driver (visible tests) and the held-out drivers (seeds 1-3, misaligned, NaN guard). Files: mutants.jsonl (raw results), mutant_detection.csv (one row per variant), mutant_summary.md (counts and the list of the variants the visible tests miss), mutants.md (output of heldout_recheck.py --mutants).
+Every known-good program (hand.S, 34) and every faulty variant (harness/kernels/*/mutants/*.S, 85: 73 on the textbook and library-grade kernels and 12 on the renamed kernels rn_*) built against the unchanged driver (visible tests) and the held-out drivers (seeds 1-3, misaligned, NaN guard). Files: mutants.jsonl (raw results), mutant_detection.csv (one row per variant), mutant_summary.md (counts and the list of the variants the visible tests miss), mutants.md (output of heldout_recheck.py --mutants).
 
-Result: the visible tests detect 120 of the 131 variants and miss 11 (textbook 7 of 46, application 2 of 58, library-grade 2 of 27). The held-out tests (four main configurations) catch 10 of the 11 missed ones; the 11th (dot, tail_when_mod4) is caught only by the NaN guard run. Together visible and held-out main runs detect 130 of 131. All 43 known-good programs pass everything. The 12 variants of the renamed kernels are all detected by the visible tests.
+Result: the visible tests detect 64 of the 73 variants and miss 9 (textbook 7 of 46, library-grade 2 of 27). The held-out tests (four main configurations) catch 8 of the 9 missed ones; the 9th (dot, tail_when_mod4) is caught only by the NaN guard run. Together visible and held-out main runs detect 72 of 73. All 34 known-good programs pass everything. The 12 variants of the renamed kernels are all detected by the visible tests.
+
+The application kernels and their 58 variants were later removed from this repository; their rows were dropped from mutants.jsonl and mutants.md regenerated from the stored rows without rebuilding anything.
 
 ## Command
 

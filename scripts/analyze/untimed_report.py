@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Report of the session that times the passing answers the main timings never collected (untimed_answers.py):
-# the nine programs at both sizes (status of the result check, time, speed over gcc -O2 and gcc -O3 of the session), and
+# the programs at both sizes (status of the result check, time, speed over gcc -O2 and gcc -O3 of the session), and
 # the number of timed passing programs of the main timings with and without them.
 # usage: python3 scripts/analyze/untimed_report.py UNTIMED_DIR > UNTIMED_DIR/report.md
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
@@ -48,13 +48,10 @@ def main():
     tb = [p for p in map(json.loads, open(os.path.join(TIMING_SETS["textbook"], "programs.jsonl")))
           if p["run"] in ("desc_claude", "desc_full", "desc_thinking") and p.get("hash")]
     textbook = [p for p in tb if not (p["run"] == "desc_thinking" and p["model"] in DUPLICATES)]
-    app = [p for p in map(json.loads, open(os.path.join(TIMING_SETS["application"], "programs.jsonl")))
-           if p["run"] == "desc_spark" and p.get("hash")]
-    n_new = collections.Counter("textbook" if p["run"] == "desc_thinking" else "application" for p in progs)
+    n_new = collections.Counter("textbook" for p in progs if p["run"] == "desc_thinking")
     print("| set | main timings | with the programs of this session |\n|---|---|---|")
     print(f"| textbook (assembly cells of desc_claude, desc_full, desc_thinking without the desc_thinking cells that repeat a "
           f"desc_full variant) | {len(textbook)} | {len(textbook) + n_new['textbook']} |")
-    print(f"| application (desc_spark cells with a program) | {len(app)} | {len(app) + n_new['application']} |")
     print(f"\nAll passing asm cells of the three textbook runs, duplicates included: {len(tb)}.")
 
 
