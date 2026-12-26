@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-# shared API / splice / log helpers for the LLM-asm benchmark pipeline.
-# Extracted from generate_asm.py so the single-shot flow and the new repair
-# orchestrator (generate_with_repair.py) share one implementation.
+# Model calls for scripts/lib/gen_desc.py: one chat/completions request per call (OpenAI-compatible LiteLLM gateway,
+# RIVAULT_BASE_URL / RIVAULT_API_KEY), or the claude CLI with LLM_BACKEND=claude-cli; and the call log (append_call).
 
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
 import json
 import os
 import random
-import re
 import time
 import urllib.error
 import urllib.request
@@ -21,26 +19,16 @@ REQUEST_TIMEOUT = 900
 # faceflux L0, 104k tokens in 1993 s). Same request otherwise; records get "stream": true.
 STREAM = os.environ.get("LLM_STREAM") == "1"
 
-# Retry policy for transient gateway failures (504/502/503/429, timeout, conn reset).
-# These were the dominant api_error cause in the 2026-09-28 runs (Reasoning-Small /
-# Instruction-Tiny 504s on generate turns). Hard errors (auth 401/403, config 4xx/5xx
-# bodies) and empty-content responses are NOT retried here (content=None is a caller decision).
+# Retries for transient gateway failures (429/500/502/503/504, timeout, connection reset). Other HTTP errors and
+# empty answers are not retried; the cell is recorded as no_answer.
 MAX_RETRIES = int(os.environ.get("RIVAULT_RETRIES", "2"))
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 RETRY_BACKOFF_BASE = 2.0      # seconds, then doubled per attempt
 RETRY_BACKOFF_MAX = 12.0
 
-# Caps on error detail. An error message/body can be enormous (a page of compiler
-# diagnostics, an HTML error page, a long value-repair report, ...). On 2026-09-29
-# the x86 run died with a MemoryError while appending an error record (a large
-# detail was being json-dumped inside append_call), collapsing the whole run into
-# an api_error row. Truncate so error records stay bounded however pathological
-# the payload a gateway or model returns.
+# Error messages and bodies (an HTML error page, for example) are cut so that error records stay small.
 ERROR_DETAIL_MAX = 400        # chars kept in LlmError messages / error records
 ERROR_BODY_MAX = 8192         # bytes read off an HTTP error response for usage
-RESOLVE_MAX_TOKENS = 800      # token cap for the --resolve route probe (reasoning models
-                              # return empty content at max_tokens=1 or a too-tight cap;
-                              # 800 was validated on the deepest-reasoning roster member)
 
 
 def _clip_error(text, limit=ERROR_DETAIL_MAX):
@@ -55,12 +43,10 @@ def _backoff(attempt):
     return min(RETRY_BACKOFF_BASE * (2 ** attempt), RETRY_BACKOFF_MAX) \
         + random.uniform(0, 0.5)
 
-SCOP_RE = re.compile(r"(#pragma scop\s*\n)(.*?)(\n\s*#pragma endscop)", re.DOTALL)
-
 
 class LlmError(Exception):
     """A failed chat/completions call (network, HTTP status, empty content...).
-    Carries what the gateway reported so callers can log it like generate_asm.py did."""
+    Carries what the gateway reported (usage, cost, time) so the caller can log it."""
 
     def __init__(self, message, *, usage=None, cost_usd=None, key_spend=None,
                  elapsed_seconds=None):
@@ -74,55 +60,9 @@ class LlmError(Exception):
         self.attempts = None
 
 
-def split_scop(src):
-    """Split a kernel source into (before, region, after) around #pragma scop/endscop."""
-    m = SCOP_RE.search(src)
-    if not m:
-        raise ValueError("no #pragma scop/endscop block found in source")
-    before, region, after = src[:m.start(2)], m.group(2), src[m.end(2):]
-    return before, region, after
-
-
-def splice(before, replacement, after):
-    return before + replacement + after
-
-
 def new_call_id():
-    """Anti-caching nonce, same as generate_asm.py's random 6-digit id."""
+    """Random 6-digit call id appended to each prompt so that the gateway never serves a cached answer."""
     return f"{random.randint(0, 999999):06d}"
-
-
-def build_prompt(template_path, kernel_source, call_id=None):
-    """Fill a prompt template with the kernel source and an optional anti-cache nonce."""
-    template = open(template_path).read()
-    prompt = template.format(kernel_source=kernel_source)
-    if call_id:
-        prompt += f"\n/* call-id: {call_id} */\n"
-    return prompt
-
-
-def strip_fences(content):
-    """generate_asm.py's original post-processing: strip leading/trailing markdown fences."""
-    return re.sub(r"^```[a-z]*\n|\n```$", "", content.strip())
-
-
-def resolve_model(alias, *, timeout=REQUEST_TIMEOUT, base_url=None, api_key=None):
-    """Return the gateway-resolved underlying model for an alias, as a cheap standalone
-    call (a tiny prompt, capped tokens). This is what call_llm's X-Litellm-Model-Name
-    would resolve to, captured up front so routing is recorded even before the first real
-    exchange (and so a change mid-run — the observed confound — can be detected).
-
-    A 1-token cap was found too small: reasoning models answer empty at max_tokens=1 and
-    the probe resolves to None. Use a modest cap (validated: all exact models answer at
-    300) so the snapshot records the real resolved model.
-
-    Returns the resolved model id, or None if resolution fails."""
-    try:
-        r = call_llm(alias, "ping", max_tokens=RESOLVE_MAX_TOKENS, timeout=timeout,
-                     base_url=base_url, api_key=api_key)
-    except LlmError:
-        return None
-    return (r or {}).get("underlying_model")
 
 
 def ready():
@@ -135,11 +75,9 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
     """One chat/completions round trip, retrying transient gateway failures
     (504/502/503/429/timeouts) with exponential backoff.
 
-    Sampling: by default a fresh random seed is used and temperature/top_p are left to
-    the gateway defaults (exactly the behaviour of the 2026-09-29 runs). Pass
-    temperature/top_p/seed to make the call deterministic / sweepable (Phase-1 decode
-    tuning); whatever was actually sent is returned under sampling_params so every
-    llm_calls.jsonl record self-describes its own sampling.
+    Sampling: by default a fresh random seed is sent and temperature/top_p are left to the
+    gateway defaults. Whatever was sent is returned under sampling_params, so every call record
+    states its own sampling.
     no_cache=True asks the LiteLLM gateway neither to serve nor to store a cached answer;
     cache-related response headers are returned under cache_headers.
     extra_body: further request fields sent as given (e.g. chat_template_kwargs), echoed in sampling_params.
@@ -147,8 +85,7 @@ def call_llm(alias, prompt, *, max_tokens=None, timeout=REQUEST_TIMEOUT,
     Returns dict(content, underlying_model, usage, cost_usd, key_spend_total_usd,
                  finish_reason, elapsed_seconds, reasoning, sampling_params).
     Raises LlmError on failure (HTTP errors carry usage/cost read from the gateway).
-    content=None is reported as LlmError ("empty content ...") and is NOT retried here;
-    callers decide whether raising the token cap makes sense (see generate_with_repair).
+    content=None is reported as LlmError ("empty content ...") and is not retried.
     LLM_BACKEND=claude-cli sends the prompt through the claude CLI instead (thinking on/off, no temperature/seed)."""
     if BACKEND == "claude-cli":
         if temperature is not None or top_p is not None or seed is not None or max_tokens is not None:
@@ -349,103 +286,8 @@ class _TransientError(Exception):
         self.err = err
 
 
-# --- region salvage: turn a messy model answer into a usable #pragma scop replacement ---
-
-THINK_RE = re.compile(r"<\s*/?\s*(?:\w+:)?think(?:ing)?\s*>", re.IGNORECASE)
-ASM_KW_RE = re.compile(
-    r"(?m)^\s*(?:__asm__(?:\s*\(\s*(?:__)?volatile\s*\))?|__asm\b|_asm\b|asm\b)")
-
-
-def _asm_block(text):
-    """Extract a single inline asm() statement, skipping parens inside strings/comments."""
-    m = ASM_KW_RE.search(text)
-    if not m:
-        return None
-    i = text.find("(", m.end())
-    if i == -1:
-        return None
-    depth, j = 0, i
-    n = len(text)
-    in_str = in_line = in_block = False
-    while j < n:
-        c = text[j]
-        if in_str:
-            if c == "\\":
-                j += 2
-                continue
-            if c == '"':
-                in_str = False
-        elif in_line:
-            if c == "\n":
-                in_line = False
-        elif in_block:
-            if c == "*" and j + 1 < n and text[j + 1] == "/":
-                in_block = False
-                j += 1
-        else:
-            if c == '"':
-                in_str = True
-            elif c == "/" and j + 1 < n and text[j + 1] == "/":
-                in_line = True
-                j += 1
-            elif c == "/" and j + 1 < n and text[j + 1] == "*":
-                in_block = True
-                j += 1
-            elif c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
-                if depth == 0:
-                    end = j + 1
-                    while end < n and text[end] in " \t":
-                        end += 1
-                    if end < n and text[end] == ";":
-                        end += 1
-                    return text[m.start():end].strip()
-        j += 1
-    return None
-
-
-def clean_region(content):
-    """Salvage a usable #pragma scop region from a model reply, or None if none exists.
-
-    Strips markdown fences and thinking tags; when the model returned a whole file it
-    re-extracts inside #pragma scop; otherwise isolates a single inline asm() block.
-    Called on repair replies (and initial replies too); the single-shot faithfull path
-    (generate_asm.py) keeps its original strip_fences behaviour."""
-    if content is None:
-        return None
-    text = content.strip()
-    text = re.sub(r"^```[a-z]*\s*\n?", "", text)
-    text = re.sub(r"\n?\s*```\s*$", "", text)
-    text = THINK_RE.sub("", text)
-    if "#pragma scop" in text:
-        m = re.search(r"(?m)^#pragma scop[^\n]*\n(.*?)(?:(?:\n\s*#pragma endscop)|\Z)",
-                      text, re.DOTALL)
-        if m:
-            return m.group(1).strip()
-    block = _asm_block(text)
-    return block.strip() if block else None
-
-
-def save_reasoning(log_path, kernel, slug, tag, reasoning):
-    """Write a reasoning trace next to <log_path> under reasoning/.
-
-    tag '' for generation -> <kernel>__<slug>.txt; 'repair1' -> <kernel>__<slug>_repair1.txt.
-    Returns the path written, or None when there is no reasoning to save."""
-    if not reasoning:
-        return None
-    reasoning_dir = os.path.join(os.path.dirname(log_path) or ".", "reasoning")
-    os.makedirs(reasoning_dir, exist_ok=True)
-    name = f"{kernel}__{slug}" + (f"_{tag}" if tag else "") + ".txt"
-    path = os.path.join(reasoning_dir, name)
-    with open(path, "w") as f:
-        f.write(reasoning)
-    return path
-
-
 def append_call(log_path, fields):
-    """Append one call record to an llm_calls.jsonl log.
+    """Append one call record to a calls.jsonl log.
 
     Serialize the full line before opening the file, then flush: a MemoryError while
     building a record (e.g. an oversized error detail) fails before the file is touched,
@@ -456,13 +298,3 @@ def append_call(log_path, fields):
         f.write(line)
         f.flush()
 
-
-if __name__ == "__main__":
-    # `python3 scripts/lib/llm_client.py --resolve aliases...` -> print alias:resolved_model
-    # per line, so a run wrapper can snapshot the route table up front.
-    import sys
-    if len(sys.argv) >= 3 and sys.argv[1] == "--resolve":
-        for a in sys.argv[2:]:
-            print(f"{a}\t{resolve_model(a)}")
-    else:
-        print(__doc__)
