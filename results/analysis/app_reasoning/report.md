@@ -1,6 +1,6 @@
 # Reasoning and description level on the application kernels
 
-Source: `results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl`. Strict pass rate over all requested cells.
+Source: `results/correctness/strict_endpoint/strict_endpoint.jsonl`. Strict pass rate over all requested cells.
 
 ## Thinking on - off (points, paired by cell)
 

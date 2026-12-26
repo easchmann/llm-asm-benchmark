@@ -435,7 +435,7 @@ Ratios > 1 mean the LLM asm is faster. Kernels where both sides have timed code.
 
 ## Fortran baselines: speedup over gcc-O2-v3
 
-The original Flash-X routines (Spark; NewImpl where it agrees with Spark) built with FFLAGS_OPT and called through hydro/fortran_shim.c. fortran-spark and fortran-ni keep the Flash-X arrays between calls and copy the read-only pencil into them once (in/out state on every call); the -asis variants are the verification wrappers, which allocate the arrays and copy the pencil on every call. Values < 1: slower than gcc on ref.c.
+The original Flash-X routines (Spark; NewImpl where it agrees with Spark) built with FFLAGS_OPT and called through harness/hydro/fortran_shim.c. fortran-spark and fortran-ni keep the Flash-X arrays between calls and copy the read-only pencil into them once (in/out state on every call); the -asis variants are the verification wrappers, which allocate the arrays and copy the pencil on every call. Values < 1: slower than gcc on ref.c.
 
 **small**
 

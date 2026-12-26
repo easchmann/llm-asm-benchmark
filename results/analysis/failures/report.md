@@ -1,6 +1,6 @@
 # Failure categories
 
-Labels: results/error_analysis/{,new/,claude/}failures.csv. Shares in %, half-up rounding.
+Labels: results/labels/{,new/,claude/}failures.csv. Shares in %, half-up rounding.
 
 ## Open-weight models, no plan: 4311 failed attempts
 A 1512 (35%), B 268 (6%), C 608 (14%), D 1172 (27%), E 302 (7%), F 415 (10%), X 34 (1%)

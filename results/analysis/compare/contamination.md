@@ -92,7 +92,7 @@ flattening and faceflux exist in both versions (same mathematics, different code
 | model | all 7 Flash-X port | both reimpl. | port (flat.+faceflux) | reimpl. (flat.+faceflux) | spark_flattening | ni_flattening | spark_faceflux | ni_faceflux |
 |---|---|---|---|---|---|---|---|---|
 
-(no replies in freeze/results/desc_renamed/raw)
+(no replies in data/freeze/results/desc_renamed/raw)
 
 ## Renamed and restructured PolyBench variants vs the originals (same models, kernels, levels and repeats)
 

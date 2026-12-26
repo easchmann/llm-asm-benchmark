@@ -1,4 +1,4 @@
-Source: /Users/elenaaschmann/llm-asm-review/llm-asm-artifact/freeze/results (+ desc_lib extra: -)
+Source: data/freeze/results (+ desc_lib extra: -)
 
 ## Answered textbook cells per variant and level
 

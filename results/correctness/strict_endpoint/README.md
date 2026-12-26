@@ -1,0 +1,23 @@
+# Strict endpoint per cell
+
+strict_endpoint.jsonl: one JSON line per requested cell (25,568 cells, eight runs); summary.md: per-variant strict rates, and the strict rates of the 21 textbook variants.
+
+## Command
+
+```
+python3 scripts/check/strict_endpoint.py --sizes data/checks/benchmark_sizes/sizes.jsonl --poison data/checks/poison/recheck.jsonl --heldout data/checks/heldout/heldout.csv --cpp data/checks/cpp_recheck/cpp_recheck.jsonl --out results/correctness/strict_endpoint
+```
+
+## Inputs (SHA-256)
+
+- `data/checks/benchmark_sizes/sizes.jsonl`: 7232d39dc7ecb260ea8a9e78686f0ff10c56f5b5cc20fc8dd2dc102a1d5400a1
+- `data/checks/poison/recheck.jsonl`: f3cebe664a1740e02adfa2493b8b7a2e013feceffce4b53189d63fe5dd1f7024
+- `data/checks/heldout/heldout.csv`: 3b626ffec21534be295ac4b7bacfd62390877390c58d7b88249c06e7fe32979b
+- `data/checks/cpp_recheck/cpp_recheck.jsonl`: fb8d715e79e3a8cf4e1082dfd7e9d5de7b0d0cabde84f3704acbb4a1b83d55a7
+
+## Run
+
+- date: 2026-12-07 14:54 JST
+- host: supercomp02a.r-ccs27.riken.jp
+- code: branch rebuild-cpu, commit 69dbc91 plus the uncommitted state noted in the commit that follows this run
+- final attempt of a cell = the attempt that finished last by its `time` field (scripts/lib/desc_repair.py `trajectories`, fixed in the worktree)

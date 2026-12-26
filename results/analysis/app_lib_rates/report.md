@@ -1,6 +1,6 @@
 # Application and library-grade kernels against the textbook kernels
 
-Source: `results/rebuild/correctness/strict_endpoint/strict_endpoint.jsonl`. Visible tests: answered cells; strict: all requested cells. Textbook: desc_full (open-weight) and desc_claude (Claude).
+Source: `results/correctness/strict_endpoint/strict_endpoint.jsonl`. Visible tests: answered cells; strict: all requested cells. Textbook: desc_full (open-weight) and desc_claude (Claude).
 
 ## application kernels (desc_spark)
 

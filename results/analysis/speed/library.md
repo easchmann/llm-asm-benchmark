@@ -395,7 +395,7 @@ Ratios > 1 mean the LLM asm is faster. Kernels where both sides have timed code.
 
 ## Fortran baselines: speedup over gcc-O2-v3
 
-The original Flash-X routines (Spark; NewImpl where it agrees with Spark) built with FFLAGS_OPT and called through hydro/fortran_shim.c. fortran-spark and fortran-ni keep the Flash-X arrays between calls and copy the read-only pencil into them once (in/out state on every call); the -asis variants are the verification wrappers, which allocate the arrays and copy the pencil on every call. Values < 1: slower than gcc on ref.c.
+The original Flash-X routines (Spark; NewImpl where it agrees with Spark) built with FFLAGS_OPT and called through harness/hydro/fortran_shim.c. fortran-spark and fortran-ni keep the Flash-X arrays between calls and copy the read-only pencil into them once (in/out state on every call); the -asis variants are the verification wrappers, which allocate the arrays and copy the pencil on every call. Values < 1: slower than gcc on ref.c.
 
 **small**
 
@@ -434,7 +434,7 @@ Ratios > 1 mean the LLM asm is faster than the Flash-X routine. Kernels with a F
 
 ## Library baselines: speedup over gcc-O2-v3
 
-The kernel computed by an expert library through kernels/desc/common/blas_shim.c (openblas: OpenBLAS serial build, CBLAS row-major, its LAPACK for cholesky and lu) or kernels/desc/common/fftw_shim.c (fftw: FFTW 3, plan made outside the timed calls); kernels that are several BLAS operations call them in the order of ref.c.
+The kernel computed by an expert library through harness/common/blas_shim.c (openblas: OpenBLAS serial build, CBLAS row-major, its LAPACK for cholesky and lu) or harness/common/fftw_shim.c (fftw: FFTW 3, plan made outside the timed calls); kernels that are several BLAS operations call them in the order of ref.c.
 Measured in a separate session; the ratios below go through gcc-O2-v3 of each session, which differs between the sessions by median +0.00%, max |dev| 0.00% (36 kernel sizes).
 
 **small**
