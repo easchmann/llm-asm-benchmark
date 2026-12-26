@@ -18,14 +18,12 @@ import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.
 import argparse
 import collections
 import csv
-import json
 import os
-import re
 from fractions import Fraction
 import sys
 
 from desc_repair import CATEGORY, classify, trajectories  # noqa: E402
-from gen_desc import load_records, log_files  # noqa: E402
+from gen_desc import load_records  # noqa: E402
 from paths import FREEZE  # noqa: E402
 
 RUNS = ["desc_full", "desc_claude", "desc_viac", "desc_thinking", "desc_lib", "desc_plan", "desc_refplan"]
@@ -129,22 +127,10 @@ def level_effect(answered):
     return 100 * sum(diff) / len(diff) if diff else None  # exact Fraction
 
 
-def load(results, run, exclude=(), add=()):
-    # load_records with shard files left out (run/shard.jsonl) or added (run=path): to rebuild an earlier data state
-    if not exclude and not add:
-        return load_records(os.path.join(results, run))
-    recs = []
-    paths = [p for p in log_files(os.path.join(results, run)) if f"{run}/{os.path.basename(p)}" not in exclude]
-    paths += [a.split("=", 1)[1] for a in add if a.split("=", 1)[0] == run]
-    for path in sorted(paths, key=os.path.basename):
-        recs += [json.loads(line) for line in open(path) if line.strip()]
-    return recs
-
-
-def rows_for(results, exclude=(), add=()):
+def rows_for(results):
     rows = []
     for run in RUNS:
-        recs = load(results, run, exclude, add)
+        recs = load_records(os.path.join(results, run))
         if not recs:
             raise SystemExit(f"no records in {results}/{run}")
         attempted = collections.defaultdict(set)
@@ -193,10 +179,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default=FREEZE, help="directory holding desc_full, desc_claude, ... (default data/freeze/results)")
     ap.add_argument("--out", help="CSV file (default: stdout)")
-    ap.add_argument("--exclude", nargs="*", default=[], help="shard files to leave out, as run/shard.jsonl")
-    ap.add_argument("--add", nargs="*", default=[], help="extra shard files, as run=path")
     args = ap.parse_args()
-    rows = rows_for(args.results, set(args.exclude), args.add)
+    rows = rows_for(args.results)
     out = open(args.out, "w", newline="") if args.out else sys.stdout
     w = csv.DictWriter(out, fieldnames=list(rows[0]))
     w.writeheader()

@@ -20,7 +20,7 @@ import time
 
 import perf_run  # noqa: E402
 from paths import COUNTERS_H  # noqa: E402
-from perf_run import (KERNELS, MAX_TRIES, SIZES, TIMING_INC, Builder, Machine, cpu_list, environment, final, function_name,  # noqa: E402
+from perf_run import (KERNELS, SIZES, TIMING_INC, Builder, Machine, cpu_list, environment, final, function_name,  # noqa: E402
                       harness_id)
 
 CTR_INC = COUNTERS_H

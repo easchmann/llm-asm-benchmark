@@ -8,7 +8,10 @@ Result: 18,395 final passing answers (17,425 textbook, 970 library). Every contr
 
 The application kernels (desc_spark) were later removed from this repository: their rows were dropped from the files here and the reports regenerated from the stored rows without rebuilding anything. The Inputs and Run sections below describe the run as made, with desc_spark included.
 
-Code files: data/answers/<run>/ (each file's hash is checked against the record by same_code).
+Code files: data/answers/<run>/ (each file's hash is checked against the record by same_code). For 13 answers stored with status `raw` (re-extracted from the reply, see data/answers/README.md) the file
+in data/answers/ ends in one more blank line than the file checked here, which gen_desc.py wrote as `asm.rstrip() + "\n"`;
+without that line the hashes are those in heldout.jsonl, so the verdicts are those of the same code. A new check run
+rebuilds them from the data/answers/ files and gives new cache keys for them.
 
 ## Command
 

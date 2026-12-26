@@ -4,7 +4,6 @@
 # usage: python3 scripts/time/perf_run.py RUN_DIR... [--core 20] [--out data/timing/textbook]
 #        python3 scripts/time/perf_run.py --estimate RUN_DIR...   count programs and estimate the time
 #        python3 scripts/time/perf_run.py --selftest              baselines and hand.S pass both sizes, mutants are caught
-#        python3 scripts/time/perf_run.py --stability             same binary measured repeatedly, also next to a busy neighbour
 #        python3 scripts/time/perf_run.py --extra-programs FILE.jsonl --kernels K... --out DIR   time extra programs as
 #            baselines (e.g. hand-transformed C): one JSON object per line, {"kernel", "variant", "file", "cmd"};
 #            "cmd" is the compiler command (default: gcc C_FLAGS for .c, gcc for .S); C files define ref_<kernel>
@@ -396,61 +395,6 @@ def selftest(builder, machine, libraries=False):
     return ok
 
 
-def stability(builder, machine, out, repeats=20):
-    cases = [("axpy", "small"), ("axpy", "large"), ("gemm", "small"), ("dot", "large"), ("spmv", "large"),
-             ("jacobi2d", "small")]
-    exes = {k: builder.exe(k, builder.baseline(k, REFERENCE)[0])[0] for k, _ in cases}
-    path = os.path.join(out, "stability.jsonl")
-
-    def series(label, n):
-        res = collections.defaultdict(list)
-        for _ in range(n):
-            for k, s in cases:
-                r = machine.run(exes[k], s)
-                res[k, s].append(r)
-                with open(path, "a") as f:
-                    f.write(json.dumps({"label": label, "kernel": k, "size": s, **r}) + "\n")
-        return res
-
-    def cv(x):
-        return 100 * statistics.stdev(x) / statistics.mean(x)
-
-    cold = series("cold", 1)
-    warm_up(builder, machine, print)
-    quiet = series("quiet", repeats)
-    print(f"## Stability: {REFERENCE} build, {repeats} separate processes per case, core {machine.core}\n")
-    print("| kernel | size | median ms | CV of median | CV of min | range of medians | contended runs |")
-    print("|---|---|---|---|---|---|---|")
-    for (k, s), rs in quiet.items():
-        med, mn = [r["med_ns"] for r in rs], [r["min_ns"] for r in rs]
-        print(f"| {k} | {s} | {statistics.mean(med) / 1e6:.4g} | {cv(med):.2f}% | {cv(mn):.2f}% | "
-              f"{100 * (max(med) - min(med)) / min(med):.1f}% | {sum(r['contended'] for r in rs)} |")
-    print("\n| kernel | size | first run before warm-up vs warm median |\n|---|---|---|")
-    for (k, s), rs in cold.items():
-        q = statistics.median(r["med_ns"] for r in quiet[k, s])
-        print(f"| {k} | {s} | {100 * (rs[0]['med_ns'] / q - 1):+.1f}% |")
-    hog = builder.exe("axpy", builder.baseline("axpy", REFERENCE)[0])[0]
-    print("\n| neighbour load | kernel | size | median vs quiet | min vs quiet | flagged contended |")
-    print("|---|---|---|---|---|---|")
-    for label, cpu, size in [("SMT sibling, compute", machine.siblings[0], "small"),
-                             ("same L3, memory stream", machine.l3[0], "large"),
-                             ("same NUMA node, memory stream", machine.others[0], "large")]:
-        load = subprocess.Popen(["bash", "-c", f"while :; do taskset -c {cpu} numactl --membind {machine.node} "
-                                 f"{hog} {size} >/dev/null; done"], start_new_session=True)
-        try:
-            time.sleep(1)
-            res = series(label, 3)
-        finally:
-            os.killpg(load.pid, signal.SIGTERM)
-            load.wait()
-        for (k, s), rs in res.items():
-            q = quiet[k, s]
-            med = statistics.median(r["med_ns"] for r in rs) / statistics.median(r["med_ns"] for r in q)
-            mn = statistics.median(r["min_ns"] for r in rs) / statistics.median(r["min_ns"] for r in q)
-            print(f"| {label} | {k} | {s} | {100 * (med - 1):+.1f}% | {100 * (mn - 1):+.1f}% | "
-                  f"{sum(r['contended'] for r in rs)}/{len(rs)} |")
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("runs", nargs="*")
@@ -459,7 +403,6 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--estimate", action="store_true")
     p.add_argument("--selftest", action="store_true")
-    p.add_argument("--stability", action="store_true")
     p.add_argument("--libraries", action="store_true", help="also time the LIBRARIES baselines")
     p.add_argument("--kernels", nargs="+", help="only these kernels or groups (textbook, library); default all")
     p.add_argument("--extra-programs", help="JSON lines of extra programs timed like baselines (see the usage above)")
@@ -475,8 +418,6 @@ def main():
     builder = Builder(args.out)
     if args.selftest:
         sys.exit(0 if selftest(builder, machine, args.libraries) else 1)
-    if args.stability:
-        return stability(builder, machine, args.out)
 
     log_path = os.path.join(args.out, "run.log")
 

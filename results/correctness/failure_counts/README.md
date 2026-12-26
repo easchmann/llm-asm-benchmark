@@ -5,7 +5,7 @@ Failed attempts of the final attempt of each cell, by category, first try (round
 ## Command
 
 ```
-python3 scripts/analyze/failure_counts.py --errors data/labels --out results/correctness/failure_counts
+python3 scripts/analyze/failure_counts.py --labels data/labels --out results/correctness/failure_counts
 ```
 
 ## Inputs (SHA-256)

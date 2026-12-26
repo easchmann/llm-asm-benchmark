@@ -2,7 +2,6 @@
 # Repair vs resampling at equal token budget
 # usage: python3 scripts/analyze/resample.py retro  [--results DIR]            current fig_repair formula + kernel-bootstrap CIs
 #        python3 scripts/analyze/resample.py subset                            the stratified 12-kernel subset for the fresh run
-#        python3 scripts/analyze/resample.py cost   [--results DIR]            cost estimate of the fresh run (from logged round-0 calls)
 #        python3 scripts/analyze/resample.py budget [--results DIR] --fresh DIR [--curves OUT.csv]   budget curves, fresh resamples
 # --results: the directory with desc_full, desc_thinking, desc_claude (default: data/freeze/results)
 
@@ -128,7 +127,7 @@ def cmd_retro(args):
               f"{100 * s['diff']:+.0f} [{100 * lo:+.0f}, {100 * hi:+.0f}] | {100 * s2['diff']:+.0f} |")
 
 
-# ---------------------------------------------------------------- subset and cost
+# ---------------------------------------------------------------- kernel subset of the fresh run
 
 def subset():
     """two kernels per category (6 categories x 2 = 12), drawn with a fixed seed"""
@@ -142,28 +141,6 @@ def subset():
 
 def cmd_subset(args):
     print(" ".join(subset()))
-
-
-def cmd_cost(args):
-    data = load(results_dir(args.results), FRESH)
-    ks = set(subset())
-    total = 0
-    print("| variant | round-0 calls on subset | mean tokens in / out | mean cost per first try | first-try pass (subset / all) "
-          "| est. cost of 480 first tries | mean latency (s) |")
-    print("|---|---|---|---|---|---|---|")
-    for label, cells in data.items():
-        first = [c[0] for c in cells if c[0]["kernel"] in ks]
-        tin = statistics.mean((r.get("usage") or {}).get("prompt_tokens") or 0 for r in first)
-        tout = statistics.mean((r.get("usage") or {}).get("completion_tokens") or 0 for r in first)
-        cost = statistics.mean(r.get("cost_usd") or 0 for r in first)
-        lat = statistics.mean(r.get("elapsed_seconds") or 0 for r in first)
-        p_sub = sum(r["stage"] == "pass" for r in first) / len(first)
-        p_all = sum(c[0]["stage"] == "pass" for c in cells) / len(cells)
-        est = cost * 12 * 4 * args.samples
-        total += est
-        print(f"| {label} | {len(first)} | {tin:.0f} / {tout:.0f} | ${cost:.4f} | {100 * p_sub:.0f}% / {100 * p_all:.0f}% "
-              f"| ${est:.2f} | {lat:.0f} |")
-    print(f"\ntotal (cost_usd as logged; Claude via the CLI subscription is notional): ${total:.2f}")
 
 
 # ---------------------------------------------------------------- budget curves with fresh resamples
@@ -380,13 +357,12 @@ def curves(figs):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["retro", "subset", "cost", "budget"])
+    p.add_argument("cmd", choices=["retro", "subset", "budget"])
     p.add_argument("--results")
     p.add_argument("--fresh", help="run dir of the fresh resampling run")
     p.add_argument("--curves", help="CSV file for the budget curves")
-    p.add_argument("--samples", type=int, default=10)
     args = p.parse_args()
-    {"retro": cmd_retro, "subset": cmd_subset, "cost": cmd_cost, "budget": cmd_budget}[args.cmd](args)
+    {"retro": cmd_retro, "subset": cmd_subset, "budget": cmd_budget}[args.cmd](args)
 
 
 if __name__ == "__main__":

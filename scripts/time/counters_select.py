@@ -10,10 +10,9 @@ import argparse
 import json
 import math
 import os
-import statistics
 import sys
 
-from desc_perf import COUNTERS, Data, cells_of  # noqa: E402
+from desc_perf import Data, cells_of  # noqa: E402
 from md import table  # noqa: E402
 from perf_run import SIZES  # noqa: E402
 

@@ -3,7 +3,7 @@ import os
 import sys
 
 import speed_common as t
-from desc_perf import Data, bootstrap, geomean, kernel_geomean
+from desc_perf import Data, geomean
 
 LEVELS = t.BLAS
 ALL = [k for ks in LEVELS.values() for k in ks]
@@ -29,7 +29,3 @@ def ratios(data, lib, cells, run, model):
 def level_geo(vals, kernels):
     xs = [vals[k] for k in kernels if k in vals]
     return geomean(xs) if xs else float("nan")
-
-
-def overall_ci(vals):
-    return bootstrap({k: [v] for k, v in vals.items()}, kernel_geomean)

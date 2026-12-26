@@ -98,7 +98,6 @@ def main():
             continue
         exe, err = s.builder.exe(r["kernel"], h)
         s.log(f"[{i}/{len(plan)}] start {r['set']} {r['kernel']} {r['size']} {h[:8]} (small {(r['small_ns'] or 0) / 1e6:.3f} ms)")
-        t0 = time.time()
         row = s.machine.run(exe, r["size"], check=True)
         out = {"type": "unlimited", "session": s.id, "time": time.time(), "host": s.env["host"], "core": a.core,
                "harness": perf_run.harness_id(r["kernel"]), "hash": h, "kernel": r["kernel"], "size": r["size"],

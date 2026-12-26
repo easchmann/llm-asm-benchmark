@@ -15,7 +15,6 @@ import subprocess
 import sys
 import time
 
-from desc_repair import trajectories
 from gen_desc import C_FLAGS, cell_id, load_records, model_label
 import llm_client
 
@@ -54,11 +53,9 @@ def write_run_txt(run_dir, args):
         f"commit: {git('rev-parse', 'HEAD')}",
         f"dirty: {bool(git('status', '--porcelain', '--untracked-files=no'))}",
         f"host_avx2: {'avx2' in open('/proc/cpuinfo').read()}",
-        f"nonce: {not args.no_nonce}",
         f"feedback: {args.feedback}",
-        f"start_from: {args.start_from}",
         f"target: {args.target}" + (f" (gcc {' '.join(C_FLAGS)})" if args.target == "c" else ""),
-        f"base_model: {args.base_model or ', '.join(args.models)}",
+        f"base_model: {', '.join(args.models)}",
         f"mode: {mode(args)}",
         f"plan_from: {args.plan_from}",
         f"args: {json.dumps(vars(args))}",
@@ -88,20 +85,16 @@ def main():
     p.add_argument("--levels", nargs="+", default=["L0", "L1", "L2", "L3"])
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--max-repairs", type=int, default=0)
-    p.add_argument("--feedback", default="none")
+    p.add_argument("--feedback", choices=["compile+tests"], default="compile+tests")
     p.add_argument("--reasoning-effort", help="e.g. none: passed to the gateway, cells get a separate label")
     p.add_argument("--thinking", choices=["on", "off"], help="needs LLM_BACKEND=claude-cli, cells get a separate label")
     p.add_argument("--target", choices=["asm", "c"], default="asm", help="c: the model writes C, compiled with gcc C_FLAGS")
-    p.add_argument("--base-model", help="the model behind an alias such as RiVault/Reasoning-Medium, logged as base_model")
     p.add_argument("--max-errors", type=int, default=5, help="API errors in a row before pausing")
     p.add_argument("--pause", type=int, default=900, help="seconds to wait after --max-errors")
     p.add_argument("--max-pauses", type=int, default=3, help="pauses in a row before stopping")
     p.add_argument("--shard", help="name of this process; logs to <run>/calls/<shard>.jsonl")
     p.add_argument("--temperature", type=float)
     p.add_argument("--seed", type=int, help="same seed for every call")
-    p.add_argument("--seed-per-repeat", action="store_true", help="use seed + repeat instead of the same seed")
-    p.add_argument("--no-nonce", action="store_true", help="no call-id in prompts and no gateway cache: identical cells send identical requests")
-    p.add_argument("--start-from", help="run dir: only cells that failed round 0 there, starting from that reply")
     p.add_argument("--remaining", action="store_true", help="print the number of cells still to do and exit")
     p.add_argument("--retry-interrupted", action="store_true",
                    help="also redo cells whose last try ended on a gateway error in a repair round")
@@ -109,32 +102,23 @@ def main():
     planning.add_argument("--plan", action="store_true", help="ask for an implementation plan before the code")
     planning.add_argument("--plan-from", help="dir with reference plans <kernel>/<level>.txt given to the model instead")
     args = p.parse_args()
-    if (args.plan or args.plan_from) and args.start_from:
-        p.error("--plan and --plan-from cannot be combined with --start-from")
     if args.target == "c" and (args.plan or args.plan_from):
         p.error("--plan and --plan-from are for assembly, not --target c")
     if args.thinking and llm_client.BACKEND != "claude-cli":
         p.error("--thinking needs LLM_BACKEND=claude-cli")
     if not llm_client.ready():
         sys.exit("set RIVAULT_API_KEY first")
-    if args.start_from:
-        args.start_from = os.path.abspath(args.start_from)
     if args.plan_from:
         args.plan_from = os.path.abspath(args.plan_from)
 
     run_dir = os.path.join(NEW_RUNS, args.run_id)
-    mixed = ({(r.get("nonce", True), r.get("start_from"), r.get("mode", "direct")) for r in load_records(run_dir)}
-             - {(not args.no_nonce, args.start_from, mode(args))})
+    mixed = {r.get("mode", "direct") for r in load_records(run_dir)} - {mode(args)}
     if mixed:
-        sys.exit(f"{args.run_id} already has cells with other settings (nonce, start_from, mode) {mixed}; use a new --run-id")
-    todo = None
-    if args.start_from:
-        todo = {cell for cell, rounds in trajectories(load_records(args.start_from)).items()
-                if rounds[0]["stage"] not in ("pass", "no_answer")}
+        sys.exit(f"{args.run_id} already has cells of another mode {mixed}; use a new --run-id")
     done = finished(run_dir, args.retry_interrupted)
     cells = [(repeat, kernel, level, model, cell_id(kernel, level, model_label(model, args.reasoning_effort, args.thinking), repeat))
              for repeat, kernel, level, model in itertools.product(range(args.repeats), args.kernels, args.levels, args.models)]
-    cells = [c for c in cells if c[4] not in done and (todo is None or c[4] in todo)]
+    cells = [c for c in cells if c[4] not in done]
     if args.remaining:
         print(len(cells))
         return
@@ -147,16 +131,13 @@ def main():
         subprocess.run([sys.executable, GEN, "--kernel", kernel, "--level", level,
                         "--model", model, "--run-dir", run_dir, "--repeat", str(repeat),
                         "--max-repairs", str(args.max_repairs), "--feedback", args.feedback, "--log", log]
-                       + (["--no-nonce"] if args.no_nonce else [])
                        + (["--target", args.target] if args.target != "asm" else [])
-                       + (["--base-model", args.base_model] if args.base_model else [])
                        + (["--plan"] if args.plan else [])
                        + (["--plan-from", args.plan_from] if args.plan_from else [])
-                       + (["--start-from", args.start_from] if args.start_from else [])
                        + (["--reasoning-effort", args.reasoning_effort] if args.reasoning_effort else [])
                        + (["--thinking", args.thinking] if args.thinking else [])
                        + (["--temperature", str(args.temperature)] if args.temperature is not None else [])
-                       + (["--seed", str(args.seed + (repeat if args.seed_per_repeat else 0))] if args.seed is not None else []))
+                       + (["--seed", str(args.seed)] if args.seed is not None else []))
 
         last = last_record(log)
         if last and last["cell"] == cell and last["stage"] == "no_answer":

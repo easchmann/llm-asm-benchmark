@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # speed of passing answers relative to gcc -O2 -march=x86-64-v3 on ref.c, from the timings of perf_run.py
 # geometric means weight kernels equally (geomean over kernels of the per-kernel geomean), 95% CI by bootstrap over kernels
-# usage: python3 scripts/analyze/desc_perf.py RUN_DIR... [--perf data/timing/textbook] [--metric med|min] [--csv FILE] > report.md
+# usage: python3 scripts/analyze/desc_perf.py RUN_DIR... [--perf data/timing/textbook] [--csv FILE] > report.md
 # --library DIR: the library baselines (perf_run.py --libraries) come from another perf directory on the same host and
 # core; LLM asm / library is then (asm speedup over gcc-O2-v3 in --perf) / (library speedup over gcc-O2-v3 in DIR)
 
@@ -106,13 +106,12 @@ def simd_profile(obj):
 
 
 class Data:
-    def __init__(self, perf, metric, host=None, core=None):
+    def __init__(self, perf, metric):
         self.metric = metric + "_ns"
         rows = load_timings(perf)
         envs = [r for r in rows if r.get("type") == "env"]
         self.env = envs[-1] if envs else {}
-        host = host or self.env.get("host")
-        core = self.env.get("core") if core is None else core
+        host, core = self.env.get("host"), self.env.get("core")
         self.envs = [e for e in envs if (e["host"], e["core"]) == (host, core)]
         self.rows = [r for r in valid_rows(rows) if (r["host"], r["core"]) == (host, core)]
         current = {(r["hash"], r["kernel"], r["harness"]) for r in self.rows}
@@ -540,14 +539,11 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("run_dirs", nargs="+")
     p.add_argument("--perf", default=TIMING_SETS["textbook"])
-    p.add_argument("--metric", choices=["med", "min"], default="med")
     p.add_argument("--csv", help="also write the speedup of every passing cell to this CSV file")
-    p.add_argument("--host")
-    p.add_argument("--core", type=int)
     p.add_argument("--library")
     args = p.parse_args()
-    data = Data(args.perf, args.metric, args.host, args.core)
-    lib = Data(args.library, args.metric, args.host, args.core) if args.library else data
+    data = Data(args.perf, "med")
+    lib = Data(args.library, "med") if args.library else data
     if lib.env and (lib.env["host"], lib.env["core"]) != (data.env["host"], data.env["core"]):
         sys.exit(f"{args.library} was measured on {lib.env['host']} core {lib.env['core']}, not on the host and core of --perf")
     cells = cells_of(args.run_dirs, data)

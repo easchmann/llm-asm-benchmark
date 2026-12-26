@@ -16,7 +16,6 @@ INTEGER_KERNELS = {"histogram", "lower_bound", "popcount", "prefix_sum", "sort8"
 PREFIXES = {"rep", "repz", "repnz", "repe", "repne", "lock", "notrack", "bnd", "data16"}
 FP = r"(ps|pd|ss|sd)"
 PACKED_ONLY = r"(ps|pd)"
-SCALAR_ONLY = r"(ss|sd)"
 
 # (regex over the mnemonic without the leading v of VEX forms, kind); kind None = decided by the suffix (ps/pd packed, ss/sd scalar)
 VECTOR_TABLE = [

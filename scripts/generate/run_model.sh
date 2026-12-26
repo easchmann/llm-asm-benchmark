@@ -2,7 +2,7 @@
 # start one tmux session that runs the description->asm grid of launch_full.sh for a single model or setting
 # usage: scripts/generate/run_model.sh <run-id> <repeats> <model> [extra run_desc options]
 #   e.g. scripts/generate/run_model.sh desc_thinking 5 zai-org/GLM-5.3-Flash --reasoning-effort none
-#        scripts/generate/run_model.sh desc_thinking 5 RiVault/Reasoning-Medium --base-model deepseek-ai/DeepSeek-V4-Flash --levels L0 L3
+#        scripts/generate/run_model.sh desc_thinking 5 deepseek-ai/DeepSeek-V4-Flash --reasoning-effort medium --levels L0 L3
 # extra --kernels/--levels replace the full grid; MAX_REPAIRS (default 5), RUN_ARGS and DRY_RUN=1 work as in launch_full.sh
 # SHARD names the session and log (default: model name plus reasoning effort), e.g. to split one model over sessions
 # running it again resumes: finished cells are skipped, a session that still runs is left alone

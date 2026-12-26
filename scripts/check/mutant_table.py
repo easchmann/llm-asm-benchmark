@@ -12,7 +12,7 @@ Rules
   pass everything.
 usage: python3 scripts/check/mutant_table.py --in mutants.jsonl --out DIR"""
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
-import argparse, collections, csv, json, os
+import argparse, csv, json, os
 from heldout_recheck import MAIN, kernel_set
 
 
@@ -43,7 +43,6 @@ def main():
         f.write("| kernel set | variants | detected by visible tests | missed by visible tests | missed ones caught by held-out "
                 "tests | detected by visible or held-out | missed by both | missed by both, caught by NaN guard |\n"
                 "|---|---|---|---|---|---|---|---|\n")
-        total = collections.Counter()
         n_all = sum(t["set"] != "renamed" for t in table)
         for kset in ("textbook", "library", f"all ({n_all})", "renamed"):
             xs = [t for t in table if t["set"] == kset or (kset == f"all ({n_all})" and t["set"] != "renamed")]

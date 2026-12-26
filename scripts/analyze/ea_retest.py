@@ -13,7 +13,7 @@ import shutil
 import tempfile
 from multiprocessing import Pool
 
-from ea_common import LAB, attempts, kernel_dir, retest_path
+from ea_common import attempts, kernel_dir, retest_path
 from gen_desc import KERNELS, FAULT_RE, build, check, crash_site, fail_lines
 
 ONE = {"mult": "{8, 16, 64, 1024}", "tail": "{1, 3, 6, 7, 13, 67, 1003}"}

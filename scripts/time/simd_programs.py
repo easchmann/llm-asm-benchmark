@@ -4,7 +4,6 @@
 
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
 import argparse
-import glob
 import hashlib
 import json
 import os

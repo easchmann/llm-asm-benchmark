@@ -10,13 +10,12 @@ import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.
 import argparse
 import collections
 import json
-import math
 import os
 import statistics
 import sys
 
 from desc_perf import Data, cells_of, geomean  # noqa: E402
-from perf_run import REFERENCE, SIZES, final, load_timings, valid_rows  # noqa: E402
+from perf_run import REFERENCE, SIZES, load_timings, valid_rows  # noqa: E402
 from paths import FREEZE, TIMING_SETS  # noqa: E402
 
 MAIN = TIMING_SETS["textbook"]
@@ -87,7 +86,7 @@ def main():
     head = ["kernel", "xC/O3"] + [f"{m[2]} {c}" for m in MODELS for c in ("O3", "xC")]
     print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
     for k in kernels:
-        line, vals = [k], []
+        vals = []
         xc_o3 = [control_name[k, s] and (ref[k, s] / control[k, s]) / main_o3[k, s] for s in SIZES]
         vals.append(xc_o3)
         for run, model, _ in MODELS:

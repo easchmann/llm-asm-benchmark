@@ -23,11 +23,10 @@ import threading
 
 from desc_perf import simd_profile
 from gen_desc import C_FLAGS, KERNELS
-from perf_run import BASELINES, STRIP, TIMING_INC, function_name, harness_id
+from perf_run import STRIP, TIMING_INC, function_name
 from simd_label import INTEGER_KERNELS, classify, disassemble, weighted
 
 TIMEOUT = 3600
-NUMBER = re.compile(r"^(\+|-)?(\d+)$")
 
 
 def sh(cmd, **kw):

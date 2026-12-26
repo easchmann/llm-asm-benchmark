@@ -1,13 +1,12 @@
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
 import collections
 import os
-import random
 import sys
 
-from desc_perf import Data, cells_of, geomean, bootstrap, kernel_geomean  # noqa: E402
-from perf_run import SIZES  # noqa: E402
+from desc_perf import Data, cells_of, geomean  # noqa: E402
+from perf_run import SIZES  # noqa: E402,F401  read by other scripts
 
-from paths import FREEZE, RESULTS, SESSIONS, TIMING_SETS  # noqa: E402
+from paths import FREEZE, RESULTS, SESSIONS, TIMING_SETS  # noqa: E402,F401  read by other scripts
 
 MAIN = TIMING_SETS["textbook"]
 LIB = TIMING_SETS["library"]

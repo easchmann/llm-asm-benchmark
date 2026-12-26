@@ -1,5 +1,4 @@
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
-import itertools
 import speed_common as t
 import speed_xform as X
 from desc_perf import geomean

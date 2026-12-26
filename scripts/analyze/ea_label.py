@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 
-from ea_common import CATEGORIES, LAB, OUT, RUNS, asm_file, kernel_dir
+from ea_common import CATEGORIES, LAB, OUT, asm_file, kernel_dir
 from ea_judge import CATS, MODEL_RE, blind_id, evidence, read
 from ea_tables import kappa
 from md import heading, table
