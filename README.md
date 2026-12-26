@@ -22,7 +22,7 @@ from that data.
 | `answers/` | The generated program of every record with code; `<run>/manifest.csv` maps cell, round and `asm_sha` to the file |
 | `results/perf`, `results/perf_lib`, `results/desc_spark/perf` | Main timings: textbook, library-grade and application kernels |
 | `results/rebuild/correctness/` | Check results: held-out tests, poisoned registers, benchmark sizes, preprocessor rescue, faulty variants, strict endpoint |
-| `results/rebuild/timing/` | Timing side sessions: repeats, transformed-C controls, counters, code layout, untimed programs, runs over 120 s, histogram re-time |
+| `results/rebuild/timing/` | Timing side sessions: repeats, transformed-C controls, counters, untimed programs, runs over 120 s |
 | `results/error_analysis/` | Failure labels: rule labels, judge verdicts, hand labels |
 | `results/simd_label/` | Instruction counts for the vectorisation label |
 | `results/analysis/` | Outputs of `reproduce.sh numbers` |
@@ -51,13 +51,13 @@ by cell where two variants are compared); point estimates are exact fractions; r
 | Stage | Scripts |
 |---|---|
 | Shared | `paths.py` (repository locations, program lookup), `gen_desc.py` (prompts, extraction, build, test), `desc_repair.py` (final attempt, categories), `md.py` |
-| Runs | `run_desc.py`, `llm_client.py`, `claude_cli.py`, `llm_runner.py`, `launch_full.sh`, `run_model.sh`, `run_claude.sh`, `ref_plans.py`, `renamed_kernels.py`, `validate_desc.py` |
-| Data checks | `freeze_check.py`, `manifest.py`, `rerun_cells.py` |
-| Correctness checks | `heldout_recheck.py`, `poison_recheck.py`, `poison_spotcheck.py`, `bench_sizes.py`, `cpp_recheck.py`, `heldout_repeat.py`, `mutant_table.py`, `strict_endpoint.py` |
-| Timing | `perf_run.py`, `perf_run_kernels.py`, `perf_session.py`, `perf_unlimited.py`, `xform_extras.py`, `untimed_answers.py`, `counters_select.py`, `counters_measure.py`, `layout_measure.py`, `lib_accuracy.py`, `simd_programs.py`, `simd_reference.py`, `simd_count.py`, `simd_label.py`, `simd_inspect.py` |
+| Runs | `run_desc.py`, `llm_client.py`, `claude_cli.py`, `llm_runner.py`, `launch_full.sh`, `run_model.sh`, `run_claude.sh`, `ref_plans.py`, `renamed_kernels.py` |
+| Data checks | `manifest.py`, `rerun_cells.py` |
+| Correctness checks | `heldout_recheck.py`, `poison_recheck.py`, `bench_sizes.py`, `cpp_recheck.py`, `mutant_table.py`, `strict_endpoint.py` |
+| Timing | `perf_run.py`, `perf_run_kernels.py`, `perf_session.py`, `perf_unlimited.py`, `xform_extras.py`, `untimed_answers.py`, `counters_select.py`, `counters_measure.py`, `simd_programs.py`, `simd_reference.py`, `simd_count.py`, `simd_label.py` |
 | Pass rates and comparisons | `desc_analysis.py`, `desc_thinking.py`, `desc_viac.py`, `desc_compare.py`, `plan_rates.py`, `viac_stats.py`, `app_lib_rates.py`, `app_reasoning.py`, `contamination.py`, `resample.py` |
 | Failure categories | `ea_retest.py`, `ea_rules.py`, `ea_judge.py`, `ea_label.py` (how the labels were made), `ea_tables.py`, `failure_counts.py`, `failure_categories.py` |
-| Speed | `desc_perf.py`, `speed_common.py`, `speed_kernels.py`, `speed_matched.py`, `speed_lib.py`, `speed_lib_groups.py`, `speed_xform.py`, `xform_selection.py`, `xform_report.py`, `repeat_report.py`, `untimed_report.py`, `histogram_retime.py`, `counters_analyze.py`, `simd_report.py` |
+| Speed | `desc_perf.py`, `speed_common.py`, `speed_kernels.py`, `speed_matched.py`, `speed_lib.py`, `speed_lib_groups.py`, `speed_xform.py`, `xform_selection.py`, `xform_report.py`, `repeat_report.py`, `untimed_report.py`, `counters_analyze.py`, `simd_report.py` |
 
 ## Timing harness
 

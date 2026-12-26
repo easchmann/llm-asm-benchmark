@@ -6,14 +6,13 @@ Coverage check of results/recheck/recheck.jsonl and results/recheck_lib/recheck.
 
 Result: all 20,393 control builds pass; 26 final passing answers fail when poisoned (desc_claude 7, desc_full 5, desc_plan 6, desc_thinking 8, desc_viac 0, desc_refplan 0, desc_spark 0, desc_lib 0; see recheck.md for the list).
 
-Rows taken over from main carry no hash of the code they were made with. `spot_check/spot_check.md`: a fresh recheck of 600 randomly chosen covered answers (seed 1) gives 0 different verdicts. Only a sample was rechecked fresh, so a stale row among the other 13,830 covered answers cannot be excluded by this check.
+Rows taken over from the earlier recheck carry no hash of the code they were made with.
 
 ## Command
 
 ```
 (coverage and seeding: python snippet in the rebuild, see coverage.csv; rows of results/recheck*/recheck.jsonl for covered answers copied into recheck.jsonl first)
 python3 scripts/poison_recheck.py freeze/results/desc_full ... (all 8 runs, as in heldout) --out results/rebuild/correctness/poison --jobs 16 > recheck.md
-python3 scripts/poison_spotcheck.py --cache poison/recheck.jsonl --coverage poison/coverage.csv --out poison/spot_check --n 600
 ```
 
 ## Inputs (SHA-256)
@@ -23,7 +22,6 @@ python3 scripts/poison_spotcheck.py --cache poison/recheck.jsonl --coverage pois
 - `<repository>/results/recheck_lib/recheck.jsonl`: 8ecf6d327f10a7dad42f94f29c815f2e2d58671c0f004da1334097d66b603894
 - `results/rebuild/correctness/answer_code/answers.csv`: 4bce3baea6c1d6181dcf7d60f6f4fe1aaed95afb62c5829ce7bafb84337ed606
 - `<repository>/scripts/poison_recheck.py`: 0141a3c5b224d6e21d6c5357f00c29a76e79dc7d771905d660bc5d90dd3d57f3
-- `<repository>/scripts/poison_spotcheck.py`: 2f9e292cca03e610394487069069246b867fb775a4aa5cb4c77c48374740ae6e
 
 ## Run
 

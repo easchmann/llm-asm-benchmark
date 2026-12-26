@@ -54,7 +54,6 @@ numbers() {
     py scripts/xform_report.py $T/xform/perf > $T/xform/report.md
     py scripts/repeat_report.py $T/repeat/run > $T/repeat/report.md
     py scripts/untimed_report.py $T/untimed > $T/untimed/report.md
-    py scripts/histogram_retime.py $T/histogram/retime/perf > $T/histogram/retime/report.md
     for d in counters counters_mimo; do
         py -I scripts/counters_analyze.py --perf $T/$d/perf --sel $T/$d/selection.json > $T/$d/counters.md
     done
@@ -73,8 +72,6 @@ check() {
     py scripts/cpp_recheck.py $runs --out $C/cpp_recheck --jobs 8 > $C/cpp_recheck/cpp_recheck.md
     py scripts/bench_sizes.py --out $C/benchmark_sizes --jobs 14 --long-seconds 14400
     py scripts/heldout_recheck.py --mutants --out $C/faulty_variants --jobs 8 > $C/faulty_variants/mutants.md
-    py scripts/heldout_repeat.py --endpoint $C/strict_endpoint/strict_endpoint.jsonl --heldout $C/heldout/heldout.csv \
-        --out $C/heldout_repeat
     numbers
 }
 

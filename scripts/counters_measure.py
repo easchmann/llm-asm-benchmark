@@ -70,7 +70,7 @@ class CounterBuilder(Builder):
     def __init__(self, out, match_layout=True):
         super().__init__(out)
         self.layout = {}
-        self.match_layout = match_layout   # False: link as it comes (first session of layout_measure.py)
+        self.match_layout = match_layout   # False: link as it comes (unmatched layout)
 
     # the main timings' objects, linked with the counter bench.h (kernels/counters) instead of kernels/desc/common/timing/bench.h
     def exe(self, kernel, h):
@@ -155,7 +155,7 @@ def main():
     p.add_argument("--only", nargs="*", help="only these kernels (test)")
     p.add_argument("--test", action="store_true")
     p.add_argument("--no-pad", action="store_true", help="link the objects without matching the entry point's address "
-                   "mod 64 to the perf_run.py binaries (the unmatched session of layout_measure.py)")
+                   "mod 64 to the perf_run.py binaries")
     a = p.parse_args()
     if platform.node() != HOST and not a.test:
         sys.exit(f"not on {HOST}; use --test for a prototype run")
