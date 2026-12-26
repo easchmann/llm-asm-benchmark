@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-# Shared "run the just-built binary + grade its output" helpers.
+# Run a built test program with resource limits (run_binary, used by scripts/lib/gen_desc.py).
 #
-# One grading truth for both the Python values-feedback loop (generate_with_repair.py
-# --values-check) and the bash run scripts, so the run-binaries diff matches the
-# analysis tolerance (funnel.py uses TOL=0.011, not exact text equality).
-#
-# bash usage (grade an already-captured output file against native):
-#   python3 scripts/lib/llm_runner.py --grade --native <native.txt> --out <out.txt>
-# prints one line:  pass | mismatch | no_output, plus " <right>/<total>"
-# Optional --first-k N to also print the mismatch summary (for logs/debug).
-#
-# python usage: import run_binary, grade_outputs, summarize_mismatch
+# The other functions grade a program's numeric output dump against a native output file
+# (relative tolerance TOL); they are not used by the experiments in this repository.
+#   python3 scripts/lib/llm_runner.py --grade --native <native.txt> --out <out.txt> [--first-k N]
+# prints one line: pass | mismatch | no_output, plus " <right>/<total>"
 
 import os, sys; sys.path[:0] = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d) for d in ("lib", "generate", "check", "time", "analyze")]  # noqa: E401,E702  script folders
 import argparse
@@ -51,15 +45,13 @@ def values(path):
 
 
 def _sandbox_preexec(cpu_s, mem_kb, out_kb):
-    """preexec_fn for subprocess.Popen: apply the run sandbox in the CHILD only.
+    """Set resource limits on the calling process (the test program started next inherits them).
 
-    Mirrors run_x86.sh's `ulimit -t 30 -v 4000000 -f 1000` in the spawned binary:
       cpu_s   - CPU seconds (RLIMIT_CPU)
-      mem_kb  - virtual address space in KiB (RLIMIT_AS; bash -v is in KiB)
-      out_kb  - max output file size in KiB (RLIMIT_FSIZE)
-    The first arg (unlimited) is the hard limit, which must be set BEFORE dropping the
-    soft limit on 'v'/'f' so a non-root process may lower it (mirrors the bash parent).
-    Runs as the real child, so it never caps the long-lived Python orchestrator."""
+      mem_kb  - address space in KiB (RLIMIT_AS)
+      out_kb  - largest output file in KiB (RLIMIT_FSIZE)
+    The hard limits of address space and file size are raised to unlimited first, then all
+    three soft limits are set. Errors are ignored. Returns None."""
     import resource
     r_soft = {"t": cpu_s, "v": mem_kb * 1024, "f": out_kb * 1024}
     w = {"t": resource.RLIMIT_CPU, "v": resource.RLIMIT_AS, "f": resource.RLIMIT_FSIZE}
@@ -76,20 +68,17 @@ def _sandbox_preexec(cpu_s, mem_kb, out_kb):
 
 
 def run_binary(exe, out_path, err_log, timeout=15, cpu=30, mem_mb=4000, out_kb=1000):
-    """Run a native binary under the same sandbox bash uses (run_x86.sh), capturing
-    stdout to out_path. Returns (returncode, timed_out). Mirrors:
-        ( ulimit -t 30 -v 4000000 -f 1000; timeout 15s "$exe" ... )
+    """Run exe with stdout to out_path and stderr appended to err_log.
 
-    The limits are applied ONLY to the child (preexec_fn), so the long-lived Python
-    orchestrator keeps its own (unlimited) address space — the old code wrongly set
-    RLIMIT_AS on the Python process in BYTES (mem_mb*1024 ≈ 4MB, off by ~1000x from
-    bash's KiB), which made every subsequent allocation in the run fail with
-    MemoryError (seen on 2026-09-29 in subprocess.run's timeout-read and append_call).
-    """
+    Before the run, _sandbox_preexec sets on the calling process (and so on exe): `cpu` seconds
+    of CPU time, `mem_mb` MiB of address space and `out_kb` MiB of output file size (both
+    arguments are multiplied by 1024 twice). gen_desc.py starts one process per cell, so the
+    limits end with that process. The wall-time limit is `timeout` seconds.
+    Returns (returncode, timed_out); a wall-time timeout returns (124, True)."""
     if os.path.exists(out_path):
         os.remove(out_path)
     try:
-        import resource  # noqa: F401  (probe once; preexec_fn runs in the child)
+        import resource  # noqa: F401  (probe only)
     except ImportError:
         # non-POSIX without resource: no sandbox possible, run unsandboxed
         try:
